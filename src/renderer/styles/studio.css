@@ -2918,3 +2918,36 @@ hardcoded stroke was near-invisible in dark mode. background-color
 .studio--library .studio-library-rail:focus-visible,.studio--library .studio-library-fold>summary:focus-visible{outline:2px solid var(--focus-ring,var(--highlight));outline-offset:2px}
 @media (max-width:1100px){.studio--library .studio-library-layout{grid-template-columns:minmax(0,1fr) 44px}.studio--library .studio-library-inspector{position:fixed;right:16px;top:120px;width:min(320px,85vw);z-index:30;max-height:calc(100vh - 150px);overflow:auto}.studio--library .studio-library-crumb{display:none}}
 @media (prefers-reduced-motion:reduce){.studio--library .studio-library-fold>summary::before{transition:none}}
+
+/* #41 Versions: history ledger + inspector, macOS-clean,
+   collapsible/focus. ALL rules scoped under .studio--versions. */
+.studio--versions{gap:14px;padding:16px 20px;background:var(--sheet)}
+.studio--versions .studio-versions-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.studio--versions .studio-versions-title{display:flex;align-items:baseline;gap:10px;min-width:0}
+.studio--versions .studio-versions-title strong{font-size:17px;letter-spacing:-.01em}
+.studio--versions .studio-versions-crumb{color:var(--ink-muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.studio--versions .studio-versions-actions{display:flex;gap:4px;margin-left:auto;align-items:center;overflow-x:auto;max-width:100%;scrollbar-width:thin;padding:2px}
+.studio--versions .studio-versions-actions button{min-height:40px;border-radius:999px;padding:6px 14px;flex:none;white-space:nowrap}
+.studio--versions .studio-versions-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.studio--versions .studio-versions-toolbar .studio-select{width:auto;flex:0 1 380px;min-height:40px;border-radius:999px;padding:6px 32px 6px 14px}
+.studio--versions .studio-versions-layout{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:12px;align-items:start}
+.studio--versions .studio-versions-layout.inspector-collapsed{grid-template-columns:minmax(0,1fr) 44px}
+.studio--versions .studio-versions-ledger{border:1px solid var(--rule);border-radius:16px;background:var(--surface);padding:6px 14px 12px;box-shadow:0 4px 16px rgba(18,35,58,.06);min-width:0}
+.studio--versions .studio-versions-ledger tbody tr{cursor:pointer}
+.studio--versions .studio-versions-ledger tbody tr[data-selected="true"]{background:var(--highlight-soft,var(--surface-muted))}
+.studio--versions .studio-versions-inspector{border:1px solid var(--rule);border-radius:16px;background:var(--surface);padding:14px 16px;box-shadow:0 4px 16px rgba(18,35,58,.06);display:flex;flex-direction:column;gap:10px;min-width:0}
+.studio--versions .studio-versions-inspector-head{display:flex;align-items:center;gap:10px;justify-content:space-between}
+.studio--versions .studio-versions-inspector-head strong{font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.studio--versions .studio-versions-fold{border-top:1px solid var(--rule);padding-top:2px}
+.studio--versions .studio-versions-fold>summary{min-height:44px;display:flex;align-items:center;cursor:pointer;font-size:13px;font-weight:700;letter-spacing:.02em;list-style:none;border-radius:8px}
+.studio--versions .studio-versions-fold>summary::-webkit-details-marker{display:none}
+.studio--versions .studio-versions-fold>summary::before{content:"›";display:inline-block;margin-right:8px;color:var(--ink-muted);transition:transform .15s}
+.studio--versions .studio-versions-fold[open]>summary::before{transform:rotate(90deg)}
+.studio--versions .studio-versions-steps{margin:8px 0;padding-left:18px;font-size:13px;display:flex;flex-direction:column;gap:4px;overflow-wrap:anywhere}
+.studio--versions .studio-versions-inspector-actions{display:flex;flex-direction:column;gap:6px;align-items:stretch}
+.studio--versions .studio-versions-inspector-actions button{min-height:40px;border-radius:999px}
+.studio--versions .studio-versions-rail{width:44px;min-height:180px;border:1px solid var(--rule);border-radius:16px;background:var(--surface);color:var(--ink-muted);cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:10px;padding:14px 0;font-size:13px}
+.studio--versions .studio-versions-rail-label{writing-mode:vertical-rl;letter-spacing:.04em}
+.studio--versions .studio-versions-rail:focus-visible,.studio--versions .studio-versions-fold>summary:focus-visible{outline:2px solid var(--focus-ring,var(--highlight));outline-offset:2px}
+@media (max-width:1100px){.studio--versions .studio-versions-layout{grid-template-columns:minmax(0,1fr) 44px}.studio--versions .studio-versions-inspector{position:fixed;right:16px;top:120px;width:min(320px,85vw);z-index:30;max-height:calc(100vh - 150px);overflow:auto}.studio--versions .studio-versions-crumb{display:none}}
+@media (prefers-reduced-motion:reduce){.studio--versions .studio-versions-fold>summary::before{transition:none}}

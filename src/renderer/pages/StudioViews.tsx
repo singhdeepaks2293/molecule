@@ -599,19 +599,44 @@ function StudioVersions({ data }: { data: StudioData }) {
   const [versions, setVersions] = useState<WorkflowDefinitionVersion[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [nonce, setNonce] = useState(0);
+  const [stateFilter, setStateFilter] = useState<"all" | "enabled" | "disabled">("all");
+  const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [focus, setFocus] = useState(() => {
+    try { return localStorage.getItem("studio-versions-focus") === "1"; } catch { return false; }
+  });
+  const [confirmLoad, setConfirmLoad] = useState<WorkflowDefinitionVersion | null>(null);
+  // Safe detail for the selected version: trigger + step keys/types
+  // only. Params, condition, inputs/variables/outputs and secret
+  // references are never rendered here.
+  const [detail, setDetail] = useState<WorkflowDefinition | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+
+  const toggleFocus = () => setFocus((f) => {
+    try { localStorage.setItem("studio-versions-focus", f ? "0" : "1"); } catch { /* session only */ }
+    return !f;
+  });
+  // Focus collapses only the inspector; the history ledger, filter
+  // and selection stay exactly as the user left them.
+  const inspectorShown = inspectorOpen && !focus;
 
   useEffect(() => {
     if (!selected) return;
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setVersions(null);
     void getApi()
       .getWorkflowDefinition(selected)
       .then((res) => {
         if (cancelled) return;
         setLoading(false);
-        if (!res.ok) setError(res.error.message);
-        else setVersions(res.data.versions ?? []);
+        if (!res.ok) { setError(res.error.message); return; }
+        const list = [...(res.data.versions ?? [])].sort((a, b) => b.version - a.version);
+        setVersions(list);
+        setSelectedVersion((prev) =>
+          prev !== null && list.some((v) => v.version === prev) ? prev : (list[0]?.version ?? null));
       })
       .catch((e: unknown) => {
         if (!cancelled) {
@@ -619,74 +644,283 @@ function StudioVersions({ data }: { data: StudioData }) {
           setError(e instanceof Error ? e.message : "versions unavailable");
         }
       });
-    return () => {
-      cancelled = true;
+    return () => { cancelled = true; };
+  }, [selected, nonce]);
+
+  useEffect(() => {
+    if (!selected || selectedVersion === null) { setDetail(null); return; }
+    let cancelled = false;
+    setDetail(null);
+    setDetailError(null);
+    void getApi()
+      .getWorkflowDefinition(selected, selectedVersion)
+      .then((res) => {
+        if (cancelled) return;
+        if (!res.ok) setDetailError(res.error.message);
+        else setDetail(res.data);
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) setDetailError(e instanceof Error ? e.message : "version detail unavailable");
+      });
+    return () => { cancelled = true; };
+  }, [selected, selectedVersion]);
+
+  // Escape closes the inspector (confirm dialog Escape wins first).
+  useEffect(() => {
+    if (!inspectorShown || confirmLoad) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setInspectorOpen(false);
     };
-  }, [selected]);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [inspectorShown, confirmLoad]);
 
   const current = data.definitions.find((d) => d.id === selected);
+  const latest = versions?.[0] ?? null;
+  const rows = (versions ?? []).filter((v) =>
+    stateFilter === "all" ? true : stateFilter === "enabled" ? v.enabled : !v.enabled);
+  const inspected = (versions ?? []).find((v) => v.version === selectedVersion) ?? null;
+  const isLatest = (v: WorkflowDefinitionVersion) => latest !== null && v.version === latest.version;
+
   return (
-    <div className="studio-view">
-      <PageHeader
-        title="Workflow Versions"
-        description="Immutable version history per definition. Loading an old version puts it in the Builder draft; saving mints a new version on top."
-      />
+    <div className={`studio-view studio--versions${focus ? " studio--versions-focus" : ""}`}>
+      <div className="studio-versions-head">
+        <div className="studio-versions-title">
+          <strong>Workflow Versions</strong>
+          <span className="studio-versions-crumb">
+            Immutable history · loading an old version opens a Builder draft, saving mints a new version
+          </span>
+        </div>
+        <div className="studio-versions-actions">
+          <Button variant="ghost" aria-pressed={inspectorShown}
+            onClick={() => { if (focus) toggleFocus(); setInspectorOpen((o) => !o); }}>
+            Inspector
+          </Button>
+          <Button variant="ghost" aria-pressed={focus} onClick={toggleFocus}>
+            {focus ? "Exit focus" : "Focus"}
+          </Button>
+          <Button variant="ghost" onClick={() => setNonce((n) => n + 1)}>Refresh</Button>
+          <Button variant="ghost" onClick={() => navigate("/app/studio/library")}>Library</Button>
+        </div>
+      </div>
+
       {data.definitions.length === 0 ? (
         <EmptyState title="No definitions yet" description="Versions appear after the first save in the Builder." />
       ) : (
         <>
-          <div className="studio-toolbar">
+          <div className="studio-versions-toolbar">
             <select
               className="studio-select"
               value={selected}
-              onChange={(e) => setSelected(e.target.value)}
+              onChange={(e) => { setSelected(e.target.value); setSelectedVersion(null); }}
               aria-label="Definition"
             >
               {data.definitions.map((d) => (
                 <option key={d.id} value={d.id}>{d.name} ({d.id}) · latest v{d.version}</option>
               ))}
             </select>
+            <select className="studio-select" value={stateFilter}
+              onChange={(e) => setStateFilter(e.target.value as typeof stateFilter)}
+              aria-label="Filter by stored state">
+              <option value="all">All stored states</option>
+              <option value="enabled">Stored enabled</option>
+              <option value="disabled">Stored disabled</option>
+            </select>
+            <span className="studio-sub" aria-live="polite">
+              {versions === null
+                ? "History not loaded"
+                : `${rows.length} of ${versions.length} versions${latest ? ` · latest v${latest.version}` : ""}`}
+            </span>
             {current ? (
               <Badge tone={current.enabled ? "ok" : "muted"}>
-                {current.enabled ? "Enabled" : "Disabled"} · trigger {current.triggerEventType}
+                Latest {current.enabled ? "enabled" : "disabled"} · trigger {current.triggerEventType}
               </Badge>
             ) : null}
           </div>
-          {loading ? <LoadingState label="Loading versions…" /> : null}
-          {error ? <ErrorState title="Could not load versions" description={error} /> : null}
-          {!loading && !error && versions !== null && versions.length === 0 ? (
-            <EmptyState title="No version history returned" description="The engine returned no versions for this definition." />
-          ) : null}
-          {!loading && versions && versions.length > 0 ? (
-            <div className="table-scroll">
-              <table className="data-table">
-                <thead>
-                  <tr><th>Version</th><th>Schema</th><th>State</th><th>Created</th><th>By</th><th /></tr>
-                </thead>
-                <tbody>
-                  {[...versions].sort((a, b) => b.version - a.version).map((v) => (
-                    <tr key={v.version}>
-                      <td>v{v.version}{current && v.version === current.version ? " (latest)" : ""}</td>
-                      <td>v{v.schemaVersion}</td>
-                      <td><Badge tone={v.enabled ? "ok" : "muted"}>{v.enabled ? "Enabled" : "Disabled"}</Badge></td>
-                      <td>{formatDateTime(v.createdAt)}</td>
-                      <td>{v.createdBy}</td>
-                      <td>
-                        <Button
-                          variant="ghost"
-                          onClick={() => navigate(builderLink({ definition: selected, version: String(v.version) }))}
-                        >
-                          Load in Builder
+          <p className="studio-sub">
+            Stored state is the flag saved on each version row. Only the latest version can start
+            on its trigger — an older version stored as enabled does not run.
+          </p>
+
+          <div className={`studio-versions-layout${inspectorShown ? "" : " inspector-collapsed"}`}>
+            <section className="studio-versions-ledger" aria-label="Version history ledger">
+              {loading ? <LoadingState label="Loading versions…" /> : null}
+              {error ? (
+                <ErrorState title="Could not load versions" description={error}
+                  onRetry={() => setNonce((n) => n + 1)} />
+              ) : null}
+              {!loading && !error && versions !== null && versions.length === 0 ? (
+                <EmptyState title="No version history returned"
+                  description="The engine returned no versions for this definition — that is not the same as a load failure." />
+              ) : null}
+              {!loading && !error && versions !== null && versions.length > 0 && rows.length === 0 ? (
+                <EmptyState title="No versions match"
+                  description="Try a different stored-state filter." />
+              ) : null}
+              {!loading && rows.length > 0 ? (
+                <div className="table-scroll">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Version</th><th>Schema</th><th>Stored state</th>
+                        <th>Created</th><th>By</th><th />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {rows.map((v) => (
+                        <tr key={v.version} data-selected={selectedVersion === v.version}
+                          aria-selected={selectedVersion === v.version}
+                          onClick={() => setSelectedVersion(v.version)}>
+                          <td>
+                            <button type="button" className="link-button"
+                              onClick={() => setSelectedVersion(v.version)}>
+                              v{v.version}
+                            </button>
+                            {isLatest(v) ? <div className="studio-sub">latest</div> : null}
+                          </td>
+                          <td>v{v.schemaVersion}</td>
+                          <td>
+                            <Badge tone={v.enabled ? "ok" : "muted"}>
+                              {v.enabled ? "Stored enabled" : "Stored disabled"}
+                            </Badge>
+                          </td>
+                          <td>{formatDateTime(v.createdAt)}</td>
+                          <td>{v.createdBy}</td>
+                          <td>
+                            <Button variant="ghost" onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedVersion(v.version);
+                              setConfirmLoad(v);
+                            }}>
+                              Load in Builder…
+                            </Button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
+            </section>
+
+            {inspectorShown ? (
+              <aside className="studio-versions-inspector" aria-label="Version inspector">
+                {inspected ? (
+                  <>
+                    <div className="studio-versions-inspector-head">
+                      <strong>{current?.name ?? selected} v{inspected.version}</strong>
+                      <Badge tone={inspected.enabled ? "ok" : "muted"}>
+                        {inspected.enabled ? "Stored enabled" : "Stored disabled"}
+                      </Badge>
+                    </div>
+                    <details className="studio-versions-fold" open>
+                      <summary>Details</summary>
+                      <dl className="studio-kv">
+                        <dt>Definition</dt><dd><code>{selected}</code></dd>
+                        <dt>Version</dt>
+                        <dd>v{inspected.version}{isLatest(inspected) ? " · latest" : ` · superseded by v${latest?.version}`}</dd>
+                        <dt>Schema</dt><dd>v{inspected.schemaVersion}</dd>
+                        <dt>Created</dt><dd>{formatDateTime(inspected.createdAt)}</dd>
+                        <dt>By</dt><dd>{inspected.createdBy}</dd>
+                      </dl>
+                      <p className="studio-sub">
+                        {isLatest(inspected)
+                          ? inspected.enabled
+                            ? "This is the latest version and it is enabled: a matching trigger event can start it."
+                            : "This is the latest version and it is disabled: it never starts until enabled."
+                          : "Historical version: it cannot start, whatever its stored state. Loading it only opens a Builder draft."}
+                      </p>
+                    </details>
+                    <details className="studio-versions-fold" open>
+                      <summary>Structure (safe summary)</summary>
+                      {detailError ? (
+                        <p className="studio-sub" role="alert">
+                          Version detail unavailable: {detailError}. Ledger metadata above is still real.
+                        </p>
+                      ) : detail === null ? (
+                        <p className="studio-sub">Loading version detail…</p>
+                      ) : (
+                        <>
+                          <dl className="studio-kv">
+                            <dt>Trigger</dt><dd><code>{detail.triggerEventType}</code></dd>
+                            <dt>Steps</dt>
+                            <dd>
+                              {countSteps(detail.steps)}
+                              {detail.compensation.length
+                                ? ` + ${countSteps(detail.compensation)} compensation` : ""}
+                            </dd>
+                            {detail.format ? (<><dt>Format</dt><dd>{detail.format}</dd></>) : null}
+                            {detail.catalogueVersion !== undefined ? (
+                              <><dt>Catalogue</dt><dd>v{detail.catalogueVersion}</dd></>
+                            ) : null}
+                          </dl>
+                          {detail.steps.length > 0 ? (
+                            <ul className="studio-versions-steps">
+                              {detail.steps.map((s) => (
+                                <li key={s.key}><code>{s.key}</code> · {s.type}</li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <p className="studio-sub">No steps in this version.</p>
+                          )}
+                          <p className="studio-sub">
+                            Step parameters, conditions and secret references are not shown here —
+                            open it in the Builder to inspect them.
+                          </p>
+                        </>
+                      )}
+                    </details>
+                    <details className="studio-versions-fold" open>
+                      <summary>Actions</summary>
+                      <div className="studio-versions-inspector-actions">
+                        <Button onClick={() => setConfirmLoad(inspected)}>
+                          Load v{inspected.version} in Builder…
                         </Button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : null}
+                        <Button variant="ghost" onClick={() => navigate("/app/studio/library")}>
+                          Back to Library
+                        </Button>
+                      </div>
+                      <p className="studio-sub">
+                        Loading never changes history, the latest version, or its enabled state.
+                      </p>
+                    </details>
+                  </>
+                ) : (
+                  <p className="studio-sub">Select a version to inspect it.</p>
+                )}
+              </aside>
+            ) : (
+              <button type="button" className="studio-versions-rail"
+                aria-expanded={false} aria-label="Expand inspector"
+                onClick={() => { if (focus) toggleFocus(); setInspectorOpen(true); }}>
+                <span aria-hidden="true">‹</span>
+                <span className="studio-versions-rail-label">Inspector</span>
+              </button>
+            )}
+          </div>
         </>
       )}
+
+      <ConfirmDialog
+        open={confirmLoad !== null}
+        title={confirmLoad ? `Load ${current?.name ?? selected} v${confirmLoad.version} in Builder?` : ""}
+        description={confirmLoad ? (
+          `v${confirmLoad.version} opens as an editable Builder draft, replacing any unsaved Builder draft. ` +
+          `History is not changed and nothing is enabled or published. ` +
+          (latest && confirmLoad.version !== latest.version
+            ? `Saving mints a new version on top of the latest (v${latest.version}) — it does not restore v${confirmLoad.version} as latest.`
+            : `Saving mints a new version on top of this one.`)
+        ) : ""}
+        confirmLabel="Load in Builder"
+        danger={false}
+        onConfirm={() => {
+          if (!confirmLoad) return;
+          const v = confirmLoad.version;
+          setConfirmLoad(null);
+          navigate(builderLink({ definition: selected, version: String(v) }));
+        }}
+        onCancel={() => setConfirmLoad(null)}
+      />
     </div>
   );
 }

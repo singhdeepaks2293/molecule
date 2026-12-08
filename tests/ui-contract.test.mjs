@@ -251,7 +251,44 @@ test("library #40: scoped ledger+inspector, confirm, expectedVersion, Created", 
     assert.doesNotMatch(read(f), /(?:enable|disable)WorkflowDefinition\([^,)]+\)/, `${f}: caller without expectedVersion`);
   }
   // Library CSS scoped: no unscoped .studio selectors in its tail.
-  const tail = studio.slice(studio.indexOf("#40 Library"));
+  const tail = studio.slice(studio.indexOf("#40 Library"), studio.indexOf("#41 Versions"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--library)/m);
   assert.match(tail, /\.studio--library \.studio-library-fold>summary\{min-height:44px/);
+});
+
+test("versions #41: scoped ledger, stored state, safe detail, load confirm", () => {
+  const views = read("src/renderer/pages/StudioViews.tsx");
+  const studio = read("src/renderer/styles/studio.css");
+  const ver = views.slice(views.indexOf("function StudioVersions"), views.indexOf("function StudioTriggers"));
+  assert.match(ver, /studio--versions\$\{focus/);
+  assert.match(ver, /studio-versions-ledger/);
+  assert.match(ver, /studio-versions-inspector/);
+  assert.match(ver, /studio-versions-rail/);
+  assert.match(ver, /aria-pressed=\{focus\}/);
+  assert.match(ver, /studio-versions-focus/);
+  // Stored state semantics: per-row flag, only latest can start.
+  assert.match(ver, /<th>Stored state<\/th>/);
+  assert.match(ver, /Stored enabled/);
+  assert.match(ver, /Only the latest version can start/);
+  assert.match(ver, /Historical version: it cannot start/);
+  // Safe detail: step keys/types only, never params/condition/secrets.
+  assert.match(ver, /getWorkflowDefinition\(selected, selectedVersion\)/);
+  assert.match(ver, /\{s\.key\}<\/code> · \{s\.type\}/);
+  assert.doesNotMatch(ver, /detail\.(condition|inputs|variables|outputs)/);
+  assert.doesNotMatch(ver, /s\.params/);
+  assert.match(ver, /secret references are not shown here/);
+  // Load in Builder only via confirm, honest mint-new-version copy.
+  assert.match(ver, /<ConfirmDialog/);
+  assert.match(ver, /danger=\{false\}/);
+  assert.match(ver, /replacing any unsaved Builder draft/);
+  assert.match(ver, /does not restore v\$\{confirmLoad\.version\} as latest/);
+  assert.equal((ver.match(/builderLink\(\{ definition: selected, version:/g) || []).length, 1);
+  // Escape closes inspector; error distinct from empty history.
+  assert.match(ver, /e\.key === "Escape"\) setInspectorOpen\(false\)/);
+  assert.match(ver, /No version history returned/);
+  assert.match(ver, /Could not load versions/);
+  // Versions CSS scoped: no unscoped .studio selectors in its tail.
+  const tail = studio.slice(studio.indexOf("#41 Versions"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--versions)/m);
+  assert.match(tail, /\.studio--versions \.studio-versions-fold>summary\{min-height:44px/);
 });
