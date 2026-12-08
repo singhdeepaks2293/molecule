@@ -761,7 +761,7 @@ export function WorkflowInstancesPage() {
                       ) : null}
                       {row.outputRef ? (
                         <p className="form-note" style={{ margin: "2px 0 0" }}>
-                          {row.outputRef}
+                          Output recorded (not shown — it can contain workflow data).
                         </p>
                       ) : null}
                       {note ? (

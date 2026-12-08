@@ -540,7 +540,7 @@ test("approvals #45: scoped queue, inspector, focus, waiting is not approval", (
   assert.match(app, /no decision, signal or cancel is performed here/);
   assert.match(app, /disabled=\{isDesignPreview \|\| !canSignal/);
   // Instances failure is surfaced, not silently empty.
-  assert.match(builder, /setInstancesError\(inst\.error\.message\)/);
+  assert.match(builder, /setInstancesError\(safeRunError\(inst\.error\)\)/);
   for (const s of ["Search approvals queue", "Filter by queue kind"])
     assert.match(app, new RegExp(s));
   // P0: stepIndex IPC (parallel/quorum caller names the step).
@@ -633,6 +633,14 @@ test("runs #46: scoped ledger, inspector, focus, honest confirm", () => {
   assert.doesNotMatch(app, /JSON\.stringify\(detailFor\.data\.state/);
   assert.doesNotMatch(app, /Run state \(engine-reported\)/);
   assert.match(app, /Raw run state is not shown here/);
+  // No raw outputRef / raw engine errors in Runs.
+  assert.doesNotMatch(app, /<code>\{s\.outputRef\}<\/code>/);
+  assert.match(app, /output recorded \(not shown\)/);
+  assert.match(read("src/renderer/pages/AutomationStudio.tsx"), /function safeRunError/);
+  assert.match(read("src/renderer/pages/AutomationStudio.tsx"), /setInstancesError\(safeRunError\(inst\.error\)\)/);
+  assert.match(app, /message: safeRunError\(res\.error\)/);
+  assert.match(app, /notify\("error", safeRunError\(res\.error\)\)/);
+  assert.doesNotMatch(read("src/renderer/pages/WorkflowInstances.tsx"), /\{row\.outputRef\}/);
   assert.doesNotMatch(app, /signalPayload|Signal payload/);
   assert.match(app, /signalWorkflow\(\{\s+instanceId: confirm\.instance\.id, name: confirm\.name,\s+\}\)/);
   // P0 idempotency token: one per start intent, reused on retry,
@@ -663,7 +671,7 @@ test("overview #47: exceptions first, grouped readings, folds, focus, honest una
   // Exceptions render before readings, readings before panels.
   assert.ok(app.indexOf('className="overview-exceptions') < app.indexOf("readings readings-grid"));
   assert.ok(app.indexOf("readings readings-grid") < app.indexOf('<div className="overview-grid">'));
-  for (const g of ["Identity &amp; sessions", "Authentication &amp; approvals", "AAA services"])
+  for (const g of ["Identity", "Sessions", "Authentication &amp; approvals", "Security events", "AAA services"])
     assert.ok(app.includes(g), g);
   // Focus collapses only secondary panels, never exceptions/readings.
   assert.match(app, /const FOCUS_COLLAPSED: OverviewFold\[\] = \["activity", "health", "alerts", "audit"\]/);
@@ -674,6 +682,16 @@ test("overview #47: exceptions first, grouped readings, folds, focus, honest una
   assert.match(app, /not an all-time count/);
   assert.match(app, /sectionUnavailable\("users"\) \? unavailable : users\.length/);
   assert.match(app, /permissionDeniedSections/);
+  // Stale per source: refresh failure retains prior values labelled
+  // stale with per-source read time, never zeroed/current.
+  assert.match(app, /staleSections/);
+  assert.match(app, /sourceReadAt/);
+  assert.match(app, /Stale — refresh failed; showing the read from/);
+  assert.match(app, /is stale/);
+  assert.doesNotMatch(app, /details=\{error\.message\}/);
+  // More groups: sessions split out, security group, all health rows.
+  assert.match(app, /Unacknowledged events/);
+  assert.match(app, /HEALTH_ROWS\.map\(\(row\) => \{ const entry = findHealth/);
   // Refresh keeps current data (no blanking on reload).
   assert.match(app, /if \(loading && data === null\)/);
   assert.match(app, /<Button loading=\{loading\}/);

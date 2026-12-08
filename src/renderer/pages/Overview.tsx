@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { getApi, isDesignPreview } from "../lib/api";
 import { Badge, Button, Card, PageHeader, ServiceStateBadge } from "../components/primitives";
 import { EmptyState, ErrorState, LoadingState } from "../components/feedback";
@@ -54,6 +54,12 @@ interface OverviewData {
    *  permission", not "No backend connected", while the engine is
    *  up. */
   permissionDeniedSections: string[];
+  /** Sections whose refresh failed but which had a prior successful
+   *  read: prior values are retained and labelled stale per source,
+   *  never silently presented as current and never zeroed. */
+  staleSections: string[];
+  /** Per-source last successful read time (client clock). */
+  sourceReadAt: Record<string, string>;
 }
 
 /** Fixed service-health rows (spec §6, UI-05), matched against the health
@@ -180,9 +186,9 @@ const AUDIT_COLUMNS: Column<AuditEvent>[] = [
   },
 ];
 
-type OverviewFold = "exceptions" | "identity" | "auth" | "services" | "activity" | "health" | "alerts" | "audit";
+type OverviewFold = "exceptions" | "identity" | "sessions" | "auth" | "security" | "services" | "activity" | "health" | "alerts" | "audit";
 const FOLD_DEFAULTS: Record<OverviewFold, boolean> = {
-  exceptions: true, identity: true, auth: true, services: true,
+  exceptions: true, identity: true, sessions: true, auth: true, security: true, services: true,
   activity: true, health: true, alerts: true, audit: true,
 };
 /** Secondary panels focus mode collapses; exceptions and the grouped
@@ -191,6 +197,7 @@ const FOCUS_COLLAPSED: OverviewFold[] = ["activity", "health", "alerts", "audit"
 
 export function OverviewPage() {
   const [data, setData] = useState<OverviewData | null>(null);
+  const dataRef = useRef<OverviewData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
   const [focus, setFocus] = useState(() => {
@@ -246,8 +253,14 @@ export function OverviewPage() {
       api.listApprovals(),
       api.listSecurityEvents(),
     ]);
+    const prev = dataRef.current;
     if (!statusRes.ok) {
-      setError(statusRes.error);
+      if (prev) {
+        // Refresh failed wholesale: keep every prior source, mark
+        // each stale with its own last-successful read time.
+        const stale = { ...prev, staleSections: Object.keys(prev.sourceReadAt) };
+        dataRef.current = stale; setData(stale);
+      } else setError(statusRes.error);
       setLoading(false);
       return;
     }
@@ -256,32 +269,43 @@ export function OverviewPage() {
     // it must not fail the whole overview.
     const failedSections: string[] = [];
     const permissionDeniedSections: string[] = [];
+    const staleSections: string[] = [];
+    const now = new Date().toISOString();
+    const sourceReadAt: Record<string, string> = { ...(prev?.sourceReadAt ?? {}) };
     const take = <T,>(
       name: string,
       res: { ok: boolean; data?: T; error?: ApiError },
+      prior: T | undefined,
       fallback: T,
     ): T => {
-      if (res.ok && res.data !== undefined) return res.data;
+      if (res.ok && res.data !== undefined) { sourceReadAt[name] = now; return res.data; }
+      // Prior successful read exists: retain it, stale per source.
+      if (prior !== undefined && prev && !prev.failedSections.includes(name)) {
+        staleSections.push(name);
+        return prior;
+      }
       failedSections.push(name);
-      // C-D-C3: a permission denial is not a backend outage — track
-      // it separately so it renders as "missing permission".
       if (!res.ok && res.error?.code === "PERMISSION_DENIED") {
         permissionDeniedSections.push(name);
       }
       return fallback;
     };
-    setData({
+    const next: OverviewData = {
       backendAvailable: statusRes.data.backendAvailable,
-      loadedAt: new Date().toISOString(),
-      users: take("users", usersRes, []),
-      sessions: take("sessions", sessionsRes, []),
-      health: take("health", healthRes, []),
-      audit: take("audit", auditRes, []),
-      approvals: take("approvals", approvalsRes, []),
-      securityEvents: take("security events", eventsRes, []),
+      loadedAt: now,
+      users: take("users", usersRes, prev?.users, []),
+      sessions: take("sessions", sessionsRes, prev?.sessions, []),
+      health: take("health", healthRes, prev?.health, []),
+      audit: take("audit", auditRes, prev?.audit, []),
+      approvals: take("approvals", approvalsRes, prev?.approvals, []),
+      securityEvents: take("security events", eventsRes, prev?.securityEvents, []),
       failedSections,
       permissionDeniedSections,
-    });
+      staleSections,
+      sourceReadAt,
+    };
+    dataRef.current = next;
+    setData(next);
     setLoading(false);
   }, []);
 
@@ -299,7 +323,6 @@ export function OverviewPage() {
         <ErrorState
           title="You do not have permission to view the AAA overview"
           description="Your account is not allowed to read overview data. Ask an administrator to grant the required permission."
-          details={error.message}
           onRetry={() => void load()}
         />
       );
@@ -308,7 +331,6 @@ export function OverviewPage() {
       <ErrorState
         title="Could not load the AAA overview"
         description="The overview data could not be loaded from the local backend."
-        details={error.message}
         onRetry={() => void load()}
       />
     );
@@ -324,7 +346,7 @@ export function OverviewPage() {
     );
   }
 
-  const { backendAvailable, loadedAt, users, sessions, health, audit, approvals, securityEvents, failedSections, permissionDeniedSections } = data;
+  const { backendAvailable, loadedAt, users, sessions, health, audit, approvals, securityEvents, failedSections, permissionDeniedSections, staleSections, sourceReadAt } = data;
   const unavailable = <Badge tone="muted">Unavailable</Badge>;
   const noBackend = "No backend connected";
   const noPermission = "Unavailable — missing permission";
@@ -340,19 +362,21 @@ export function OverviewPage() {
   // card stays Unavailable in preview — no invented metrics.
   const auditRows = isDesignPreview ? PREVIEW_AUDIT : sortedAudit;
   const sectionUnavailable = (name: string) =>
-    !backendAvailable || failedSections.includes(name);
+    failedSections.includes(name) ||
+    (!backendAvailable && !staleSections.includes(name));
   /** C-D-C3: the sub-line for an unavailable section — a permission
    *  denial says so, a backend outage says "No backend connected",
    *  any other failure says the data is not available. */
+  const staleBadge = (name: string) =>
+    staleSections.includes(name) ? <Badge tone="warning">Stale</Badge> : null;
   const sectionSub = (name: string, availableSub: string): string => {
+    if (staleSections.includes(name))
+      return `Stale — refresh failed; showing the read from ${sourceReadAt[name] ? formatTimestamp(sourceReadAt[name]) : "earlier"}`;
     if (!backendAvailable) return noBackend;
     if (permissionDeniedSections.includes(name)) return noPermission;
     if (failedSections.includes(name)) return "Data is not available for this session";
     return availableSub;
   };
-
-  const tacacs = findHealth(health, "tacacs");
-  const radius = findHealth(health, "radius");
 
   const serviceState = (entry: HealthEntry | undefined): ReadingState =>
     !entry
@@ -384,7 +408,7 @@ export function OverviewPage() {
     title: string;
     detail: string;
   }[] = [];
-  if (!backendAvailable) {
+  if (!backendAvailable && staleSections.length === 0) {
     exceptions.push({
       id: "backend",
       tone: "unavailable",
@@ -393,6 +417,14 @@ export function OverviewPage() {
         "The Rust AAA engine did not answer, so no reading below can be trusted as current. Restart the engine, then refresh.",
     });
   } else {
+    for (const name of staleSections) {
+      const label = name.charAt(0).toUpperCase() + name.slice(1);
+      exceptions.push({
+        id: `stale-${name}`, tone: "warning",
+        title: `${label} is stale`,
+        detail: `Refresh failed for this source; values shown are from ${sourceReadAt[name] ? formatTimestamp(sourceReadAt[name]) : "the previous read"}, not current.`,
+      });
+    }
     for (const name of failedSections) {
       const label = name.charAt(0).toUpperCase() + name.slice(1);
       exceptions.push({
@@ -587,8 +619,8 @@ export function OverviewPage() {
 
         <details className="readings-group overview-fold" open={foldOpen("identity")} onToggle={onFold("identity")}>
           <summary className="overview-fold-summary readings-group-summary">
-            <h3 className="readings-group-title">Identity &amp; sessions</h3>
-            {sectionUnavailable("users") || sectionUnavailable("sessions") ? <Badge tone="muted">Unavailable</Badge> : null}
+            <h3 className="readings-group-title">Identity</h3>
+            {sectionUnavailable("users") ? <Badge tone="muted">Unavailable</Badge> : staleBadge("users")}
           </summary>
           <div className="readings-group-grid">
             <ReadingRow
@@ -606,18 +638,26 @@ export function OverviewPage() {
               )}
               state={sectionUnavailable("users") ? "unavailable" : "neutral"}
             />
+          </div>
+        </details>
+
+        <details className="readings-group overview-fold" open={foldOpen("sessions")} onToggle={onFold("sessions")}>
+          <summary className="overview-fold-summary readings-group-summary">
+            <h3 className="readings-group-title">Sessions</h3>
+            {sectionUnavailable("sessions") ? <Badge tone="muted">Unavailable</Badge> : staleBadge("sessions")}
+          </summary>
+          <div className="readings-group-grid">
             <ReadingRow
               label="Active sessions"
-              value={
-                sectionUnavailable("sessions") ? unavailable : activeSessions
-              }
-              sub={sectionSub(
-                "sessions",
-                `Of ${sessions.length} session${sessions.length === 1 ? "" : "s"} in the local list`,
-              )}
-              state={
-                sectionUnavailable("sessions") ? "unavailable" : "neutral"
-              }
+              value={sectionUnavailable("sessions") ? unavailable : activeSessions}
+              sub={sectionSub("sessions", `Of ${sessions.length} session${sessions.length === 1 ? "" : "s"} in the local list`)}
+              state={sectionUnavailable("sessions") ? "unavailable" : "neutral"}
+            />
+            <ReadingRow
+              label="Total sessions"
+              value={sectionUnavailable("sessions") ? unavailable : sessions.length}
+              sub={sectionSub("sessions", "Sessions in the local list")}
+              state={sectionUnavailable("sessions") ? "unavailable" : "neutral"}
             />
           </div>
         </details>
@@ -625,7 +665,7 @@ export function OverviewPage() {
         <details className="readings-group overview-fold" open={foldOpen("auth")} onToggle={onFold("auth")}>
           <summary className="overview-fold-summary readings-group-summary">
             <h3 className="readings-group-title">Authentication &amp; approvals</h3>
-            {sectionUnavailable("audit") || sectionUnavailable("approvals") ? <Badge tone="muted">Unavailable</Badge> : null}
+            {sectionUnavailable("audit") || sectionUnavailable("approvals") ? <Badge tone="muted">Unavailable</Badge> : <>{staleBadge("audit")}{staleBadge("approvals")}</>}
           </summary>
           <div className="readings-group-grid">
             <ReadingRow
@@ -677,36 +717,40 @@ export function OverviewPage() {
           </div>
         </details>
 
+        <details className="readings-group overview-fold" open={foldOpen("security")} onToggle={onFold("security")}>
+          <summary className="overview-fold-summary readings-group-summary">
+            <h3 className="readings-group-title">Security events</h3>
+            {sectionUnavailable("security events") ? <Badge tone="muted">Unavailable</Badge> : staleBadge("security events")}
+          </summary>
+          <div className="readings-group-grid">
+            <ReadingRow label="Critical events"
+              value={sectionUnavailable("security events") ? unavailable : securityEvents.filter((e) => e.severity === "critical").length}
+              sub={sectionSub("security events", "Critical-severity events returned by this read")}
+              state={sectionUnavailable("security events") ? "unavailable" : securityEvents.some((e) => e.severity === "critical") ? "danger" : "ok"} />
+            <ReadingRow label="Warning events"
+              value={sectionUnavailable("security events") ? unavailable : securityEvents.filter((e) => e.severity === "warning").length}
+              sub={sectionSub("security events", "Warning-severity events returned by this read")}
+              state={sectionUnavailable("security events") ? "unavailable" : securityEvents.some((e) => e.severity === "warning") ? "attention" : "ok"} />
+            <ReadingRow label="Unacknowledged events"
+              value={sectionUnavailable("security events") ? unavailable : securityEvents.filter((e) => !e.acknowledgedBy).length}
+              sub={sectionSub("security events", "Events with no acknowledgement recorded")}
+              state={sectionUnavailable("security events") ? "unavailable" : "neutral"} />
+          </div>
+        </details>
+
         <details className="readings-group overview-fold" open={foldOpen("services")} onToggle={onFold("services")}>
           <summary className="overview-fold-summary readings-group-summary">
             <h3 className="readings-group-title">AAA services</h3>
-            {sectionUnavailable("health") ? <Badge tone="muted">Unavailable</Badge> : null}
+            {sectionUnavailable("health") ? <Badge tone="muted">Unavailable</Badge> : staleBadge("health")}
           </summary>
           <div className="readings-group-grid">
-            <ReadingRow
-              label="TACACS+ service status"
-              value={
-                tacacs ? (
-                  <ServiceStateBadge state={tacacs.state} />
-                ) : (
-                  unavailable
-                )
-              }
-              sub={serviceSub(tacacs)}
-              state={serviceState(tacacs)}
-            />
-            <ReadingRow
-              label="RADIUS service status"
-              value={
-                radius ? (
-                  <ServiceStateBadge state={radius.state} />
-                ) : (
-                  unavailable
-                )
-              }
-              sub={serviceSub(radius)}
-              state={serviceState(radius)}
-            />
+            {HEALTH_ROWS.map((row) => { const entry = findHealth(health, row.match); return (
+            <ReadingRow key={row.name}
+              label={`${row.name} status`}
+              value={entry ? <ServiceStateBadge state={entry.state} /> : unavailable}
+              sub={serviceSub(entry)}
+              state={serviceState(entry)}
+            />); })}
           </div>
         </details>
       </section>

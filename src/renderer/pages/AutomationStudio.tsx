@@ -268,7 +268,7 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     setLoading(false);
     // Apply queue sources even if definitions fail: an Approvals
     // reconcile must not be held hostage by an unrelated source.
-    if (inst.ok) { setInstances(inst.data); setInstancesError(null); } else setInstancesError(inst.error.message);
+    if (inst.ok) { setInstances(inst.data); setInstancesError(null); } else setInstancesError(safeRunError(inst.error));
     if (sch.ok) setSchemas(sch.data);
     if (appr.ok) { setApprovals(appr.data); setApprovalsError(null); }
     else setApprovalsError(appr.error.message);
@@ -1897,6 +1897,20 @@ function ApprovalsQueue({ waiting, instancesError, approvals, approvalsError, ca
   );
 }
 
+/** Raw engine error text can embed inputs/outputs/paths — never
+ *  shown in Runs. Only a safe category + stable code. */
+function safeRunError(error: { code?: string; message?: string }): string {
+  const code = error.code && /^[A-Z][A-Z0-9_]*$/.test(error.code) ? error.code : null;
+  const base = code === "PERMISSION_DENIED"
+    ? "Permission denied — your role cannot do this; the engine refused it."
+    : code === "CONFLICT" || code === "VERSION_CONFLICT"
+      ? "Conflict — the run changed since it was read. Refresh and retry."
+      : code === "NOT_FOUND"
+        ? "Not found — the engine has no such run. Refresh."
+        : "The engine refused or could not complete this. Refresh; if it persists, check engine logs.";
+  return code ? `${base} (${code})` : base;
+}
+
 /* ---------------- Runs #46 ----------------
  * Scoped ledger + inspector. Real engine instances only: a run's
  * status is whatever the engine recorded — unknown statuses fail
@@ -1992,7 +2006,7 @@ function RunsLedger({ definitions, instances, instancesError, canManage, canSign
   const fetchDetail = useCallback(async (id: string) => {
     setDetail({ forId: id, status: "loading" });
     const res = await getApi().describeWorkflow(id);
-    if (!res.ok) setDetail({ forId: id, status: "error", message: res.error.message });
+    if (!res.ok) setDetail({ forId: id, status: "error", message: safeRunError(res.error) });
     else setDetail({ forId: id, status: "ok", data: res.data });
     return res.ok;
   }, []);
@@ -2014,11 +2028,11 @@ function RunsLedger({ definitions, instances, instancesError, canManage, canSign
       notify("error", `${done} But refreshing failed — run state is unknown here; use Refresh.`);
     }
   };
-  const run = async (fn: () => Promise<{ ok: true; data: WorkflowInstance } | { ok: false; error: { message: string } }>, done: (i: WorkflowInstance) => string) => {
+  const run = async (fn: () => Promise<{ ok: true; data: WorkflowInstance } | { ok: false; error: { code?: string; message: string } }>, done: (i: WorkflowInstance) => string) => {
     setBusy(true);
     const res = await fn();
     setConfirm(null);
-    if (!res.ok) { setBusy(false); notify("error", res.error.message); return false; }
+    if (!res.ok) { setBusy(false); notify("error", safeRunError(res.error)); return false; }
     setSelected(res.data.id);
     await reconcile(done(res.data), res.data.id);
     setBusy(false);
@@ -2255,8 +2269,8 @@ function RunsLedger({ definitions, instances, instancesError, canManage, canSign
                         {detailFor.data.steps.map((s) => (
                           <li key={s.id}>
                             <code>{s.stepKey}</code> — {stepStatusLabel(s.status)} · attempt {s.attempt}/{s.maxAttempts}
-                            {s.errorCode ? <> · <code>{s.errorCode}</code></> : null}
-                            {s.outputRef ? <> · output <code>{s.outputRef}</code></> : null}
+                            {s.errorCode && /^[A-Za-z0-9_.-]+$/.test(s.errorCode) ? <> · <code>{s.errorCode}</code></> : s.errorCode ? <> · error recorded</> : null}
+                            {s.outputRef ? <> · output recorded (not shown)</> : null}
                             {s.status === "state-check" ? (
                               <div className="studio-runs-inspector-actions">
                                 <span className="studio-sub">Uncertain after restart — verify reality before recording an outcome; never blindly re-execute.</span>
