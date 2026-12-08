@@ -1363,3 +1363,39 @@ test("itsm sla #58 workspace contract", () => {
   assert.match(tail, /\.itsm--scoped\.itsm--sla/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("itsm sla #58 P0 pause/matching/pin/no-policy contract", () => {
+  const page = read("src/renderer/pages/Sla.tsx");
+  const card = read("src/renderer/components/SlaStatus.tsx");
+  const rust = read("rust/src/itsm_step4.rs");
+  const itsm = read("rust/src/itsm.rs");
+  const migrations = read("rust/src/migrations.rs");
+  // No-policy is an engine verdict, unknown stays unknown.
+  assert.match(card, /slaStatus === "no-policy"/);
+  assert.match(card, /Unknown — unevaluated/);
+  assert.match(card, /not &ldquo;no SLA&rdquo; and not on track/);
+  assert.match(card, /last engine evaluation/);
+  assert.doesNotMatch(card, /No SLA policy applies to this \{recordKind\}\. The engine assigns/);
+  // pauseOnPending honest: incident-only, requests not applicable.
+  assert.match(page, /requests\s+have no pending-requester state/);
+  assert.match(page, /values\.recordType === "incident" &&/);
+  assert.match(rust, /pauseOnPendingRequester applies to incidents only/);
+  assert.match(itsm, /pause_on_pending_requester/);
+  // Matching: specificity, malformed scope fail-closed, explicit
+  // inactive does not fall through.
+  assert.match(rust, /sla_scope_specificity/);
+  assert.match(rust, /never silently falls through/);
+  assert.match(rust, /validate_sla_scope/);
+  // Version pin / explicit rebaseline, persisted in v32.
+  assert.match(migrations, /MIGRATION_V32_SQL/);
+  assert.match(migrations, /calendar_snapshot_json/);
+  assert.match(rust, /pinned baseline/);
+  assert.match(rust, /"rebaselined": rebaseline/);
+  assert.match(page, /pinned v\$\{r\.policyVersion\}/);
+  assert.match(page, /until explicitly rebaselined/);
+  // Pause clock freezes elapsed; resume counts working minutes once.
+  assert.match(rust, /Elapsed working time freezes at the pause start/);
+  assert.match(rust, /added ONCE to the record total/);
+  assert.match(rust, /start_sla_pause/);
+  assert.match(rust, /stop_sla_pause/);
+});

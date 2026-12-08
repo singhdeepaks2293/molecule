@@ -3854,6 +3854,7 @@ fn execute_step_action(
                 &workflow_session_ctx(),
                 instance.correlation_id.as_deref(),
                 Some(&instance.trigger_event_id),
+                false,
             ) {
                 Ok(v) => StepOutcome::Completed {
                     detail: format!(

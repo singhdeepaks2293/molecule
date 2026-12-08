@@ -485,6 +485,9 @@ export interface ServiceRequest {
   fulfilmentBreached: boolean;
   slaPaused: boolean;
   totalPausedMinutes: number;
+  slaStatus?: string | null;
+  slaEvaluatedAt?: string | null;
+  slaPauseStartedAt?: string | null;
   linkedChangeId?: string | null;
   linkedIncidentId?: string | null;
   /** Engine `configuration_item_ids_json`. */
@@ -1267,6 +1270,12 @@ export interface SlaEvaluation {
   pausedTotalMinutes: number;
   pauseStartedAt?: string | null;
   evaluatedAt: string;
+  policyVersion?: number | null;
+  calendarId?: string | null;
+  calendarVersion?: number | null;
+  targetMinutes?: number | null;
+  warningPercent?: number | null;
+  pauseOnPendingRequester?: boolean | null;
 }
 
 /** "Over by" minutes for a breached evaluation, from the STORED
@@ -1283,6 +1292,9 @@ export function slaOverByMinutes(ev: SlaEvaluation): number | null {
 }
 
 export interface SlaStatus {
+  /** Engine verdict: "evaluated" | "no-policy" | null/undefined = never evaluated (unknown, not no-policy). */
+  slaStatus?: string | null;
+  slaEvaluatedAt?: string | null;
   policyId?: string | null;
   policyName?: string | null;
   responseDueAt?: string | null;
@@ -2146,7 +2158,7 @@ export const PREVIEW_SLA_POLICIES: SlaPolicy[] = [
     calendarId: "cal-business",
     calendarName: "Business hours (Asia/Kolkata)",
     warningPercent: 75,
-    pauseOnPendingRequester: true,
+    pauseOnPendingRequester: false,
     escalation: { warningNotify: ["assignment-group"], breachNotify: ["assignment-group", "manager"] },
     active: true,
     version: 1,

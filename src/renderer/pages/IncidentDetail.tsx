@@ -762,6 +762,8 @@ export function IncidentDetailPage({ number }: { number: string }) {
         <SlaStatusCard
           recordKind="incident"
           status={{
+            slaStatus: inc.slaStatus ?? null,
+            slaEvaluatedAt: inc.slaEvaluatedAt ?? null,
             policyId: inc.slaPolicyId ?? null,
             policyName: inc.slaPolicyId ?? null,
             responseDueAt: inc.responseDueAt ?? null,

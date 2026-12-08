@@ -222,15 +222,23 @@ function PolicyForm({
           hint="Escalation warning fires at this percentage of the target (e.g. 75)."
           {...form.fieldProps("warningPercent")}
         />
-        <Select
-          label="Pause while pending requester"
-          disabled={!!policy}
-          options={[
-            { value: "yes", label: "Yes — the clock pauses while waiting on the requester" },
-            { value: "no", label: "No — the clock keeps running" },
-          ]}
-          {...form.fieldProps("pauseOnPendingRequester")}
-        />
+        {form.values.recordType === "request" ? (
+          <p className="form-note" role="note">
+            Pause while pending requester: not applicable — requests
+            have no pending-requester state, so a request SLA clock
+            does not pause for pending. (Incident policies only.)
+          </p>
+        ) : (
+          <Select
+            label="Pause while pending requester"
+            disabled={!!policy}
+            options={[
+              { value: "yes", label: "Yes — the clock pauses while pending awaiting the requester" },
+              { value: "no", label: "No — the clock keeps running while pending" },
+            ]}
+            {...form.fieldProps("pauseOnPendingRequester")}
+          />
+        )}
         <fieldset>
           <legend>Targets per priority (minutes)</legend>
           <table>
@@ -599,7 +607,10 @@ export function SlaPage() {
       fulfilmentMinutes,
       calendarId: values.calendarId,
       warningPercent: Number(values.warningPercent) || 75,
-      pauseOnPendingRequester: values.pauseOnPendingRequester === "yes",
+      // Incident-only behaviour; never claim it for requests.
+      pauseOnPendingRequester:
+        values.recordType === "incident" &&
+        values.pauseOnPendingRequester === "yes",
     };
     if (isDesignPreview) {
       notify("success", "Preview only — no backend change was made");
@@ -716,7 +727,8 @@ export function SlaPage() {
       header: "Policy",
       sortable: true,
       sortValue: (r) => policies.find((p) => p.id === r.policyId)?.name ?? r.policyId,
-      render: (r) => policies.find((p) => p.id === r.policyId)?.name ?? r.policyId,
+      render: (r) =>
+        `${policies.find((p) => p.id === r.policyId)?.name ?? r.policyId}${r.policyVersion ? ` (pinned v${r.policyVersion})` : " (version not pinned)"}`,
     },
     {
       key: "state",
@@ -870,7 +882,8 @@ export function SlaPage() {
                     <div><dt>Applies to</dt><dd>{p.recordType === "incident" || p.recordType === "request" ? p.recordType : "Unknown record type"}{Object.keys(p.scope ?? {}).length > 0 ? " — scoped (scope recorded, not shown)" : " — any record of this type"}</dd></div>
                     <div><dt>Calendar</dt><dd>{p.calendarName ?? p.calendarId ?? "24x7 (no calendar)"}</dd></div>
                     <div><dt>Warning at</dt><dd>{p.warningPercent}% of target</dd></div>
-                    <div><dt>Pause</dt><dd>{p.pauseOnPendingRequester ? "Pauses while pending the requester" : "Does not pause while pending the requester"}</dd></div>
+                    <div><dt>Pause</dt><dd>{p.recordType === "request" ? "Not applicable — requests have no pending-requester state; the clock does not pause for pending" : p.pauseOnPendingRequester ? "Pauses while pending awaiting the requester" : "Does not pause while pending — the clock keeps running"}</dd></div>
+                    <div><dt>Version</dt><dd>v{p.version} — records keep the policy/calendar version they were baselined under until explicitly rebaselined</dd></div>
                     {p.escalation && Object.keys(p.escalation).length > 0 ? (
                       <div>
                         <dt>Escalation</dt>

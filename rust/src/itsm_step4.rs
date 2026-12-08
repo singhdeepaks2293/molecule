@@ -3418,6 +3418,21 @@ fn request_json(engine: &Engine, row: &RequestRow) -> Result<Value, ApiError> {
     put("slaPaused", json!(row.sla_paused));
     put("totalPausedMinutes", json!(row.total_paused_minutes));
     put("slaPolicyId", json!(row.sla_policy_id));
+    let (sla_status, sla_evaluated_at, sla_pause_started_at): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = engine
+        .conn
+        .query_row(
+            "SELECT sla_status, sla_evaluated_at, sla_pause_started_at FROM itsm_requests WHERE id = ?1",
+            params![row.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap_or((None, None, None));
+    put("slaStatus", json!(sla_status));
+    put("slaEvaluatedAt", json!(sla_evaluated_at));
+    put("slaPauseStartedAt", json!(sla_pause_started_at));
     put(
         "configurationItemIds",
         json!(parse_str_array_json_value(&row.ci_ids_json)),
@@ -7797,6 +7812,106 @@ fn policy_json(pol: &SlaPolicy) -> Value {
     })
 }
 
+/// Snapshot of everything calendar arithmetic reads, pinned on an
+/// evaluation at baseline time so a later calendar edit cannot
+/// silently move a live record's deadline or elapsed time.
+fn calendar_snapshot_json(cal: &SlaCalendar) -> String {
+    json!({
+        "id": cal.id, "name": cal.name, "timezone": cal.timezone,
+        "offsetMinutes": cal.offset_minutes,
+        "dstTransitions": serde_json::from_str::<Value>(&cal.dst_transitions_json).unwrap_or(json!([])),
+        "workingHours": serde_json::from_str::<Value>(&cal.working_hours_json).unwrap_or(json!({})),
+        "holidays": serde_json::from_str::<Value>(&cal.holidays_json).unwrap_or(json!([])),
+        "active": cal.active, "version": cal.version,
+    })
+    .to_string()
+}
+
+fn calendar_from_snapshot(snapshot: &str) -> Option<SlaCalendar> {
+    let v: Value = serde_json::from_str(snapshot).ok()?;
+    Some(SlaCalendar {
+        id: v.get("id")?.as_str()?.to_string(),
+        name: v.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+        timezone: v.get("timezone").and_then(|x| x.as_str()).unwrap_or("UTC").to_string(),
+        offset_minutes: v.get("offsetMinutes").and_then(|x| x.as_i64()).unwrap_or(0),
+        dst_transitions_json: v.get("dstTransitions").map(|x| x.to_string()).unwrap_or_else(|| "[]".into()),
+        working_hours_json: v.get("workingHours").map(|x| x.to_string()).unwrap_or_else(|| "{}".into()),
+        holidays_json: v.get("holidays").map(|x| x.to_string()).unwrap_or_else(|| "[]".into()),
+        active: v.get("active").and_then(|x| x.as_bool()).unwrap_or(true),
+        version: v.get("version").and_then(|x| x.as_i64()).unwrap_or(0),
+    })
+}
+
+/// Policy scope is exactly {categories?: string[], catalogItemIds?:
+/// string[]}. Anything else is refused at creation and never
+/// matches at evaluation — an unknown/malformed scope must not
+/// silently widen to "matches everything".
+fn validate_sla_scope(params: &Value) -> Result<Value, ApiError> {
+    let Some(scope) = params.get("scope") else {
+        return Ok(json!({}));
+    };
+    let obj = scope
+        .as_object()
+        .ok_or_else(|| ApiError::validation("scope must be an object"))?;
+    for (key, value) in obj {
+        if key != "categories" && key != "catalogItemIds" {
+            return Err(ApiError::validation(format!(
+                "scope has unknown key '{key}' (supported: categories, catalogItemIds)"
+            )));
+        }
+        let arr = value.as_array().ok_or_else(|| {
+            ApiError::validation(format!("scope.{key} must be an array of strings"))
+        })?;
+        for item in arr {
+            if item.as_str().map(|t| t.trim().is_empty()).unwrap_or(true) {
+                return Err(ApiError::validation(format!(
+                    "scope.{key} must contain non-empty strings only"
+                )));
+            }
+        }
+    }
+    Ok(scope.clone())
+}
+
+/// Scope match specificity: None = does not match (including a
+/// malformed stored scope, fail-closed); Some(0) = unscoped
+/// catch-all; +1 per constrained dimension that matches. A scoped
+/// policy therefore always beats the catch-all, whatever its name.
+fn sla_scope_specificity(
+    scope_json: &str,
+    category: Option<&str>,
+    catalog_item_id: Option<&str>,
+) -> Option<i64> {
+    let scope: Value = serde_json::from_str(scope_json).ok()?;
+    let obj = scope.as_object()?;
+    let mut specificity = 0i64;
+    for (key, value) in obj {
+        let wanted: Vec<&str> = match value.as_array() {
+            Some(arr) => {
+                let mut out = Vec::new();
+                for item in arr {
+                    out.push(item.as_str()?);
+                }
+                out
+            }
+            None => return None,
+        };
+        if wanted.is_empty() {
+            continue;
+        }
+        let actual = match key.as_str() {
+            "categories" => category,
+            "catalogItemIds" => catalog_item_id,
+            _ => return None,
+        };
+        match actual {
+            Some(a) if wanted.contains(&a) => specificity += 1,
+            _ => return None,
+        }
+    }
+    Some(specificity)
+}
+
 /// UTC offset (minutes) in effect at a UTC instant: the base offset,
 /// overridden by the latest DST transition at or before the instant.
 fn offset_at(cal: &SlaCalendar, utc: chrono::DateTime<chrono::Utc>) -> i64 {
@@ -8050,6 +8165,21 @@ pub fn create_sla_policy(engine: &Engine, params: &Value) -> Result<Value, ApiEr
     let response = validate_minutes_map(params, "responseMinutes")?;
     let resolution = validate_minutes_map(params, "resolutionMinutes")?;
     let fulfilment = validate_minutes_map(params, "fulfilmentMinutes")?;
+    let scope = validate_sla_scope(params)?;
+    // pauseOnPendingRequester is an incident pending-state behaviour;
+    // requests have no pending-requester state, so claiming the
+    // clock pauses for them would be a lie. Refuse it loudly.
+    let pause_on_pending = match params.get("pauseOnPendingRequester") {
+        Some(v) => v.as_bool().ok_or_else(|| {
+            ApiError::validation("pauseOnPendingRequester must be a boolean")
+        })?,
+        None => record_type == "incident",
+    };
+    if pause_on_pending && record_type != "incident" {
+        return Err(ApiError::validation(
+            "pauseOnPendingRequester applies to incidents only: requests have no pending-requester state and their SLA clock does not pause for pending",
+        ));
+    }
     let warning_percent = p_opt_i64(params, "warningPercent").unwrap_or(75);
     if !(1..=99).contains(&warning_percent) {
         return Err(ApiError::validation("warningPercent must be 1-99"));
@@ -8078,13 +8208,13 @@ pub fn create_sla_policy(engine: &Engine, params: &Value) -> Result<Value, ApiEr
                     id2,
                     name,
                     record_type,
-                    params.get("scope").map(|v| v.to_string()).unwrap_or_else(|| "{}".to_string()),
+                    scope.to_string(),
                     response.to_string(),
                     resolution.to_string(),
                     fulfilment.to_string(),
                     calendar_id,
                     warning_percent,
-                    p_bool(params, "pauseOnPendingRequester", true) as i64,
+                    pause_on_pending as i64,
                     params.get("escalation").map(|v| v.to_string()).unwrap_or_else(|| "{}".to_string()),
                     ctx_username,
                     now_str(),
@@ -8541,24 +8671,43 @@ pub fn update_sla_calendar(engine: &Engine, params: &Value) -> Result<Value, Api
     Ok(calendar_json(&cal))
 }
 
-/// Find the active policy that applies to a record: the record's own
-/// slaPolicyId wins; otherwise the first active policy of the record
-/// type whose scope matches (empty scope matches everything).
-fn applicable_policy(
+/// Find the active policy that applies to a record. Returns the
+/// policy plus, when none applies, the honest reason. Rules:
+/// * an explicitly assigned policy is authoritative: if it is
+///   inactive or for the other record type, NO policy applies —
+///   evaluation never silently falls through to a different policy;
+/// * otherwise the most specific scope match wins (scoped beats
+///   the unscoped catch-all); ties break deterministically by
+///   name then id;
+/// * a malformed/unknown stored scope never matches.
+pub(crate) fn applicable_policy(
     conn: &Connection,
     record_type: &str,
     sla_policy_id: Option<&str>,
     category: Option<&str>,
     catalog_item_id: Option<&str>,
-) -> Result<Option<SlaPolicy>, ApiError> {
-    if let Some(pid) = sla_policy_id {
+) -> Result<(Option<SlaPolicy>, Option<String>), ApiError> {
+    if let Some(pid) = sla_policy_id.filter(|id| !id.is_empty()) {
         let pol = load_policy(conn, pid)?;
-        if pol.active && pol.record_type == record_type {
-            return Ok(Some(pol));
+        if pol.record_type != record_type {
+            return Ok((
+                None,
+                Some(format!(
+                    "assigned SLA policy '{pid}' is a '{}' policy, not a '{record_type}' policy",
+                    pol.record_type
+                )),
+            ));
         }
+        if !pol.active {
+            return Ok((
+                None,
+                Some(format!("assigned SLA policy '{pid}' is inactive")),
+            ));
+        }
+        return Ok((Some(pol), None));
     }
     let mut stmt = conn
-        .prepare("SELECT id, name, record_type, scope_json, response_minutes_json, resolution_minutes_json, fulfilment_minutes_json, calendar_id, warning_percent, pause_on_pending_requester, escalation_json, active, version FROM itsm_sla_policies WHERE record_type = ?1 AND active = 1 ORDER BY name ASC")
+        .prepare("SELECT id, name, record_type, scope_json, response_minutes_json, resolution_minutes_json, fulfilment_minutes_json, calendar_id, warning_percent, pause_on_pending_requester, escalation_json, active, version FROM itsm_sla_policies WHERE record_type = ?1 AND active = 1 ORDER BY name ASC, id ASC")
         .map_err(ApiError::from)?;
     let rows = stmt
         .query_map(params![record_type], |r| {
@@ -8579,42 +8728,76 @@ fn applicable_policy(
             })
         })
         .map_err(ApiError::from)?;
+    let mut best: Option<(i64, SlaPolicy)> = None;
     for row in rows {
         let pol = row.map_err(ApiError::from)?;
-        let scope: Value = serde_json::from_str(&pol.scope_json).unwrap_or(json!({}));
-        let categories: Vec<String> = scope
-            .get("categories")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let items: Vec<String> = scope
-            .get("catalogItemIds")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !categories.is_empty() {
-            match category {
-                Some(c) if categories.iter().any(|x| x == c) => {}
-                _ => continue,
-            }
+        let Some(specificity) =
+            sla_scope_specificity(&pol.scope_json, category, catalog_item_id)
+        else {
+            continue;
+        };
+        // Rows arrive name/id ordered; a strictly more specific
+        // scope replaces the incumbent, equal specificity keeps
+        // the deterministic first.
+        if best.as_ref().map(|(b, _)| specificity > *b).unwrap_or(true) {
+            best = Some((specificity, pol));
         }
-        if !items.is_empty() {
-            match catalog_item_id {
-                Some(i) if items.iter().any(|x| x == i) => {}
-                _ => continue,
-            }
-        }
-        return Ok(Some(pol));
     }
-    Ok(None)
+    match best {
+        Some((_, pol)) => Ok((Some(pol), None)),
+        None => Ok((
+            None,
+            Some(format!(
+                "no active {record_type} SLA policy scope matches this record"
+            )),
+        )),
+    }
+}
+
+/// One stored evaluation row, including its pinned baseline.
+struct StoredEvaluation {
+    policy_id: String,
+    state: String,
+    warned_at: Option<String>,
+    breached_at: Option<String>,
+    pause_started_at: Option<String>,
+    policy_version: Option<i64>,
+    calendar_version: Option<i64>,
+    target_minutes: Option<i64>,
+    warning_percent: Option<i64>,
+    pause_on_pending_requester: Option<bool>,
+    calendar_snapshot_json: Option<String>,
+}
+
+fn stored_evaluation(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    target: &str,
+) -> Result<Option<StoredEvaluation>, ApiError> {
+    conn.query_row(
+        "SELECT policy_id, state, warned_at, breached_at, pause_started_at, policy_version, calendar_version, target_minutes, warning_percent, pause_on_pending_requester, calendar_snapshot_json FROM itsm_sla_evaluations WHERE entity_type = ?1 AND entity_id = ?2 AND target = ?3",
+        params![entity_type, entity_id, target],
+        |r| {
+            Ok(StoredEvaluation {
+                policy_id: r.get(0)?,
+                state: r.get(1)?,
+                warned_at: r.get(2)?,
+                breached_at: r.get(3)?,
+                pause_started_at: r.get(4)?,
+                policy_version: r.get(5)?,
+                calendar_version: r.get(6)?,
+                target_minutes: r.get(7)?,
+                warning_percent: r.get(8)?,
+                pause_on_pending_requester: r
+                    .get::<_, Option<i64>>(9)?
+                    .map(|v| v != 0),
+                calendar_snapshot_json: r.get(10)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(ApiError::from)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8630,9 +8813,25 @@ fn upsert_evaluation(
     breached_at: Option<String>,
     paused_total: i64,
     pause_started_at: Option<String>,
+    policy_version: i64,
+    calendar: &SlaCalendar,
+    target_minutes: i64,
+    warning_percent: i64,
+    pause_on_pending_requester: bool,
+    reset_history: bool,
 ) -> Result<(), ApiError> {
+    // warned/breached history is preserved across ordinary
+    // re-evaluations; only an explicit rebaseline (or a policy
+    // switch, which is a rebaseline) resets it.
+    let history = if reset_history {
+        "warned_at = excluded.warned_at, breached_at = excluded.breached_at"
+    } else {
+        "warned_at = COALESCE(itsm_sla_evaluations.warned_at, excluded.warned_at), breached_at = COALESCE(itsm_sla_evaluations.breached_at, excluded.breached_at)"
+    };
     conn.execute(
-        "INSERT INTO itsm_sla_evaluations(id, entity_type, entity_id, policy_id, target, due_at, state, warned_at, breached_at, paused_total_minutes, pause_started_at, evaluated_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?12) ON CONFLICT(entity_type, entity_id, target) DO UPDATE SET policy_id = excluded.policy_id, due_at = excluded.due_at, state = excluded.state, warned_at = COALESCE(itsm_sla_evaluations.warned_at, excluded.warned_at), breached_at = COALESCE(itsm_sla_evaluations.breached_at, excluded.breached_at), paused_total_minutes = excluded.paused_total_minutes, pause_started_at = excluded.pause_started_at, evaluated_at = excluded.evaluated_at, updated_at = excluded.updated_at",
+        &format!(
+            "INSERT INTO itsm_sla_evaluations(id, entity_type, entity_id, policy_id, target, due_at, state, warned_at, breached_at, paused_total_minutes, pause_started_at, evaluated_at, created_at, updated_at, policy_version, calendar_id, calendar_version, target_minutes, warning_percent, pause_on_pending_requester, calendar_snapshot_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19) ON CONFLICT(entity_type, entity_id, target) DO UPDATE SET policy_id = excluded.policy_id, due_at = excluded.due_at, state = excluded.state, {history}, paused_total_minutes = excluded.paused_total_minutes, pause_started_at = excluded.pause_started_at, evaluated_at = excluded.evaluated_at, updated_at = excluded.updated_at, policy_version = excluded.policy_version, calendar_id = excluded.calendar_id, calendar_version = excluded.calendar_version, target_minutes = excluded.target_minutes, warning_percent = excluded.warning_percent, pause_on_pending_requester = excluded.pause_on_pending_requester, calendar_snapshot_json = excluded.calendar_snapshot_json"
+        ),
         params![
             crypto::new_uuid(),
             entity_type,
@@ -8646,10 +8845,244 @@ fn upsert_evaluation(
             paused_total,
             pause_started_at,
             now_str(),
+            policy_version,
+            calendar.id,
+            calendar.version,
+            target_minutes,
+            warning_percent,
+            pause_on_pending_requester as i64,
+            calendar_snapshot_json(calendar),
         ],
     )
     .map_err(ApiError::from)?;
     Ok(())
+}
+
+/// Persisted pause state of a record (v32 columns).
+pub(crate) struct SlaPauseState {
+    pub paused: bool,
+    pub pause_started_at: Option<String>,
+    pub pause_source: Option<String>,
+    pub total_paused_minutes: i64,
+}
+
+pub(crate) fn parse_instant_pub(
+    s: &str,
+) -> Result<chrono::DateTime<chrono::Utc>, ApiError> {
+    parse_instant(s)
+}
+
+pub(crate) fn sla_table(entity_type: &str) -> Result<&'static str, ApiError> {
+    match entity_type {
+        "incident" => Ok("itsm_incidents"),
+        "request" => Ok("itsm_requests"),
+        _ => Err(ApiError::validation(
+            "entityType must be 'incident' or 'request'",
+        )),
+    }
+}
+
+pub(crate) fn sla_pause_state(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+) -> Result<Option<SlaPauseState>, ApiError> {
+    let table = sla_table(entity_type)?;
+    conn.query_row(
+        &format!(
+            "SELECT sla_paused, sla_pause_started_at, sla_pause_source, total_paused_minutes FROM {table} WHERE id = ?1 AND deleted_at IS NULL"
+        ),
+        params![entity_id],
+        |r| {
+            Ok(SlaPauseState {
+                paused: r.get::<_, i64>(0)? != 0,
+                pause_started_at: r.get(1)?,
+                pause_source: r.get(2)?,
+                total_paused_minutes: r.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(ApiError::from)
+}
+
+/// Calendar arithmetic for a record's pause: the pinned snapshot
+/// when an evaluation exists, else the applicable policy's
+/// calendar, else 24x7. Never the renderer's clock/calendar.
+fn pause_calendar(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+) -> Result<SlaCalendar, ApiError> {
+    let snapshot: Option<String> = conn
+        .query_row(
+            "SELECT calendar_snapshot_json FROM itsm_sla_evaluations WHERE entity_type = ?1 AND entity_id = ?2 AND calendar_snapshot_json IS NOT NULL LIMIT 1",
+            params![entity_type, entity_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .flatten();
+    if let Some(cal) = snapshot.as_deref().and_then(calendar_from_snapshot) {
+        return Ok(cal);
+    }
+    let table = sla_table(entity_type)?;
+    let policy_id: Option<String> = conn
+        .query_row(
+            &format!("SELECT sla_policy_id FROM {table} WHERE id = ?1"),
+            params![entity_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .flatten();
+    if let Some(pid) = policy_id {
+        if let Ok(pol) = load_policy(conn, &pid) {
+            if let Ok(cal) = load_calendar(conn, &pol.calendar_id) {
+                return Ok(cal);
+            }
+        }
+    }
+    Ok(SlaCalendar {
+        id: "cal-24x7".into(),
+        name: "24x7".into(),
+        timezone: "UTC".into(),
+        offset_minutes: 0,
+        dst_transitions_json: "[]".into(),
+        working_hours_json: "{}".into(),
+        holidays_json: "[]".into(),
+        active: true,
+        version: 0,
+    })
+}
+
+/// Start the pause clock (idempotent: an already-paused record
+/// keeps its original start; the first source wins).
+pub(crate) fn start_sla_pause(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    source: &str,
+    at: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, ApiError> {
+    let table = sla_table(entity_type)?;
+    let Some(state) = sla_pause_state(conn, entity_type, entity_id)? else {
+        return Err(ApiError::validation(format!(
+            "{entity_type} not found: {entity_id}"
+        )));
+    };
+    if state.paused && state.pause_started_at.is_some() {
+        return Ok(false);
+    }
+    conn.execute(
+        &format!(
+            "UPDATE {table} SET sla_paused = 1, sla_pause_started_at = COALESCE(sla_pause_started_at, ?1), sla_pause_source = COALESCE(sla_pause_source, ?2) WHERE id = ?3"
+        ),
+        params![at.to_rfc3339(), source, entity_id],
+    )
+    .map_err(ApiError::from)?;
+    conn.execute(
+        "UPDATE itsm_sla_evaluations SET pause_started_at = COALESCE(pause_started_at, ?1) WHERE entity_type = ?2 AND entity_id = ?3",
+        params![at.to_rfc3339(), entity_type, entity_id],
+    )
+    .map_err(ApiError::from)?;
+    Ok(true)
+}
+
+/// Stop the pause clock: the paused interval is converted to
+/// *working* minutes on the pinned calendar (a weekend pause on a
+/// business calendar adds nothing), added ONCE to the record total
+/// (not once per target), and every stored due date shifts forward
+/// by that many working minutes. Returns the working minutes
+/// paused, or None when the clock was not paused (or, with
+/// `only_source`, was paused for a different reason — leaving
+/// pending must not cancel a manual pause).
+pub(crate) fn stop_sla_pause(
+    conn: &Connection,
+    entity_type: &str,
+    entity_id: &str,
+    at: chrono::DateTime<chrono::Utc>,
+    only_source: Option<&str>,
+) -> Result<Option<i64>, ApiError> {
+    let table = sla_table(entity_type)?;
+    let Some(state) = sla_pause_state(conn, entity_type, entity_id)? else {
+        return Err(ApiError::validation(format!(
+            "{entity_type} not found: {entity_id}"
+        )));
+    };
+    if !state.paused {
+        return Ok(None);
+    }
+    if let Some(source) = only_source {
+        if state.pause_source.as_deref() != Some(source) {
+            return Ok(None);
+        }
+    }
+    let cal = pause_calendar(conn, entity_type, entity_id)?;
+    let started = match &state.pause_started_at {
+        Some(s) => parse_instant(s)?,
+        // Legacy paused flag with no recorded start: the interval
+        // is unknowable, so it contributes zero rather than an
+        // invented duration.
+        None => at,
+    };
+    let paused_working = working_minutes_between(&cal, started, at);
+    let new_total = state.total_paused_minutes + paused_working;
+    conn.execute(
+        &format!(
+            "UPDATE {table} SET sla_paused = 0, sla_pause_started_at = NULL, sla_pause_source = NULL, total_paused_minutes = ?1 WHERE id = ?2"
+        ),
+        params![new_total, entity_id],
+    )
+    .map_err(ApiError::from)?;
+    // Shift each evaluation due date and sync its paused total.
+    let evals: Vec<(String, String, Option<String>)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, target, due_at FROM itsm_sla_evaluations WHERE entity_type = ?1 AND entity_id = ?2",
+            )
+            .map_err(ApiError::from)?;
+        let q = stmt
+            .query_map(params![entity_type, entity_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(ApiError::from)?;
+        let mut v = Vec::new();
+        for r in q {
+            v.push(r.map_err(ApiError::from)?);
+        }
+        v
+    };
+    for (eval_id, target, due_at) in &evals {
+        let new_due = match due_at {
+            Some(d) => Some(
+                add_working_minutes(&cal, parse_instant(d)?, paused_working)?.to_rfc3339(),
+            ),
+            None => None,
+        };
+        conn.execute(
+            "UPDATE itsm_sla_evaluations SET paused_total_minutes = ?1, pause_started_at = NULL, due_at = ?2, updated_at = ?3 WHERE id = ?4",
+            params![new_total, new_due, now_str(), eval_id],
+        )
+        .map_err(ApiError::from)?;
+        if let Some(d) = &new_due {
+            let col = match (entity_type, target.as_str()) {
+                ("incident", "response") | ("request", "response") => "response_due_at",
+                ("incident", _) => "resolution_due_at",
+                _ => "fulfilment_due_at",
+            };
+            conn.execute(
+                &format!("UPDATE {table} SET {col} = ?1 WHERE id = ?2"),
+                params![d, entity_id],
+            )
+            .map_err(ApiError::from)?;
+        }
+    }
+    Ok(Some(paused_working))
 }
 
 /// Evaluate SLA for one record: compute due dates from the applicable
@@ -8676,6 +9109,11 @@ pub fn evaluate_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
         Some(s) => parse_instant(s)?,
         None => chrono::Utc::now(),
     };
+    // Rebaseline is explicit and human-only: it re-pins the record
+    // to the policy/calendar versions current at this evaluation
+    // and resets warned/breached history. Ordinary evaluation
+    // keeps the pinned baseline.
+    let rebaseline = p_bool(params, "rebaseline", false);
     evaluate_sla_internal(
         engine,
         &entity_type,
@@ -8684,6 +9122,7 @@ pub fn evaluate_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
         &ctx,
         correlation_from(params).as_deref(),
         None,
+        rebaseline,
     )
 }
 
@@ -8695,6 +9134,8 @@ pub fn evaluate_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> 
 /// (the triggering event id when run as an ECA action) becomes the
 /// emitted event's causation_id, per the Step 5 rule that each action
 /// emits its own event with causation_id = triggering event.
+/// Internal callers never rebaseline.
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_sla_internal(
     engine: &Engine,
     entity_type: &str,
@@ -8703,11 +9144,8 @@ pub fn evaluate_sla_internal(
     ctx: &SessionCtx,
     correlation: Option<&str>,
     causation: Option<&str>,
+    rebaseline: bool,
 ) -> Result<Value, ApiError> {
-    // The body below was `evaluate_sla`; it takes the caller-supplied
-    // actor + correlation/causation instead of reading them from IPC params.
-    // (No `params` value is built: the emit site below passes both
-    // through explicitly via `enqueue_caused`.)
     // Load the record: priority, created time, lifecycle, SLA fields.
     let (
         priority,
@@ -8716,10 +9154,10 @@ pub fn evaluate_sla_internal(
         sla_policy_id,
         category,
         catalog_item_id,
-        paused_total,
         is_terminal_success,
         record_assignment_group,
         record_manager_id,
+        pending_reason,
     ) = if entity_type == "incident" {
         let row = itsm::load_incident(&engine.conn, entity_id, false)?;
         let terminal_success = matches!(row.lifecycle_state.as_str(), "resolved" | "closed");
@@ -8730,10 +9168,10 @@ pub fn evaluate_sla_internal(
             row.sla_policy_id.clone(),
             Some(row.category.clone()),
             None,
-            row.total_paused_minutes,
             terminal_success,
             row.assignment_group.clone(),
             row.major_incident_manager_id.clone(),
+            row.pending_reason.clone(),
         )
     } else {
         let row = load_request(&engine.conn, entity_id, false)?;
@@ -8745,13 +9183,14 @@ pub fn evaluate_sla_internal(
             row.sla_policy_id.clone(),
             None,
             row.catalog_item_id.clone(),
-            row.total_paused_minutes,
             terminal_success,
             row.assignment_group.clone(),
             None,
+            None,
         )
     };
-    let policy = applicable_policy(
+    let table = sla_table(entity_type)?;
+    let (policy, no_policy_reason) = applicable_policy(
         &engine.conn,
         entity_type,
         sla_policy_id.as_deref(),
@@ -8759,21 +9198,51 @@ pub fn evaluate_sla_internal(
         catalog_item_id.as_deref(),
     )?;
     let Some(pol) = policy else {
-        // Honest no-SLA: no policy applies, so there are no deadlines.
+        // Honest no-SLA, persisted: the record's stored deadlines
+        // and breach flags are cleared (they belong to a policy
+        // that no longer applies) and sla_status records the
+        // engine verdict, so the UI never has to guess "no policy"
+        // from a null policy id. Evaluation history rows remain.
+        let reason = no_policy_reason
+            .unwrap_or_else(|| "no SLA applies to this record".to_string());
+        in_tx(engine, |engine| {
+            let clear = if entity_type == "incident" {
+                "UPDATE itsm_incidents SET response_due_at = NULL, resolution_due_at = NULL, response_breached = 0, resolution_breached = 0, sla_status = 'no-policy', sla_evaluated_at = ?1 WHERE id = ?2"
+            } else {
+                "UPDATE itsm_requests SET response_due_at = NULL, fulfilment_due_at = NULL, response_breached = 0, fulfilment_breached = 0, sla_status = 'no-policy', sla_evaluated_at = ?1 WHERE id = ?2"
+            };
+            engine
+                .conn
+                .execute(clear, params![as_of.to_rfc3339(), entity_id])
+                .map_err(ApiError::from)?;
+            Ok(())
+        })?;
+        audit(
+            engine,
+            &ctx.username,
+            "itsm.sla.evaluate",
+            entity_id,
+            "success",
+            "no-policy",
+        );
         return Ok(json!({
             "entityType": entity_type, "entityId": entity_id,
+            "status": "no-policy",
             "slaPolicyId": Value::Null, "evaluatedAt": as_of.to_rfc3339(),
-            "targets": [], "note": "no SLA applies to this record",
+            "targets": [], "note": format!("no SLA applies to this record: {reason}"),
         }));
     };
-    let cal = load_calendar(&engine.conn, &pol.calendar_id)?;
+    let current_cal = load_calendar(&engine.conn, &pol.calendar_id)?;
     let created_dt = parse_instant(&created_at)?;
-    let targets: Vec<(&str, Option<i64>)> = if entity_type == "incident" {
+    // pauseOnPendingRequester is incident-only (requests have no
+    // pending-requester state); the effective value is what the
+    // evaluation reports and pins.
+    let pending_requester = entity_type == "incident"
+        && lifecycle_state == "pending"
+        && pending_reason.as_deref() == Some("awaiting-requester");
+    let target_defs: Vec<(&str, Option<i64>)> = if entity_type == "incident" {
         vec![
-            (
-                "response",
-                target_minutes(&pol.response_minutes_json, &priority),
-            ),
+            ("response", target_minutes(&pol.response_minutes_json, &priority)),
             (
                 "resolution",
                 target_minutes(&pol.resolution_minutes_json, &priority),
@@ -8781,10 +9250,7 @@ pub fn evaluate_sla_internal(
         ]
     } else {
         vec![
-            (
-                "response",
-                target_minutes(&pol.response_minutes_json, &priority),
-            ),
+            ("response", target_minutes(&pol.response_minutes_json, &priority)),
             (
                 "fulfilment",
                 target_minutes(&pol.fulfilment_minutes_json, &priority),
@@ -8792,73 +9258,145 @@ pub fn evaluate_sla_internal(
         ]
     };
     let mut out_targets: Vec<Value> = Vec::new();
+    let mut pinned_any = false;
+    let mut effective_pause_on_pending = pol.pause_on_pending_requester && entity_type == "incident";
+    let mut sla_paused_now = false;
     let ctx_username = ctx.username.clone();
     in_tx(engine, |engine| {
         let conn = &engine.conn;
-        for (target, minutes) in &targets {
-            let Some(mins) = minutes else {
-                continue;
-            };
-            let due = add_working_minutes(&cal, created_dt, *mins)?;
-            // Elapsed working time, less paused time.
-            let elapsed =
-                working_minutes_between(&cal, created_dt, as_of).saturating_sub(paused_total);
-            let (state, warned_at, breached_at) = if is_terminal_success {
-                ("met", None, None)
-            } else if elapsed >= *mins {
-                // Breach: read any previously stored breach time so a
-                // re-evaluation does not rewrite history.
-                let prev: Option<String> = conn
-                    .query_row(
-                        "SELECT breached_at FROM itsm_sla_evaluations WHERE entity_type = ?1 AND entity_id = ?2 AND target = ?3",
-                        params![entity_type, entity_id, target],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(ApiError::from)?
-                    .flatten();
+        // --- pause clock reconciliation -------------------------
+        // The pinned pause behaviour (when a baseline exists and
+        // this is not a rebaseline) governs, not today's policy.
+        let first_stored = stored_evaluation(conn, entity_type, entity_id, target_defs[0].0)?;
+        if !rebaseline {
+            if let Some(stored) = &first_stored {
+                if stored.policy_id == pol.id {
+                    if let Some(pinned_pause) = stored.pause_on_pending_requester {
+                        effective_pause_on_pending = pinned_pause && entity_type == "incident";
+                    }
+                }
+            }
+        }
+        let mut pause = sla_pause_state(conn, entity_type, entity_id)?.ok_or_else(|| {
+            ApiError::validation(format!("{entity_type} not found: {entity_id}"))
+        })?;
+        if pending_requester && effective_pause_on_pending && !pause.paused {
+            start_sla_pause(conn, entity_type, entity_id, "pending-requester", as_of)?;
+            pause = sla_pause_state(conn, entity_type, entity_id)?.unwrap();
+        } else if pending_requester
+            && !effective_pause_on_pending
+            && pause.paused
+            && pause.pause_source.as_deref() == Some("pending-requester")
+        {
+            // Policy says the clock runs while pending: a pause
+            // that exists only because of pending ends now. A
+            // manual pause is untouched.
+            stop_sla_pause(conn, entity_type, entity_id, as_of, Some("pending-requester"))?;
+            pause = sla_pause_state(conn, entity_type, entity_id)?.unwrap();
+        } else if pause.paused && pause.pause_started_at.is_none() {
+            // Legacy paused flag, no start recorded: pin the start
+            // at this evaluation rather than inventing an earlier
+            // one; elapsed before now still counts.
+            start_sla_pause(
+                conn,
+                entity_type,
+                entity_id,
+                pause.pause_source.as_deref().unwrap_or("manual"),
+                as_of,
+            )?;
+            pause = sla_pause_state(conn, entity_type, entity_id)?.unwrap();
+        }
+        sla_paused_now = pause.paused;
+        let paused_total = pause.total_paused_minutes;
+        // Elapsed working time freezes at the pause start while
+        // paused; completed paused working minutes never count.
+        let clock_end = if pause.paused {
+            match &pause.pause_started_at {
+                Some(s) => parse_instant(s)?.min(as_of),
+                None => as_of,
+            }
+        } else {
+            as_of
+        };
+        for (target, current_minutes) in &target_defs {
+            let stored = stored_evaluation(conn, entity_type, entity_id, target)?;
+            // Pinned baseline: same policy, already pinned, no
+            // explicit rebaseline -> target/warning/calendar come
+            // from the pin, so policy/calendar edits do not move
+            // this record. A policy switch rebaselines implicitly.
+            let pinned = !rebaseline
+                && stored
+                    .as_ref()
+                    .map(|st| {
+                        st.policy_id == pol.id
+                            && st.target_minutes.is_some()
+                            && st.policy_version.is_some()
+                    })
+                    .unwrap_or(false);
+            let (mins, warning_percent, cal, policy_version) = if pinned {
+                let st = stored.as_ref().unwrap();
+                pinned_any = true;
                 (
-                    "breached",
-                    None,
-                    Some(prev.unwrap_or_else(|| as_of.to_rfc3339())),
-                )
-            } else if elapsed * 100 >= *mins * pol.warning_percent {
-                let prev: Option<String> = conn
-                    .query_row(
-                        "SELECT warned_at FROM itsm_sla_evaluations WHERE entity_type = ?1 AND entity_id = ?2 AND target = ?3",
-                        params![entity_type, entity_id, target],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(ApiError::from)?
-                    .flatten();
-                (
-                    "warning",
-                    Some(prev.unwrap_or_else(|| as_of.to_rfc3339())),
-                    None,
+                    st.target_minutes.unwrap(),
+                    st.warning_percent.unwrap_or(pol.warning_percent),
+                    st.calendar_snapshot_json
+                        .as_deref()
+                        .and_then(calendar_from_snapshot)
+                        .unwrap_or_else(|| current_cal.clone()),
+                    st.policy_version.unwrap(),
                 )
             } else {
-                ("active", None, None)
+                let Some(mins) = current_minutes else {
+                    continue;
+                };
+                (*mins, pol.warning_percent, current_cal.clone(), pol.version)
             };
-            // Existing pause state survives a re-evaluation.
-            let pause_started: Option<String> = conn
-                .query_row(
-                    "SELECT pause_started_at FROM itsm_sla_evaluations WHERE entity_type = ?1 AND entity_id = ?2 AND target = ?3",
-                    params![entity_type, entity_id, target],
-                    |r| r.get(0),
+            let reset_history = rebaseline
+                || stored
+                    .as_ref()
+                    .map(|st| st.policy_id != pol.id)
+                    .unwrap_or(false);
+            // Due = created + target + completed paused working
+            // minutes, on the (pinned) calendar. While paused the
+            // stored due does not move; resume shifts it by the
+            // paused working interval, and re-evaluation then
+            // recomputes the same instant — never double-counted.
+            let due = add_working_minutes(&cal, created_dt, mins + paused_total)?;
+            let elapsed = working_minutes_between(&cal, created_dt, clock_end)
+                .saturating_sub(paused_total);
+            let prev_warned = if reset_history {
+                None
+            } else {
+                stored.as_ref().and_then(|st| st.warned_at.clone())
+            };
+            let prev_breached = if reset_history {
+                None
+            } else {
+                stored.as_ref().and_then(|st| st.breached_at.clone())
+            };
+            let (state, warned_at, breached_at) = if is_terminal_success {
+                ("met", prev_warned.clone(), prev_breached.clone())
+            } else if elapsed >= mins {
+                (
+                    "breached",
+                    prev_warned.clone(),
+                    Some(prev_breached.clone().unwrap_or_else(|| as_of.to_rfc3339())),
                 )
-                .optional()
-                .map_err(ApiError::from)?
-                .flatten();
-            let prev_state: Option<String> = conn
-                .query_row(
-                    "SELECT state FROM itsm_sla_evaluations WHERE entity_type = ?1 AND entity_id = ?2 AND target = ?3",
-                    params![entity_type, entity_id, target],
-                    |r| r.get(0),
+            } else if elapsed * 100 >= mins * warning_percent {
+                (
+                    "warning",
+                    Some(prev_warned.clone().unwrap_or_else(|| as_of.to_rfc3339())),
+                    prev_breached.clone(),
                 )
-                .optional()
-                .map_err(ApiError::from)?
-                .flatten();
+            } else {
+                ("active", prev_warned.clone(), prev_breached.clone())
+            };
+            let prev_state = stored.as_ref().map(|st| st.state.clone());
+            let pause_started = if pause.paused {
+                pause.pause_started_at.clone()
+            } else {
+                None
+            };
             upsert_evaluation(
                 conn,
                 entity_type,
@@ -8871,6 +9409,12 @@ pub fn evaluate_sla_internal(
                 breached_at.clone(),
                 paused_total,
                 pause_started,
+                policy_version,
+                &cal,
+                mins,
+                warning_percent,
+                effective_pause_on_pending,
+                reset_history,
             )?;
             // Events fire once per transition into warning/breach/met.
             let event = match (state, prev_state.as_deref()) {
@@ -8883,11 +9427,6 @@ pub fn evaluate_sla_internal(
                 _ => None,
             };
             if let Some(ev) = event {
-                // Recipients for the breach-notify rule: the record's
-                // assignment group, plus the major-incident manager
-                // when one exists (incidents only; requests have no
-                // manager). Absent refs are omitted, never null —
-                // `resolve_recipients` skips paths that do not resolve.
                 let mut payload = json!({"policyId": pol.id, "target": target, "dueAt": due.to_rfc3339(), "elapsedMinutes": elapsed, "targetMinutes": mins});
                 if let Some(grp) = &record_assignment_group {
                     payload["assignmentGroup"] = json!(grp);
@@ -8907,58 +9446,38 @@ pub fn evaluate_sla_internal(
                 )?;
             }
             // Store due dates on the record itself.
-            if entity_type == "incident" {
-                let col = if *target == "response" {
-                    "response_due_at"
-                } else {
-                    "resolution_due_at"
-                };
-                let breached_col = if *target == "response" {
-                    "response_breached"
-                } else {
-                    "resolution_breached"
-                };
-                conn.execute(
-                    &format!(
-                        "UPDATE itsm_incidents SET {col} = ?1, {breached_col} = ?2 WHERE id = ?3"
-                    ),
-                    params![
-                        due.to_rfc3339(),
-                        if state == "breached" { 1 } else { 0 },
-                        entity_id
-                    ],
-                )
-                .map_err(ApiError::from)?;
-            } else {
-                let col = if *target == "response" {
-                    "response_due_at"
-                } else {
-                    "fulfilment_due_at"
-                };
-                let breached_col = if *target == "response" {
-                    "response_breached"
-                } else {
-                    "fulfilment_breached"
-                };
-                conn.execute(
-                    &format!(
-                        "UPDATE itsm_requests SET {col} = ?1, {breached_col} = ?2 WHERE id = ?3"
-                    ),
-                    params![
-                        due.to_rfc3339(),
-                        if state == "breached" { 1 } else { 0 },
-                        entity_id
-                    ],
-                )
-                .map_err(ApiError::from)?;
-            }
+            let (col, breached_col) = match (entity_type, *target) {
+                ("incident", "response") => ("response_due_at", "response_breached"),
+                ("incident", _) => ("resolution_due_at", "resolution_breached"),
+                ("request", "response") => ("response_due_at", "response_breached"),
+                _ => ("fulfilment_due_at", "fulfilment_breached"),
+            };
+            conn.execute(
+                &format!("UPDATE {table} SET {col} = ?1, {breached_col} = ?2 WHERE id = ?3"),
+                params![
+                    due.to_rfc3339(),
+                    if state == "breached" { 1 } else { 0 },
+                    entity_id
+                ],
+            )
+            .map_err(ApiError::from)?;
             out_targets.push(json!({
                 "target": target, "targetMinutes": mins,
                 "dueAt": due.to_rfc3339(), "state": state,
                 "elapsedMinutes": elapsed, "warnedAt": warned_at, "breachedAt": breached_at,
+                "policyVersion": policy_version, "calendarVersion": cal.version,
+                "pinned": pinned,
             }));
         }
-        let _ = lifecycle_state;
+        // Record the matched policy (scope matches included) and
+        // the engine verdict, so status displays are engine data.
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET sla_policy_id = ?1, sla_status = 'evaluated', sla_evaluated_at = ?2 WHERE id = ?3"
+            ),
+            params![pol.id, as_of.to_rfc3339(), entity_id],
+        )
+        .map_err(ApiError::from)?;
         let _ = ctx_username;
         Ok(())
     })?;
@@ -8972,8 +9491,14 @@ pub fn evaluate_sla_internal(
     );
     Ok(json!({
         "entityType": entity_type, "entityId": entity_id,
+        "status": "evaluated",
         "slaPolicyId": pol.id, "policyName": pol.name,
-        "calendarId": pol.calendar_id, "calendarTimezone": cal.timezone,
+        "policyVersion": out_targets.first().and_then(|t| t.get("policyVersion")).cloned().unwrap_or(json!(pol.version)),
+        "currentPolicyVersion": pol.version,
+        "pinned": pinned_any, "rebaselined": rebaseline,
+        "calendarId": pol.calendar_id, "calendarTimezone": current_cal.timezone,
+        "pauseOnPendingRequester": effective_pause_on_pending,
+        "slaPaused": sla_paused_now,
         "evaluatedAt": as_of.to_rfc3339(),
         "targets": out_targets,
     }))
@@ -8981,7 +9506,7 @@ pub fn evaluate_sla_internal(
 
 pub fn list_sla_evaluations(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let _ctx = engine.require_session(params, "itsm.sla.listEvaluations", Some(PERM_SLA_READ))?;
-    let mut sql = "SELECT id, entity_type, entity_id, policy_id, target, due_at, state, warned_at, breached_at, paused_total_minutes, pause_started_at, evaluated_at FROM itsm_sla_evaluations WHERE 1=1".to_string();
+    let mut sql = "SELECT id, entity_type, entity_id, policy_id, target, due_at, state, warned_at, breached_at, paused_total_minutes, pause_started_at, evaluated_at, policy_version, calendar_id, calendar_version, target_minutes, warning_percent, pause_on_pending_requester FROM itsm_sla_evaluations WHERE 1=1".to_string();
     let mut args: Vec<String> = Vec::new();
     if let Some(e) = p_opt_str(params, "entityType") {
         sql.push_str(" AND entity_type = ?");
@@ -9012,12 +9537,18 @@ pub fn list_sla_evaluations(engine: &Engine, params: &Value) -> Result<Value, Ap
                 r.get::<_, i64>(9)?,
                 r.get::<_, Option<String>>(10)?,
                 r.get::<_, String>(11)?,
+                r.get::<_, Option<i64>>(12)?,
+                r.get::<_, Option<String>>(13)?,
+                r.get::<_, Option<i64>>(14)?,
+                r.get::<_, Option<i64>>(15)?,
+                r.get::<_, Option<i64>>(16)?,
+                r.get::<_, Option<i64>>(17)?,
             ))
         })
         .map_err(ApiError::from)?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, et, eid, pid, target, due, state, warned, breached, paused, pstarted, eval) =
+        let (id, et, eid, pid, target, due, state, warned, breached, paused, pstarted, eval, policy_version, calendar_id, calendar_version, target_minutes, warning_percent, pause_on_pending) =
             row.map_err(ApiError::from)?;
         out.push(json!({
             "id": id, "entityType": et, "entityId": eid, "policyId": pid,
@@ -9025,53 +9556,47 @@ pub fn list_sla_evaluations(engine: &Engine, params: &Value) -> Result<Value, Ap
             "warnedAt": warned, "breachedAt": breached,
             "pausedTotalMinutes": paused, "pauseStartedAt": pstarted,
             "evaluatedAt": eval,
+            "policyVersion": policy_version, "calendarId": calendar_id,
+            "calendarVersion": calendar_version, "targetMinutes": target_minutes,
+            "warningPercent": warning_percent,
+            "pauseOnPendingRequester": pause_on_pending.map(|v| v != 0),
         }));
     }
     Ok(Value::Array(out))
 }
 
-/// Pause the SLA clock for a record: the pause start is recorded on
-/// every evaluation; the clock stops until `itsm.sla.resume`.
+/// Pause the SLA clock for a record. The pause start/source are
+/// persisted on the record (so pausing before the first evaluation
+/// still stops the clock) and mirrored onto evaluations. Pausing
+/// an already-paused record is idempotent and keeps the original
+/// start. The record must exist.
 pub fn pause_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.sla.pause", Some(PERM_SLA_MANAGE))?;
     let entity_type = p_str(params, "entityType")?.to_string();
     let entity_id = p_str(params, "entityId")?.to_string();
     let reason = valid_text(p_str(params, "reason")?, "reason", 2000)?;
-    let table = if entity_type == "incident" {
-        "itsm_incidents"
-    } else if entity_type == "request" {
-        "itsm_requests"
-    } else {
-        return Err(ApiError::validation(
-            "entityType must be 'incident' or 'request'",
-        ));
-    };
-    let ctx_username = ctx.username.clone();
+    sla_table(&entity_type)?;
+    let mut already_paused = false;
     in_tx(engine, |engine| {
-        engine
-            .conn
-            .execute(
-                &format!("UPDATE {table} SET sla_paused = 1 WHERE id = ?1"),
-                params![entity_id],
-            )
-            .map_err(ApiError::from)?;
-        engine
-            .conn
-            .execute(
-                "UPDATE itsm_sla_evaluations SET pause_started_at = COALESCE(pause_started_at, ?1) WHERE entity_type = ?2 AND entity_id = ?3 AND pause_started_at IS NULL",
-                params![now_str(), entity_type, entity_id],
-            )
-            .map_err(ApiError::from)?;
-        let _ = ctx_username;
-        enqueue(
+        let started = start_sla_pause(
             &engine.conn,
             &entity_type,
-            "itsm.sla.paused",
             &entity_id,
-            &ctx,
-            params,
-            json!({"entityType": entity_type, "entityId": entity_id, "slaPaused": true, "reason": reason}),
+            "manual",
+            chrono::Utc::now(),
         )?;
+        already_paused = !started;
+        if started {
+            enqueue(
+                &engine.conn,
+                &entity_type,
+                "itsm.sla.paused",
+                &entity_id,
+                &ctx,
+                params,
+                json!({"entityType": entity_type, "entityId": entity_id, "slaPaused": true, "reason": reason}),
+            )?;
+        }
         Ok(())
     })?;
     audit(
@@ -9082,115 +9607,35 @@ pub fn pause_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         "success",
         &reason,
     );
-    Ok(json!({"entityType": entity_type, "entityId": entity_id, "slaPaused": true}))
+    Ok(json!({"entityType": entity_type, "entityId": entity_id, "slaPaused": true, "alreadyPaused": already_paused}))
 }
 
-/// Resume the SLA clock: paused time is excluded from elapsed time,
-/// and every due date shifts forward by exactly the paused duration
-/// (the deadline moves; it is never backdated away).
+/// Resume the SLA clock: the paused interval counts in *working*
+/// minutes on the pinned calendar, is added once to the record
+/// total, and due dates shift forward by that many working
+/// minutes (never backdated away, never double-counted on the
+/// next evaluation).
 pub fn resume_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "itsm.sla.resume", Some(PERM_SLA_MANAGE))?;
     let entity_type = p_str(params, "entityType")?.to_string();
     let entity_id = p_str(params, "entityId")?.to_string();
-    let table = if entity_type == "incident" {
-        "itsm_incidents"
-    } else if entity_type == "request" {
-        "itsm_requests"
-    } else {
-        return Err(ApiError::validation(
-            "entityType must be 'incident' or 'request'",
-        ));
-    };
-    let now = chrono::Utc::now();
-    let rows: Vec<(String, String, Option<String>, i64)> = {
-        let mut stmt = engine
-            .conn
-            .prepare("SELECT id, target, due_at, paused_total_minutes FROM itsm_sla_evaluations WHERE entity_type = ?1 AND entity_id = ?2 AND pause_started_at IS NOT NULL")
-            .map_err(ApiError::from)?;
-        let q = stmt
-            .query_map(params![entity_type, entity_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            })
-            .map_err(ApiError::from)?;
-        let mut v = Vec::new();
-        for r in q {
-            v.push(r.map_err(ApiError::from)?);
-        }
-        v
-    };
-    if rows.is_empty() {
-        return Err(ApiError::validation("SLA is not paused for this record"));
-    }
-    let ctx_username = ctx.username.clone();
-    let mut paused_minutes_total = 0i64;
+    sla_table(&entity_type)?;
+    let mut paused_minutes = 0i64;
     in_tx(engine, |engine| {
-        let conn = &engine.conn;
-        for (eval_id, target, due_at, paused_total) in &rows {
-            let pause_started: Option<String> = conn
-                .query_row(
-                    "SELECT pause_started_at FROM itsm_sla_evaluations WHERE id = ?1",
-                    params![eval_id],
-                    |r| r.get(0),
-                )
-                .map_err(ApiError::from)?;
-            let Some(started) = pause_started else {
-                continue;
-            };
-            let started_dt = parse_instant(&started)?;
-            let paused = (now - started_dt).num_minutes().max(0);
-            paused_minutes_total += paused;
-            let new_total = paused_total + paused;
-            let new_due = match due_at {
-                Some(d) => {
-                    Some((parse_instant(d)? + chrono::Duration::minutes(paused)).to_rfc3339())
-                }
-                None => None,
-            };
-            conn.execute(
-                "UPDATE itsm_sla_evaluations SET paused_total_minutes = ?1, pause_started_at = NULL, due_at = ?2, updated_at = ?3 WHERE id = ?4",
-                params![new_total, new_due, now_str(), eval_id],
-            )
-            .map_err(ApiError::from)?;
-            // Shift the record's stored due date by the same amount.
-            if entity_type == "incident" {
-                let col = if target == "response" {
-                    "response_due_at"
-                } else {
-                    "resolution_due_at"
-                };
-                if let Some(d) = &new_due {
-                    conn.execute(
-                        &format!("UPDATE itsm_incidents SET {col} = ?1 WHERE id = ?2"),
-                        params![d, entity_id],
-                    )
-                    .map_err(ApiError::from)?;
-                }
-            } else {
-                let col = if target == "response" {
-                    "response_due_at"
-                } else {
-                    "fulfilment_due_at"
-                };
-                if let Some(d) = &new_due {
-                    conn.execute(
-                        &format!("UPDATE itsm_requests SET {col} = ?1 WHERE id = ?2"),
-                        params![d, entity_id],
-                    )
-                    .map_err(ApiError::from)?;
-                }
+        match stop_sla_pause(
+            &engine.conn,
+            &entity_type,
+            &entity_id,
+            chrono::Utc::now(),
+            None,
+        )? {
+            Some(minutes) => paused_minutes = minutes,
+            None => {
+                return Err(ApiError::validation(
+                    "SLA is not paused for this record",
+                ))
             }
         }
-        conn.execute(
-            &format!("UPDATE {table} SET sla_paused = 0, total_paused_minutes = total_paused_minutes + ?1 WHERE id = ?2"),
-            params![paused_minutes_total, entity_id],
-        )
-        .map_err(ApiError::from)?;
-        let _ = ctx_username;
         enqueue(
             &engine.conn,
             &entity_type,
@@ -9198,7 +9643,7 @@ pub fn resume_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
             &entity_id,
             &ctx,
             params,
-            json!({"entityType": entity_type, "entityId": entity_id, "slaPaused": false, "pausedMinutes": paused_minutes_total}),
+            json!({"entityType": entity_type, "entityId": entity_id, "slaPaused": false, "pausedMinutes": paused_minutes}),
         )?;
         Ok(())
     })?;
@@ -9208,10 +9653,10 @@ pub fn resume_sla(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
         "itsm.sla.resume",
         &entity_id,
         "success",
-        &format!("paused {paused_minutes_total} minutes"),
+        &format!("paused {paused_minutes} working minutes"),
     );
     Ok(
-        json!({"entityType": entity_type, "entityId": entity_id, "slaPaused": false, "pausedMinutes": paused_minutes_total}),
+        json!({"entityType": entity_type, "entityId": entity_id, "slaPaused": false, "pausedMinutes": paused_minutes}),
     )
 }
 

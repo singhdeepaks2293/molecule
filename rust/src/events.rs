@@ -2325,6 +2325,7 @@ fn execute_action(
                 &eca_session_ctx(),
                 row.correlation_id.as_deref(),
                 Some(&row.event_id),
+                false,
             ) {
                 Ok(v) => (
                     true,

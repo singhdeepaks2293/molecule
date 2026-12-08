@@ -1122,6 +1122,299 @@ fn sla_pause_resume_stops_clock() {
     assert_eq!(code, "VALIDATION_FAILED");
 }
 
+
+#[test]
+fn sla_matching_scoped_beats_catchall_and_explicit_inactive_is_no_policy() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    // Scoped policy whose name sorts AFTER the seeded catch-all:
+    // specificity, not name order, must win.
+    rpc.ok(
+        "itsm.sla.createPolicy",
+        json!({"sessionId": admin, "id": "sla-zzz-network", "name": "ZZZ network", "recordType": "incident", "calendarId": "cal-24x7", "scope": {"categories": ["network.link-down"]}, "responseMinutes": {"P1": 5}, "resolutionMinutes": {"P1": 60}}),
+    );
+    // Malformed scope is refused at creation, never widened.
+    let (code, _) = rpc.err(
+        "itsm.sla.createPolicy",
+        json!({"sessionId": admin, "id": "sla-bad-scope", "name": "Bad", "recordType": "incident", "calendarId": "cal-24x7", "scope": {"priorities": ["P1"]}}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    let (code, _) = rpc.err(
+        "itsm.sla.createPolicy",
+        json!({"sessionId": admin, "id": "sla-bad-scope2", "name": "Bad2", "recordType": "incident", "calendarId": "cal-24x7", "scope": {"categories": "network.link-down"}}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    // pauseOnPendingRequester for a request policy is refused:
+    // requests have no pending-requester state.
+    let (code, msg) = rpc.err(
+        "itsm.sla.createPolicy",
+        json!({"sessionId": admin, "id": "sla-req-pause", "name": "ReqPause", "recordType": "request", "calendarId": "cal-24x7", "pauseOnPendingRequester": true}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(msg.contains("incidents only"), "{msg}");
+
+    let inc = rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "Link down", "description": "x", "category": "network.link-down", "impact": 1, "urgency": 1}),
+    );
+    let eval = rpc.ok(
+        "itsm.sla.evaluate",
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"]}),
+    );
+    assert_eq!(eval["slaPolicyId"], "sla-zzz-network", "{eval:?}");
+    assert_eq!(eval["status"], "evaluated");
+    // Scope-matched policy is recorded on the incident.
+    let inc = rpc.ok(
+        "itsm.incident.get",
+        json!({"sessionId": op, "id": inc["id"]}),
+    );
+    assert_eq!(inc["slaPolicyId"], "sla-zzz-network");
+    assert_eq!(inc["slaStatus"], "evaluated");
+
+    let other = rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "Other", "description": "x", "category": "other", "impact": 1, "urgency": 1}),
+    );
+    let eval = rpc.ok(
+        "itsm.sla.evaluate",
+        json!({"sessionId": admin, "entityType": "incident", "entityId": other["id"]}),
+    );
+    assert_eq!(eval["slaPolicyId"], "sla-incident-default");
+
+    // Explicitly assigned then deactivated: no-policy, with NO
+    // silent fallthrough to the catch-all, deadlines cleared and
+    // the verdict persisted on the record.
+    rpc.ok(
+        "itsm.sla.createPolicy",
+        json!({"sessionId": admin, "id": "sla-explicit", "name": "Explicit", "recordType": "incident", "calendarId": "cal-24x7", "responseMinutes": {"P1": 5}}),
+    );
+    let inc = rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "Explicit", "description": "x", "category": "other", "impact": 1, "urgency": 1, "slaPolicyId": "sla-explicit"}),
+    );
+    let eval = rpc.ok(
+        "itsm.sla.evaluate",
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"]}),
+    );
+    assert_eq!(eval["slaPolicyId"], "sla-explicit");
+    rpc.ok(
+        "itsm.sla.deactivatePolicy",
+        json!({"sessionId": admin, "id": "sla-explicit"}),
+    );
+    let eval = rpc.ok(
+        "itsm.sla.evaluate",
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"]}),
+    );
+    assert_eq!(eval["status"], "no-policy", "{eval:?}");
+    assert_eq!(eval["slaPolicyId"], Value::Null);
+    assert!(eval["note"].as_str().unwrap().contains("inactive"));
+    let inc = rpc.ok(
+        "itsm.incident.get",
+        json!({"sessionId": op, "id": inc["id"]}),
+    );
+    assert_eq!(inc["slaStatus"], "no-policy");
+    assert_eq!(inc["responseDueAt"], Value::Null);
+    assert_eq!(inc["responseBreached"], false);
+}
+
+#[test]
+fn sla_version_pin_and_explicit_rebaseline() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    rpc.ok(
+        "itsm.sla.createCalendar",
+        json!({"sessionId": admin, "id": "cal-pin", "name": "Pin cal", "timezone": "UTC", "offsetMinutes": 0, "workingHours": {}, "holidays": []}),
+    );
+    let pol = rpc.ok(
+        "itsm.sla.createPolicy",
+        json!({"sessionId": admin, "id": "sla-pin", "name": "Pin", "recordType": "incident", "calendarId": "cal-pin", "responseMinutes": {"P1": 15}, "resolutionMinutes": {"P1": 240}}),
+    );
+    let inc = rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "Pin me", "description": "x", "category": "other", "impact": 1, "urgency": 1, "slaPolicyId": "sla-pin"}),
+    );
+    let created_dt = chrono::DateTime::parse_from_rfc3339(inc["createdAt"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    let at = |mins: i64| {
+        (created_dt + Duration::minutes(mins)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    let eval = rpc.ok(
+        "itsm.sla.evaluate",
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"], "asOf": at(10)}),
+    );
+    let response = eval["targets"].as_array().unwrap()[0].clone();
+    assert_eq!(response["targetMinutes"], 15);
+    let due_before = response["dueAt"].as_str().unwrap().to_string();
+
+    // Edit policy target AND calendar working hours afterwards.
+    rpc.ok(
+        "itsm.sla.updatePolicy",
+        json!({"sessionId": admin, "id": "sla-pin", "version": rpc.ver(&pol), "responseMinutes": {"P1": 600}}),
+    );
+    let cal = rpc.ok(
+        "itsm.sla.getCalendar",
+        json!({"sessionId": admin, "id": "cal-pin"}),
+    );
+    rpc.ok(
+        "itsm.sla.updateCalendar",
+        json!({"sessionId": admin, "id": "cal-pin", "version": rpc.ver(&cal), "workingHours": {"1": [0, 1440]}}),
+    );
+
+    // Ordinary re-evaluation keeps the pinned baseline: same
+    // target, same due, breach judged on the pinned target.
+    let eval = rpc.ok(
+        "itsm.sla.evaluate",
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"], "asOf": at(20)}),
+    );
+    assert_eq!(eval["pinned"], true, "{eval:?}");
+    assert_eq!(eval["policyVersion"], 1);
+    assert_eq!(eval["currentPolicyVersion"], 2);
+    let response = eval["targets"].as_array().unwrap()[0].clone();
+    assert_eq!(response["targetMinutes"], 15);
+    assert_eq!(response["dueAt"], due_before);
+    assert_eq!(response["state"], "breached");
+
+    // Explicit rebaseline re-pins to current versions and resets
+    // breach history.
+    let eval = rpc.ok(
+        "itsm.sla.evaluate",
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"], "asOf": at(20), "rebaseline": true}),
+    );
+    assert_eq!(eval["rebaselined"], true);
+    assert_eq!(eval["policyVersion"], 2);
+    let response = eval["targets"].as_array().unwrap()[0].clone();
+    assert_eq!(response["targetMinutes"], 600);
+    assert_eq!(response["state"], "active");
+    assert_eq!(response["breachedAt"], Value::Null);
+    assert_ne!(response["dueAt"].as_str().unwrap(), due_before);
+    let evals = rpc.ok(
+        "itsm.sla.listEvaluations",
+        json!({"sessionId": op, "entityType": "incident", "entityId": inc["id"]}),
+    );
+    assert!(evals.as_array().unwrap().iter().all(|e| e["policyVersion"] == 2));
+}
+
+#[test]
+fn sla_pause_clock_freezes_elapsed_and_due() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    // Pause of a nonexistent record is refused, not silently ok.
+    let (code, _) = rpc.err(
+        "itsm.sla.pause",
+        json!({"sessionId": admin, "entityType": "incident", "entityId": "no-such", "reason": "x"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+
+    let inc = rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "Pause me", "description": "x", "category": "network.link-down", "impact": 1, "urgency": 1}),
+    );
+    let created_dt = chrono::DateTime::parse_from_rfc3339(inc["createdAt"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    let at = |mins: i64| {
+        (created_dt + Duration::minutes(mins)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    // Pause BEFORE the first evaluation still stops the clock.
+    let paused = rpc.ok(
+        "itsm.sla.pause",
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"], "reason": "vendor"}),
+    );
+    assert_eq!(paused["alreadyPaused"], false);
+    let again = rpc.ok(
+        "itsm.sla.pause",
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"], "reason": "vendor again"}),
+    );
+    assert_eq!(again["alreadyPaused"], true);
+    // Far past the 15-minute target, but the clock is frozen at
+    // the pause start: not breached, due unmoved.
+    let eval = rpc.ok(
+        "itsm.sla.evaluate",
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"], "asOf": at(1000)}),
+    );
+    assert_eq!(eval["slaPaused"], true);
+    let response = eval["targets"].as_array().unwrap()[0].clone();
+    assert_eq!(response["state"], "active", "{response:?}");
+    assert!(response["elapsedMinutes"].as_i64().unwrap() <= 1);
+    // Resume (paused interval at most a minute boundary) and the
+    // clock runs again: at +17 the target breaches.
+    let resumed = rpc.ok(
+        "itsm.sla.resume",
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"]}),
+    );
+    assert!(resumed["pausedMinutes"].as_i64().unwrap() <= 1);
+    let inc = rpc.ok(
+        "itsm.incident.get",
+        json!({"sessionId": op, "id": inc["id"]}),
+    );
+    assert_eq!(inc["slaPaused"], false);
+    assert!(inc["totalPausedMinutes"].as_i64().unwrap() <= 1);
+    let eval = rpc.ok(
+        "itsm.sla.evaluate",
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"], "asOf": at(17)}),
+    );
+    assert_eq!(eval["targets"].as_array().unwrap()[0]["state"], "breached");
+}
+
+#[test]
+fn sla_pause_on_pending_requester_is_policy_driven() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    rpc.ok(
+        "itsm.sla.createPolicy",
+        json!({"sessionId": admin, "id": "sla-no-pause", "name": "No pause", "recordType": "incident", "calendarId": "cal-24x7", "pauseOnPendingRequester": false, "responseMinutes": {"P1": 15}}),
+    );
+    let to_pending = |rpc: &mut Rpc, inc: Value| -> Value {
+        let inc = rpc.ok(
+            "itsm.incident.assign",
+            json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc), "assigneeId": "op1"}),
+        );
+        let inc = rpc.ok(
+            "itsm.incident.transition",
+            json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc), "toState": "triaged"}),
+        );
+        let inc = rpc.ok(
+            "itsm.incident.transition",
+            json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc), "toState": "in-progress"}),
+        );
+        rpc.ok(
+            "itsm.incident.transition",
+            json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc), "toState": "pending", "pendingReason": "awaiting-requester"}),
+        )
+    };
+    // Policy says no pause: pending awaiting-requester keeps the
+    // clock running.
+    let inc = rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "No pause", "description": "x", "category": "other", "impact": 1, "urgency": 1, "slaPolicyId": "sla-no-pause"}),
+    );
+    let inc = to_pending(&mut rpc, inc);
+    assert_eq!(inc["lifecycleState"], "pending");
+    assert_eq!(inc["slaPaused"], false, "{inc:?}");
+    let eval = rpc.ok(
+        "itsm.sla.evaluate",
+        json!({"sessionId": admin, "entityType": "incident", "entityId": inc["id"]}),
+    );
+    assert_eq!(eval["pauseOnPendingRequester"], false);
+    assert_eq!(eval["slaPaused"], false);
+
+    // Default policy pauses; leaving pending resumes.
+    let inc = rpc.ok(
+        "itsm.incident.create",
+        json!({"sessionId": op, "title": "Pause pending", "description": "x", "category": "other", "impact": 1, "urgency": 1}),
+    );
+    let inc = to_pending(&mut rpc, inc);
+    assert_eq!(inc["slaPaused"], true, "{inc:?}");
+    assert!(inc["slaPauseStartedAt"].as_str().is_some());
+    let inc = rpc.ok(
+        "itsm.incident.transition",
+        json!({"sessionId": op, "id": inc["id"], "version": rpc.ver(&inc), "toState": "in-progress"}),
+    );
+    assert_eq!(inc["slaPaused"], false);
+    assert_eq!(inc["slaPauseStartedAt"], Value::Null);
+}
+
 // ---------------------------------------------------------------------------
 // Knowledge
 // ---------------------------------------------------------------------------

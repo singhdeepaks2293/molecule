@@ -887,6 +887,8 @@ export function RequestDetailPage({ number }: { number: string }) {
           <SlaStatusCard
             recordKind="request"
             status={{
+              slaStatus: request.slaStatus ?? null,
+              slaEvaluatedAt: request.slaEvaluatedAt ?? null,
               policyId: request.slaPolicyId ?? null,
               policyName: request.slaPolicyId ?? null,
               responseDueAt: request.responseDueAt ?? null,

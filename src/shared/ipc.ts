@@ -1805,7 +1805,7 @@ export interface MoleculeApi {
   getSlaCalendar(req: { sessionId: string; id: string }): Promise<ApiResult<SlaCalendar>>;
   createSlaCalendar(req: { sessionId: string; id: string; name: string; timezone: string; offsetMinutes: number; dstTransitions?: Array<{ at: string; offsetMinutesAfter: number }>; workingHours?: Record<string, [number, number]>; holidays?: Array<{ date: string; name?: string }> }): Promise<ApiResult<SlaCalendar>>;
   updateSlaCalendar(req: { sessionId: string; id: string; version: number; name?: string; timezone?: string; offsetMinutes?: number; dstTransitions?: Array<{ at: string; offsetMinutesAfter: number }>; workingHours?: Record<string, [number, number]>; holidays?: Array<{ date: string; name?: string }> }): Promise<ApiResult<SlaCalendar>>;
-  evaluateSla(req: { sessionId: string; entityType: "incident" | "request"; entityId: string; asOf?: string }): Promise<ApiResult<SlaEvaluateResult>>;
+  evaluateSla(req: { sessionId: string; entityType: "incident" | "request"; entityId: string; asOf?: string; rebaseline?: boolean }): Promise<ApiResult<SlaEvaluateResult>>;
   pauseSla(req: { sessionId: string; entityType: "incident" | "request"; entityId: string; reason?: string }): Promise<ApiResult<{ entityId: string; entityType: string; slaPaused: boolean }>>;
   resumeSla(req: { sessionId: string; entityType: "incident" | "request"; entityId: string }): Promise<ApiResult<{ entityId: string; entityType: string; pausedMinutes: number; slaPaused: boolean }>>;
   listSlaEvaluations(req: { sessionId: string; entityType?: "incident" | "request"; entityId?: string; state?: string }): Promise<ApiResult<SlaEvaluation[]>>;
@@ -1962,6 +1962,10 @@ export interface Incident {
   resolutionBreached: boolean;
   slaPaused: boolean;
   totalPausedMinutes: number;
+  /** Engine SLA verdict: "evaluated" | "no-policy" | null (never evaluated). */
+  slaStatus?: string | null;
+  slaEvaluatedAt?: string | null;
+  slaPauseStartedAt?: string | null;
   pendingReason?: IncidentPendingReason | null;
   tags: string[];
   source: "ui" | "api" | "sdk";
@@ -5503,6 +5507,10 @@ export interface ServiceRequest {
   slaPaused: boolean;
   totalPausedMinutes: number;
   slaPolicyId?: string | null;
+  /** Engine SLA verdict: "evaluated" | "no-policy" | null (never evaluated). */
+  slaStatus?: string | null;
+  slaEvaluatedAt?: string | null;
+  slaPauseStartedAt?: string | null;
   configurationItemIds: string[];
   linkedChangeId?: string | null;
   linkedIncidentId?: string | null;
@@ -5786,6 +5794,14 @@ export interface SlaEvaluation {
   pausedTotalMinutes: number;
   pauseStartedAt?: string | null;
   evaluatedAt: string;
+  /** Pinned baseline (v32): policy/calendar versions + target the
+   *  record was baselined under; null on pre-v32 rows. */
+  policyVersion?: number | null;
+  calendarId?: string | null;
+  calendarVersion?: number | null;
+  targetMinutes?: number | null;
+  warningPercent?: number | null;
+  pauseOnPendingRequester?: boolean | null;
 }
 
 export type KnowledgeState =
@@ -6010,6 +6026,9 @@ export interface SlaEvaluateTarget {
   elapsedMinutes: number;
   warnedAt?: string | null;
   breachedAt?: string | null;
+  policyVersion?: number | null;
+  calendarVersion?: number | null;
+  pinned?: boolean;
 }
 
 /** Result of `itsm.sla.evaluate` (probed 2026-12-01). Evaluating
@@ -6017,7 +6036,16 @@ export interface SlaEvaluateTarget {
 export interface SlaEvaluateResult {
   entityType: "incident" | "request";
   entityId: string;
+  /** "evaluated" | "no-policy" — no-policy is an engine verdict. */
+  status?: string;
+  note?: string;
   slaPolicyId?: string | null;
+  policyVersion?: number | null;
+  currentPolicyVersion?: number | null;
+  pinned?: boolean;
+  rebaselined?: boolean;
+  pauseOnPendingRequester?: boolean;
+  slaPaused?: boolean;
   policyName?: string | null;
   calendarId?: string | null;
   calendarTimezone?: string | null;

@@ -1288,6 +1288,22 @@ fn incident_json(engine: &Engine, row: &IncidentRow) -> Result<Value, ApiError> 
         json!(row.total_paused_minutes),
     );
     put(&mut out, "pendingReason", json!(row.pending_reason));
+    // v32 SLA verdict columns; absent on a pre-v32 fixture DB.
+    let (sla_status, sla_evaluated_at, sla_pause_started_at): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = engine
+        .conn
+        .query_row(
+            "SELECT sla_status, sla_evaluated_at, sla_pause_started_at FROM itsm_incidents WHERE id = ?1",
+            rusqlite::params![row.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap_or((None, None, None));
+    put(&mut out, "slaStatus", json!(sla_status));
+    put(&mut out, "slaEvaluatedAt", json!(sla_evaluated_at));
+    put(&mut out, "slaPauseStartedAt", json!(sla_pause_started_at));
     put(&mut out, "tags", json!(tags));
     put(&mut out, "source", json!(row.source));
     put(&mut out, "externalId", json!(row.external_id));
@@ -2328,17 +2344,32 @@ fn apply_transition(
         let mut closed_at = row.closed_at.clone();
         let mut cancelled_reason = row.cancelled_reason.clone();
         let mut reopen_count = row.reopen_count;
-        let mut sla_paused = row.sla_paused;
         if to == IncidentState::InProgress && work_started_at.is_none() {
             work_started_at = Some(now.clone());
         }
-        if to == IncidentState::Pending {
-            // SLA clock pauses only for awaiting-requester by default
-            // (domain model §5.1); stored as data, no evaluation here.
-            sla_paused = pending_reason.as_deref() == Some("awaiting-requester");
-        }
+        // SLA pause clock (domain model §5.1, #58 P0): pending
+        // awaiting-requester pauses ONLY when the applicable
+        // policy's pauseOnPendingRequester says so — the flag is
+        // engine behaviour, not decoration. Leaving pending ends
+        // a pending-source pause (accumulating working minutes);
+        // a manual pause survives. The pause helpers run after
+        // the row update below, inside this transaction.
+        let pause_for_pending = to == IncidentState::Pending
+            && pending_reason.as_deref() == Some("awaiting-requester")
+            && crate::itsm_step4::applicable_policy(
+                conn,
+                "incident",
+                row.sla_policy_id.as_deref(),
+                Some(&row.category),
+                None,
+            )
+            .map(|(pol, _)| {
+                pol.map(|p| p.pause_on_pending_requester).unwrap_or(false)
+            })
+            .unwrap_or(false);
+        let resume_pending_pause =
+            from == IncidentState::Pending && to != IncidentState::Pending;
         if to == IncidentState::InProgress && from == IncidentState::Pending {
-            sla_paused = false;
             pending_reason = None;
         }
         if to == IncidentState::Resolved {
@@ -2363,7 +2394,7 @@ fn apply_transition(
             pending_reason = None;
         }
         conn.execute(
-            "UPDATE itsm_incidents SET lifecycle_state = ?1, assignee_id = ?2, assignment_group = ?3, pending_reason = ?4, resolution_code = ?5, resolution_notes = ?6, duplicate_of_id = ?7, work_started_at = ?8, resolved_at = ?9, closed_at = ?10, cancelled_reason = ?11, reopen_count = ?12, sla_paused = ?13, updated_by = ?14, updated_at = ?15 WHERE id = ?16",
+            "UPDATE itsm_incidents SET lifecycle_state = ?1, assignee_id = ?2, assignment_group = ?3, pending_reason = ?4, resolution_code = ?5, resolution_notes = ?6, duplicate_of_id = ?7, work_started_at = ?8, resolved_at = ?9, closed_at = ?10, cancelled_reason = ?11, reopen_count = ?12, updated_by = ?13, updated_at = ?14 WHERE id = ?15",
             params![
                 to.as_str(),
                 new_assignee,
@@ -2377,7 +2408,6 @@ fn apply_transition(
                 closed_at,
                 cancelled_reason,
                 reopen_count,
-                if sla_paused { 1 } else { 0 },
                 ctx.username,
                 now,
                 row_id,
@@ -2385,6 +2415,25 @@ fn apply_transition(
         )
         .map_err(ApiError::from)?;
         bump_version(conn, row, &ctx.username)?;
+        if pause_for_pending {
+            let at = crate::itsm_step4::parse_instant_pub(&now)?;
+            crate::itsm_step4::start_sla_pause(
+                conn,
+                "incident",
+                &row_id,
+                "pending-requester",
+                at,
+            )?;
+        } else if resume_pending_pause {
+            let at = crate::itsm_step4::parse_instant_pub(&now)?;
+            crate::itsm_step4::stop_sla_pause(
+                conn,
+                "incident",
+                &row_id,
+                at,
+                Some("pending-requester"),
+            )?;
+        }
         set_first_response_if_unset(conn, row)?;
         // A duplicate resolution also records the duplicate link, so
         // the link table and the duplicateOfId column stay consistent.

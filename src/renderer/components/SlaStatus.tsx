@@ -5,8 +5,11 @@
  * one applies), response / resolution (or fulfilment) due dates,
  * paused state with total paused time, and breach / warning
  * indicators. The renderer never computes SLA from its own clock.
- * When no policy applies the card says so honestly — "no SLA
- * applies" is a real state, not a missing value.
+ * "No SLA applies" is shown only when the engine evaluated the
+ * record and recorded that verdict (slaStatus "no-policy"). A
+ * null policy id with no evaluation is unknown/unevaluated —
+ * never dressed up as no-policy — and stored deadlines/breaches
+ * are shown even when the policy id is not recorded.
  */
 import { Badge, Card } from "./primitives";
 import { formatDateTime } from "../lib/itsm";
@@ -35,7 +38,7 @@ export function SlaStatusCard({
   status,
   recordKind,
 }: {
-  /** Null policy + null deadlines = "no SLA applies". */
+  /** Engine verdict in slaStatus; null policy alone proves nothing. */
   status: SlaStatus;
   recordKind: "incident" | "request" | "problem" | "change";
 }) {
@@ -51,13 +54,39 @@ export function SlaStatusCard({
     status.responseBreached || status.resolutionBreached || status.fulfilmentBreached;
   const unevaluated = !status.responseDueAt && !secondDue && !anyBreach;
 
+  const noPolicy = status.slaStatus === "no-policy";
+  const hasDeadlines = Boolean(status.responseDueAt || secondDue || anyBreach);
+
   return (
     <Card title="Service level">
-      {status.policyId ? (
+      {noPolicy && !hasDeadlines ? (
+        <p className="form-note" role="note">
+          <Badge tone="muted">No SLA policy applies</Badge> The engine
+          evaluated this {recordKind}
+          {status.slaEvaluatedAt
+            ? ` on ${formatDateTime(status.slaEvaluatedAt)}`
+            : ""}{" "}
+          and no active policy scope matched, so no targets or
+          deadlines apply. This is an engine verdict, not a missing
+          value.
+        </p>
+      ) : status.policyId || hasDeadlines ? (
         <dl className="kv-list">
           <div>
             <dt>SLA policy</dt>
-            <dd>{status.policyName ?? status.policyId}</dd>
+            <dd>
+              {status.policyId
+                ? (status.policyName ?? status.policyId)
+                : "Not recorded — deadlines below are the last engine evaluation"}
+              {noPolicy ? (
+                <>
+                  {" "}
+                  <Badge tone="warning">
+                    No policy applies at last evaluation
+                  </Badge>
+                </>
+              ) : null}
+            </dd>
           </div>
           {deadlineBadge("Response due", status.responseDueAt, status.responseBreached)}
           {deadlineBadge(secondLabel, secondDue, secondBreached)}
@@ -98,9 +127,10 @@ export function SlaStatusCard({
         </dl>
       ) : (
         <p className="form-note" role="note">
-          No SLA policy applies to this {recordKind}. The engine assigns
-          no targets to records outside every policy&apos;s scope, and
-          no deadlines are shown rather than invented ones.
+          <Badge tone="warning">Unknown — unevaluated</Badge> The engine
+          has not evaluated SLA for this {recordKind} yet, so whether a
+          policy applies, and any deadlines or breach state, are
+          unknown — not &ldquo;no SLA&rdquo; and not on track.
         </p>
       )}
     </Card>
