@@ -46,6 +46,26 @@ import {
   testOutcomeLabel,
 } from "../lib/step7";
 import { formatDateTime } from "../lib/itsm";
+import {
+  IntegrationsSecondary,
+  IntegrationsStaleBanner,
+  IntegrationsWorkspace,
+  safeIntegrationError,
+  useIntegrationsLoad,
+} from "./IntegrationsWorkspace";
+
+const KNOWN_HEALTH = new Set(["healthy","degraded","rate_limited","unreachable","auth_failed","version_unsupported","unknown","not_configured","disabled"]);
+export function healthLabel(state: string): string {
+  return KNOWN_HEALTH.has(state) ? state : "Unknown health";
+}
+/** Scalar review values only; objects show field names, never raw JSON. */
+function reviewValueLabel(value: unknown): string {
+  if (value === null || value === undefined) return "—";
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) return `${value.length} item(s)`;
+  if (typeof value === "object") return `fields: ${Object.keys(value as object).join(", ") || "none"}`;
+  return "value recorded (not shown)";
+}
 
 const AGGREGATES = ["incident", "change", "problem", "request", "ci", "knowledge"] as const;
 // Adapters with a Step 8 profile (integration.adapter.profile). The
@@ -56,14 +76,6 @@ const STEP8_ADAPTER_KEYS = new Set(["servicenow", "helix", "jira", "manageengine
 // `canonical_fields`); "status" is not one of them — the incident
 // lifecycle field is "lifecycleState" (Step 8 default mappings use it).
 const CANONICAL_INCIDENT_FIELDS = ["title", "description", "priority", "urgency", "impact", "category", "lifecycleState", "assignee", "reporter"];
-
-function prettyJson(value: unknown): string {
-  try {
-    return JSON.stringify(value, null, 2) ?? String(value);
-  } catch {
-    return String(value);
-  }
-}
 
 function healthTone(state: string): "ok" | "warning" | "danger" | "info" | "muted" {
   switch (state) {
@@ -104,6 +116,12 @@ export function IntegrationsPage() {
   const [definitions, setDefinitions] = useState<IntegrationGenericDefinition[]>([]);
   const [reviews, setReviews] = useState<IntegrationReviewItem[]>([]);
   const [health, setHealth] = useState<IntegrationHealth[]>([]);
+  const [reviewsUnavailable, setReviewsUnavailable] = useState(false);
+  const [healthUnavailable, setHealthUnavailable] = useState(false);
+  const [detailUnavailable, setDetailUnavailable] = useState<string[]>([]);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const loadGuard = useIntegrationsLoad();
+  const detailGuard = useIntegrationsLoad();
   const [lastTest, setLastTest] = useState<IntegrationConnectionTest | null>(null);
   const [busy, setBusy] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
@@ -145,8 +163,8 @@ export function IntegrationsPage() {
   const canSync = isDesignPreview || hasPermission(PERM_SYNC_MANAGE);
 
   const loadAll = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const api = getApi();
     const [adaptersRes, instancesRes, reviewsRes, healthRes] = await Promise.all([
       api.listAdapters(),
@@ -154,24 +172,30 @@ export function IntegrationsPage() {
       api.listReviews(undefined, "open"),
       api.listIntegrationHealth(),
     ]);
-    if (!adaptersRes.ok) {
-      setError(adaptersRes.error);
-      setLoading(false);
-      return;
-    }
-    setAdapters(adaptersRes.data);
-    if (!instancesRes.ok) {
-      setError(instancesRes.error);
-      setLoading(false);
-      return;
-    }
-    setInstances(instancesRes.data);
-    if (reviewsRes.ok) setReviews(reviewsRes.data);
-    if (healthRes.ok) setHealth(healthRes.data);
     setLoading(false);
-  }, []);
+    if (!adaptersRes.ok || !instancesRes.ok) {
+      // Failed refresh keeps last-good data labelled stale;
+      // first-load failure is unavailable, never empty.
+      if (!loadGuard.fail(ticket)) {
+        setError(!adaptersRes.ok ? adaptersRes.error : !instancesRes.ok ? instancesRes.error : null);
+      }
+      return;
+    }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
+    setHasLoaded(true);
+    setAdapters(adaptersRes.data);
+    setInstances(instancesRes.data);
+    // A failed review/health source is unavailable, never
+    // an empty queue or zero — keep last-good rows.
+    if (reviewsRes.ok) { setReviews(reviewsRes.data); setReviewsUnavailable(false); }
+    else setReviewsUnavailable(true);
+    if (healthRes.ok) { setHealth(healthRes.data); setHealthUnavailable(false); }
+    else setHealthUnavailable(true);
+  }, [loadGuard]);
 
   const loadDetail = useCallback(async (instanceId: string) => {
+    const ticket = detailGuard.begin();
     const api = getApi();
     const [instRes, capsRes, mapsRes, runsRes, corrRes, defsRes] = await Promise.all([
       api.getIntegrationInstance(instanceId),
@@ -181,6 +205,21 @@ export function IntegrationsPage() {
       api.listCorrelations(instanceId),
       api.listGenericDefinitions(instanceId),
     ]);
+    const failed: string[] = [];
+    if (!instRes.ok) failed.push("instance");
+    if (!capsRes.ok) failed.push("capabilities");
+    if (!mapsRes.ok) failed.push("mappings");
+    if (!runsRes.ok) failed.push("sync runs");
+    if (!corrRes.ok) failed.push("correlations");
+    if (!defsRes.ok) failed.push("definitions");
+    if (failed.length > 0) {
+      // Keep last-good detail for this instance labelled
+      // stale; never present another instance's rows.
+      if (!detailGuard.fail(ticket)) setDetailUnavailable(failed);
+      else setDetailUnavailable(failed);
+      if (!instRes.ok && !instance) return;
+    } else if (!detailGuard.succeed(ticket)) return;
+    else setDetailUnavailable([]);
     if (instRes.ok) {
       setInstance(instRes.data);
       setLastTest(instRes.data.lastTestResult);
@@ -190,7 +229,7 @@ export function IntegrationsPage() {
     if (runsRes.ok) setRuns(runsRes.data);
     if (corrRes.ok) setCorrelations(corrRes.data);
     if (defsRes.ok) setDefinitions(defsRes.data);
-  }, []);
+  }, [detailGuard, instance]);
 
   useEffect(() => {
     void loadAll();
@@ -201,6 +240,15 @@ export function IntegrationsPage() {
   }, [selectedId, loadDetail]);
 
   const selectInstance = (id: string) => {
+    if (id !== selectedId) {
+      setInstance(null);
+      setCapabilities([]);
+      setMappings([]);
+      setRuns([]);
+      setCorrelations([]);
+      setDefinitions([]);
+      setDetailUnavailable([]);
+    }
     setSelectedId(id);
     setLastTest(null);
     setMapErrors([]);
@@ -213,7 +261,7 @@ export function IntegrationsPage() {
     const res = await getApi().getAdapterProfile(adapterKey);
     setProfileLoading(false);
     if (!res.ok) {
-      notify("error", `Could not load the adapter profile: ${res.error.message}`);
+      notify("error", `Could not load the adapter profile: ${safeIntegrationError(res.error)}`);
       setProfile(null);
       return;
     }
@@ -250,7 +298,7 @@ export function IntegrationsPage() {
     const res = await getApi().getAdapterDefaultMapping(instance.adapterKey, "incident");
     setBusy(false);
     if (!res.ok) {
-      notify("error", `No default incident mapping for this adapter: ${res.error.message}`);
+      notify("error", `No default incident mapping for this adapter: ${safeIntegrationError(res.error)}`);
       return;
     }
     setMapAggregate("incident");
@@ -276,7 +324,7 @@ export function IntegrationsPage() {
     });
     setBusy(false);
     if (!res.ok) {
-      notify("error", `Could not create the instance: ${res.error.message}`);
+      notify("error", `Could not create the instance: ${safeIntegrationError(res.error)}`);
       return;
     }
     notify("success", `Instance “${res.data.displayName}” created.`);
@@ -293,7 +341,7 @@ export function IntegrationsPage() {
     const res = await getApi().testIntegrationConnection(selectedId);
     setBusy(false);
     if (!res.ok) {
-      notify("error", `Connection test failed to run: ${res.error.message}`);
+      notify("error", `Connection test failed to run: ${safeIntegrationError(res.error)}`);
       return;
     }
     setLastTest(res.data);
@@ -312,7 +360,7 @@ export function IntegrationsPage() {
     const res = await getApi().discoverCapabilities(selectedId);
     setBusy(false);
     if (!res.ok) {
-      notify("error", `Capability discovery failed: ${res.error.message}`);
+      notify("error", `Capability discovery failed: ${safeIntegrationError(res.error)}`);
       return;
     }
     setCapabilities(res.data);
@@ -325,7 +373,7 @@ export function IntegrationsPage() {
     const res = await getApi().runSync(selectedId);
     setBusy(false);
     if (!res.ok) {
-      notify("error", `Sync failed to start: ${res.error.message}`);
+      notify("error", `Sync failed to start: ${safeIntegrationError(res.error)}`);
       return;
     }
     notify(
@@ -342,7 +390,7 @@ export function IntegrationsPage() {
     const definition: IntegrationMappingDefinition = { aggregate: mapAggregate, fields: mapFields };
     const res = await getApi().validateMapping(selectedId, definition);
     if (!res.ok) {
-      setMapErrors([res.error.message]);
+      setMapErrors([safeIntegrationError(res.error)]);
       return false;
     }
     setMapErrors(res.data.errors);
@@ -360,7 +408,7 @@ export function IntegrationsPage() {
     const res = await getApi().createMapping(selectedId, { aggregate: mapAggregate, fields: mapFields });
     setBusy(false);
     if (!res.ok) {
-      notify("error", `Could not create the mapping: ${res.error.message}`);
+      notify("error", `Could not create the mapping: ${safeIntegrationError(res.error)}`);
       return;
     }
     notify("success", `Mapping v${res.data.version} created as a draft. Activate it to use it for sync.`);
@@ -373,7 +421,7 @@ export function IntegrationsPage() {
     const res = await getApi().activateMapping(mappingId, "Activated from the Integrations page.");
     setBusy(false);
     if (!res.ok) {
-      notify("error", `Could not activate the mapping: ${res.error.message}`);
+      notify("error", `Could not activate the mapping: ${safeIntegrationError(res.error)}`);
       return;
     }
     notify("success", `Mapping v${res.data.version} is now active.`);
@@ -389,7 +437,7 @@ export function IntegrationsPage() {
     const res = await getApi().importOpenApi(selectedId, openApiDoc);
     setBusy(false);
     if (!res.ok) {
-      notify("error", `OpenAPI import failed: ${res.error.message}`);
+      notify("error", `OpenAPI import failed: ${safeIntegrationError(res.error)}`);
       return;
     }
     setOpenApiResult(res.data);
@@ -406,7 +454,7 @@ export function IntegrationsPage() {
     const res = await getApi().linkCorrelation(selectedId, "incident", linkMoleculeId.trim(), linkExternalId.trim());
     setBusy(false);
     if (!res.ok) {
-      notify("error", `Could not link the records: ${res.error.message}`);
+      notify("error", `Could not link the records: ${safeIntegrationError(res.error)}`);
       return;
     }
     notify("success", "Records linked. The current Molecule record is the new common ancestor.");
@@ -435,7 +483,7 @@ export function IntegrationsPage() {
     const res = await getApi().resolveReview(resolving.id, resolveChoice, resolveReason.trim(), value);
     setBusy(false);
     if (!res.ok) {
-      notify("error", `Could not resolve the review: ${res.error.message}`);
+      notify("error", `Could not resolve the review: ${safeIntegrationError(res.error)}`);
       return;
     }
     notify("success", "Review resolved and recorded in the audit trail.");
@@ -455,7 +503,7 @@ export function IntegrationsPage() {
     });
     setBusy(false);
     if (!res.ok) {
-      notify("error", `Could not change trusted auto-import: ${res.error.message}`);
+      notify("error", `Could not change trusted auto-import: ${safeIntegrationError(res.error)}`);
       return;
     }
     notify(
@@ -476,7 +524,7 @@ export function IntegrationsPage() {
     {
       key: "healthState",
       header: "Health",
-      render: (i) => <Badge tone={healthTone(i.healthState)}>{i.healthState}</Badge>,
+      render: (i) => <Badge tone={healthTone(i.healthState)}>{healthLabel(i.healthState)}</Badge>,
     },
     {
       key: "trustedAutoImport",
@@ -502,8 +550,8 @@ export function IntegrationsPage() {
       key: "values",
       header: "Current / incoming",
       render: (r) => (
-        <span className="mono">
-          {prettyJson(r.currentValue)} → {prettyJson(r.incomingValue)}
+        <span>
+          {reviewValueLabel(r.currentValue)} → {reviewValueLabel(r.incomingValue)}
         </span>
       ),
     },
@@ -528,23 +576,32 @@ export function IntegrationsPage() {
     },
   ];
 
-  if (loading) return <LoadingState label="Loading integrations…" />;
-  if (error)
+  if (loading && !hasLoaded) return <IntegrationsWorkspace><LoadingState label="Loading integrations…" /></IntegrationsWorkspace>;
+  if (error && !hasLoaded)
     return (
-      <ErrorState
+      <IntegrationsWorkspace><ErrorState
         title="Integrations could not be loaded"
         description="The engine refused the request or returned data the page could not read."
-        details={`${error.code}: ${error.message}`}
+        details={safeIntegrationError(error)}
         onRetry={() => void loadAll()}
-      />
+      /></IntegrationsWorkspace>
     );
 
   return (
-    <div>
+    <IntegrationsWorkspace>
       <PageHeader drawingNo="MOL-IG-001"
         title="Integrations"
         description="External ITSM adapters, connections, mappings, sync and manual review. The poller is inbound-only; imported records are external-owned read-only mirrors until a direction is declared. Step 8 implements the seven platform adapters (ServiceNow, Helix, Jira, ManageEngine, Ivanti, Freshservice, SolarWinds); SMAX stays gated and the generic REST/OpenAPI adapter remains live. Nothing is verified against a live tenant."
       />
+      <IntegrationsStaleBanner staleSince={loadGuard.staleSince} />
+      <p>
+        {hasLoaded
+          ? `${instances.length} instance(s) loaded; search and sorting cover loaded rows only. Instance total unknown until a successful load reports it — the engine returns no separate total.`
+          : "Instance total unknown until a successful load."}{" "}
+        <Button variant="secondary" disabled={loading} onClick={() => void loadAll()}>
+          Refresh
+        </Button>
+      </p>
       {!canAdmin && !canSync && (
         <Card>
           <p>
@@ -559,7 +616,7 @@ export function IntegrationsPage() {
       <Tabs
         tabs={[
           { id: "instances", label: "Instances" },
-          { id: "reviews", label: `Manual review (${reviews.length})` },
+          { id: "reviews", label: reviewsUnavailable ? "Manual review (unavailable)" : `Manual review (${reviews.length})` },
           { id: "health", label: "Health" },
           { id: "adapters", label: "Adapter registry" },
         ]}
@@ -583,6 +640,12 @@ export function IntegrationsPage() {
             <DataTable columns={instanceColumns} rows={instances} rowKey={(i) => i.id} emptyTitle="No instances" emptyDescription="Create an instance to connect an external ITSM system." />
           )}
 
+          {detailUnavailable.length > 0 && (
+            <p role="alert">
+              Stale detail — unavailable source(s): {detailUnavailable.join(", ")}. Shown detail is last-good for this
+              instance or unknown, never empty.
+            </p>
+          )}
           {instance && (
             <Card>
               <h2>{instance.displayName}</h2>
@@ -590,10 +653,10 @@ export function IntegrationsPage() {
                 Adapter <span className="mono">{instance.adapterKey}</span> ·{" "}
                 <span className="mono">{instance.baseUrl}</span> · API {instance.apiVersion} ·{" "}
                 {instance.deployment} · auth {instance.authMethod}
-                {instance.authSecretId ? <> · secret <span className="mono">{instance.authSecretId}</span> (reference only)</> : " · no credential configured"}
+                {instance.authSecretId ? " · credential reference configured (not shown)" : " · no credential configured"}
               </p>
               <p>
-                Health: <Badge tone={healthTone(instance.healthState)}>{instance.healthState}</Badge>{" "}
+                Health: <Badge tone={healthTone(instance.healthState)}>{healthLabel(instance.healthState)}</Badge>{" "}
                 {instance.rateLimitUntil && (
                   <span>Rate-limited until {formatDateTime(instance.rateLimitUntil)} ({instance.consecutive429} consecutive 429s).</span>
                 )}
@@ -638,7 +701,7 @@ export function IntegrationsPage() {
                   </p>
                   {lastTest.errorCode && (
                     <p>
-                      {adapterErrorLabel(lastTest.errorCode)}: {lastTest.errorMessage}
+                      {adapterErrorLabel(lastTest.errorCode)} (detail not shown)
                       {lastTest.retryAfterSeconds ? ` — retry after ${lastTest.retryAfterSeconds}s.` : ""}
                     </p>
                   )}
@@ -650,7 +713,7 @@ export function IntegrationsPage() {
                 </Card>
               )}
 
-              <h3>Capabilities</h3>
+              <IntegrationsSecondary title="Capabilities" defaultOpen>
               {capabilities.length === 0 ? (
                 <p>No capabilities recorded for this instance yet — run “Discover capabilities”.</p>
               ) : (
@@ -674,7 +737,8 @@ export function IntegrationsPage() {
                 />
               )}
 
-              <h3>Mappings</h3>
+              </IntegrationsSecondary>
+              <IntegrationsSecondary title="Mappings" defaultOpen>
               {mappings.length === 0 ? (
                 <p>No mappings yet. A mapping is a versioned, audited declaration of external field ↔ canonical field.</p>
               ) : (
@@ -704,7 +768,8 @@ export function IntegrationsPage() {
                 />
               )}
 
-              <h3>Recent sync runs</h3>
+              </IntegrationsSecondary>
+              <IntegrationsSecondary title="Recent sync runs — latest 10 only" defaultOpen>
               {runs.length === 0 ? (
                 <p>No sync runs yet.</p>
               ) : (
@@ -718,7 +783,7 @@ export function IntegrationsPage() {
                       render: (r) =>
                         `${r.counts.imported} / ${r.counts.updated} / ${r.counts.conflicts} / ${r.counts.needsReview}`,
                     },
-                    { key: "errorMessage", header: "Error", render: (r) => r.errorMessage ?? "—" },
+                    { key: "errorMessage", header: "Error", render: (r) => (r.errorMessage ? "error recorded (not shown)" : "—") },
                   ]}
                   rows={runs}
                   rowKey={(r) => r.id}
@@ -727,7 +792,8 @@ export function IntegrationsPage() {
                 />
               )}
 
-              <h3>Correlations (1:1 per instance)</h3>
+              </IntegrationsSecondary>
+              <IntegrationsSecondary title="Correlations (1:1 per instance)" defaultOpen>
               {correlations.length === 0 ? (
                 <p>No correlations yet — records link on first import, or link them manually.</p>
               ) : (
@@ -746,9 +812,9 @@ export function IntegrationsPage() {
                 />
               )}
 
+              </IntegrationsSecondary>
               {definitions.length > 0 && (
-                <>
-                  <h3>Generic connector definitions</h3>
+                  <IntegrationsSecondary title="Generic connector definitions" defaultOpen>
                   <DataTable<IntegrationGenericDefinition>
                     columns={[
                       { key: "version", header: "Version", render: (d: IntegrationGenericDefinition) => `v${d.version}` },
@@ -762,7 +828,7 @@ export function IntegrationsPage() {
                     emptyTitle="No definitions"
                     emptyDescription="Import an OpenAPI document to create a generic connector definition."
                   />
-                </>
+                </IntegrationsSecondary>
               )}
             </Card>
           )}
@@ -775,7 +841,10 @@ export function IntegrationsPage() {
             Nothing here is auto-resolved. Contested fields, untrusted imports and quarantined fields wait for a human
             decision, with a reason that is audited. Owner-wins per field; global last-write-wins is forbidden.
           </p>
-          {reviews.length === 0 ? (
+          {reviewsUnavailable && (
+            <p role="alert">Manual review source unavailable — the queue below is last-good or unknown, never proof it is empty.</p>
+          )}
+          {reviews.length === 0 && !reviewsUnavailable ? (
             <EmptyState title="Review queue is empty" description="No open review items. Conflicts and untrusted imports will appear here." />
           ) : (
             <DataTable columns={reviewColumns} rows={reviews} rowKey={(r) => r.id} emptyTitle="Review queue is empty" emptyDescription="No open review items." />
@@ -789,14 +858,17 @@ export function IntegrationsPage() {
             Per-instance health: connection, last sync, error counts, and outbox dead-letter linkage. The dead-letter
             figure is a global total — the Step 5 outbox has no per-instance column, so its scope is named, not implied.
           </p>
-          {health.length === 0 ? (
+          {healthUnavailable && (
+            <p role="alert">Health source unavailable — figures below are last-good or unknown, never zero.</p>
+          )}
+          {health.length === 0 && !healthUnavailable ? (
             <EmptyState title="No instances to report on" description="Create an instance first." />
           ) : (
             health.map((h: IntegrationHealth) => (
               <Card key={h.instanceId}>
                 <h3>{h.displayName}</h3>
                 <p>
-                  Health: <Badge tone={healthTone(h.healthState)}>{h.healthState}</Badge>{" "}
+                  Health: <Badge tone={healthTone(h.healthState)}>{healthLabel(h.healthState)}</Badge>{" "}
                   {h.lastTestedAt ? <>last tested {formatDateTime(h.lastTestedAt)}</> : "never tested"} ·{" "}
                   {h.lastSyncAt ? <>last sync {formatDateTime(h.lastSyncAt)}</> : "never synced"} ·{" "}
                   {h.failedRuns} failed runs · {h.openReviews} open reviews · {h.openQuarantine} quarantined fields
@@ -1168,9 +1240,11 @@ export function IntegrationsPage() {
               <span className="mono">{resolving.field ?? "—"}</span>
             </p>
             <p>{resolving.reason}</p>
-            <pre className="mono" style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
-              {prettyJson({ old: resolving.oldValue, incoming: resolving.incomingValue, current: resolving.currentValue, ownership: resolving.ownership, proposed: resolving.proposedResolution })}
-            </pre>
+            <p>
+              Old: {reviewValueLabel(resolving.oldValue)} · Current: {reviewValueLabel(resolving.currentValue)} ·
+              Incoming: {reviewValueLabel(resolving.incomingValue)} · Ownership: {resolving.ownership ?? "unknown"} ·
+              Proposed: {resolving.proposedResolution ?? "none recorded"}
+            </p>
             <Select
               id="resolve-choice"
               label="Resolution"
@@ -1215,6 +1289,6 @@ export function IntegrationsPage() {
           </div>
         )}
       </Dialog>)}
-    </div>
+    </IntegrationsWorkspace>
   );
 }

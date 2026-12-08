@@ -3403,3 +3403,11 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .itsm--scoped.itsm--automation-rules .itsm-secondary{margin-bottom:var(--space-4)}
 @media (max-width:768px){.itsm--scoped.itsm--automation-rules .itsm-subtab{flex:1 1 auto;justify-content:center}}
 @media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--automation-rules .itsm-fold>summary::before{transition:none}}
+
+/* #67 ITSM Integrations workspace: reuses the #52
+   .itsm--scoped shell/fold/focus selectors; only the
+   .itsm--integrations modifier is added here, every
+   selector scoped. */
+.itsm--scoped.itsm--integrations .itsm-secondary{margin-bottom:var(--space-4)}
+@media (max-width:768px){.itsm--scoped.itsm--integrations .itsm-subtab{flex:1 1 auto;justify-content:center}}
+@media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--integrations .itsm-fold>summary::before{transition:none}}
