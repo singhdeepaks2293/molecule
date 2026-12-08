@@ -164,7 +164,7 @@ FROM node:24-bookworm
 # (Same apt list as Dockerfile — the image still builds the full
 # Electron app, even though nothing here opens a window.)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl git util-linux \
+    ca-certificates curl git util-linux python3 \
     build-essential pkg-config libssl-dev \
     libsecret-1-dev libdbus-1-dev \
     libnss3 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 \
