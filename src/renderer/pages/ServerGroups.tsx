@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   Button,
-  Card,
   PageHeader,
   Select,
   Textarea,
@@ -16,6 +15,7 @@ import {
 } from "../components/feedback";
 import { DataTable, type Column } from "../components/Table";
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
+import { AaaSecondary, AaaWorkspace } from "./AaaWorkspace";
 import { useToast } from "../lib/toast";
 import {
   combineValidators,
@@ -372,7 +372,7 @@ export function ServerGroupsPage() {
   ];
 
   return (
-    <div>
+    <AaaWorkspace active="groups">
       <PageHeader drawingNo="MOL-SG-001"
         title="Server groups"
         description="Ordered groups of TACACS+ or RADIUS servers used for failover. Members are tried in the order listed."
@@ -395,14 +395,12 @@ export function ServerGroupsPage() {
           <ErrorState
             title="You do not have permission to view server groups"
             description="Your account is not allowed to read server group data. Ask an administrator to grant the required permission."
-            details={error.message}
             onRetry={() => void load()}
           />
         ) : (
           <ErrorState
             title="Could not load server groups"
             description="Server group data could not be loaded from the local backend."
-            details={error.message}
             onRetry={() => void load()}
           />
         )
@@ -438,7 +436,7 @@ export function ServerGroupsPage() {
       )}
 
       <div style={{ marginTop: 20 }}>
-        <Card title="Validation rules">
+        <AaaSecondary title="Validation rules">
           <ul className="timeline">
             {VALIDATION_RULES.map((rule) => (
               <li key={rule}>{rule}</li>
@@ -450,7 +448,7 @@ export function ServerGroupsPage() {
             known servers; with a real engine, member names are stored as
             written — the engine is the authority on whether they resolve.
           </p>
-        </Card>
+        </AaaSecondary>
       </div>
 
       {dialogOpen ? (
@@ -551,6 +549,6 @@ export function ServerGroupsPage() {
         })()}
         onCancel={() => setDeleteTarget(null)}
       />
-    </div>
+    </AaaWorkspace>
   );
 }

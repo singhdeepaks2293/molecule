@@ -3,6 +3,7 @@ import { Badge, Button, Card, PageHeader, ReadingRow, ServiceStateBadge } from "
 import { EmptyState, ErrorState, LoadingState } from "../components/feedback";
 import { DataTable, type Column } from "../components/Table";
 import { getApi, isDesignPreview } from "../lib/api";
+import { AaaWorkspace } from "./AaaWorkspace";
 import type { AccountingRecord, ApiError, HealthEntry, TacacsConfig } from "../../shared/ipc";
 
 /**
@@ -107,6 +108,8 @@ export function TacacsDashboardPage() {
   const [backendAvailable, setBackendAvailable] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
+  /** Per-source failures: unavailable, never zero/not-configured. */
+  const [sourceError, setSourceError] = useState<{ config?: boolean; clients?: boolean; accounting?: boolean }>({});
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -130,6 +133,7 @@ export function TacacsDashboardPage() {
       return;
     }
     setBackendAvailable(statusRes.data.backendAvailable);
+    setSourceError({ config: !configRes.ok, clients: !clientsRes.ok, accounting: !accountingRes.ok });
     setHealth(healthRes.data);
     if (configRes.ok) setConfig(configRes.data);
     if (clientsRes.ok) {
@@ -145,7 +149,7 @@ export function TacacsDashboardPage() {
   }, [load]);
 
   const tacacs = health.find((h) => h.service.toLowerCase().includes("tacacs"));
-  const state = tacacs?.state ?? "not-configured";
+  const state = tacacs?.state ?? "unavailable";
   const unavailable = <Badge tone="muted">Unavailable</Badge>;
   const requests = isDesignPreview
     ? PREVIEW_REQUESTS
@@ -155,7 +159,7 @@ export function TacacsDashboardPage() {
   const deniedCount = accounting.filter((r) => r.result === "denied").length;
 
   return (
-    <div>
+    <AaaWorkspace active="tacacs" view="overview">
       <PageHeader drawingNo="MOL-TD-001"
         title="TACACS+"
         description="Molecule's own TACACS+ service: authentication, authorization, and accounting for network devices."
@@ -174,14 +178,12 @@ export function TacacsDashboardPage() {
           <ErrorState
             title="You do not have permission to view TACACS+ status"
             description="Your account is not allowed to read TACACS+ service data. Ask an administrator to grant the required permission."
-            details={error.message}
             onRetry={() => void load()}
           />
         ) : (
           <ErrorState
             title="Could not load TACACS+ status"
             description="TACACS+ status could not be loaded from the local backend."
-            details={error.message}
             onRetry={() => void load()}
           />
         )
@@ -205,21 +207,21 @@ export function TacacsDashboardPage() {
           ) : null}
 
           <div className="card-grid" style={{ marginBottom: 20 }}>
-            <Card title="Service status">
+            <Card title="Configuration status — not running">
               <p>
                 <ServiceStateBadge state={state} />
               </p>
               <dl className="kv-list">
-                <dt>Enabled</dt>
-                <dd>{config ? (config.enabled ? "Yes" : "No") : "Not configured"}</dd>
+                <dt>Configured enabled</dt>
+                <dd>{config ? (config.enabled ? "Yes — configured only, not running" : "No") : sourceError.config ? "Unavailable" : "Not configured"}</dd>
                 <dt>Port</dt>
-                <dd>{config ? String(config.port) : "Not configured"}</dd>
+                <dd>{config ? String(config.port) : sourceError.config ? "Unavailable" : "Not configured"}</dd>
                 <dt>Timeout</dt>
-                <dd>{config ? `${config.timeoutSeconds}s` : "Not configured"}</dd>
+                <dd>{config ? `${config.timeoutSeconds}s` : sourceError.config ? "Unavailable" : "Not configured"}</dd>
                 <dt>Retries</dt>
-                <dd>{config ? String(config.retries) : "Not configured"}</dd>
+                <dd>{config ? String(config.retries) : sourceError.config ? "Unavailable" : "Not configured"}</dd>
                 <dt>Detail</dt>
-                <dd>{tacacs?.detail ?? "The TACACS+ service is not configured. It starts with the Rust AAA engine."}</dd>
+                <dd>{tacacs?.detail ?? "Unavailable — no service health entry was returned."}</dd>
                 <dt>Last check</dt>
                 <dd>
                   {tacacs?.lastCheckedAt
@@ -229,7 +231,9 @@ export function TacacsDashboardPage() {
               </dl>
             </Card>
             <Card title="Registered clients">
-              {clientCount === 0 && !isDesignPreview ? (
+              {sourceError.clients && !isDesignPreview ? (
+                <p className="form-note" role="status">Registered clients unavailable — the client registry failed to load; this is not a count of zero.</p>
+              ) : clientCount === 0 && !isDesignPreview ? (
                 <EmptyState
                   title="No clients registered"
                   description="No devices have been registered as TACACS+ clients. See Device clients to register a device."
@@ -252,11 +256,11 @@ export function TacacsDashboardPage() {
               <h2 className="readings-title">Readings — TACACS+</h2>
               <span className="readings-title">Recorded by the engine</span>
             </div>
-            <ReadingRow label="Accounting records" value={backendAvailable ? accounting.length : unavailable} sub="Recorded by the engine" />
-            <ReadingRow label="Successful records" value={backendAvailable ? successCount : unavailable} sub="Result: success" />
-            <ReadingRow label="Failed records" value={backendAvailable ? failedCount : unavailable} sub="Result: failure" />
-            <ReadingRow label="Denied records" value={backendAvailable ? deniedCount : unavailable} sub="Result: denied" />
-            <ReadingRow label="Registered clients" value={backendAvailable ? clientCount : unavailable} sub="From the client registry" />
+            <ReadingRow label="Accounting records" value={backendAvailable && !sourceError.accounting ? accounting.length : unavailable} sub="Recorded by the engine" />
+            <ReadingRow label="Successful records" value={backendAvailable && !sourceError.accounting ? successCount : unavailable} sub="Result: success" />
+            <ReadingRow label="Failed records" value={backendAvailable && !sourceError.accounting ? failedCount : unavailable} sub="Result: failure" />
+            <ReadingRow label="Denied records" value={backendAvailable && !sourceError.accounting ? deniedCount : unavailable} sub="Result: denied" />
+            <ReadingRow label="Registered clients" value={backendAvailable && !sourceError.clients ? clientCount : unavailable} sub="From the client registry" />
           </section>
 
           <Card title="Recent requests">
@@ -265,7 +269,12 @@ export function TacacsDashboardPage() {
                 Design preview data — not real operational data
               </div>
             ) : null}
-            {requests.length === 0 && !isDesignPreview ? (
+            {sourceError.accounting && !isDesignPreview ? (
+              <EmptyState
+                title="TACACS+ requests unavailable"
+                description="Accounting records failed to load, so recent requests are unavailable — this is not an empty history."
+              />
+            ) : requests.length === 0 && !isDesignPreview ? (
               <EmptyState
                 title="No TACACS+ requests recorded"
                 description="Authentication, authorization, and accounting requests will appear here once the TACACS+ service is running. Nothing is simulated."
@@ -298,6 +307,6 @@ export function TacacsDashboardPage() {
           </Card>
         </>
       )}
-    </div>
+    </AaaWorkspace>
   );
 }

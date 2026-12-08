@@ -3208,3 +3208,29 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .identity--scoped .identity-secondary-body{padding:var(--space-3) var(--space-4);min-width:0}
 @media (max-width:768px){.identity--scoped .identity-subtab{flex:1 1 auto}}
 @media (prefers-reduced-motion:reduce){.identity--scoped .identity-fold>summary::before{transition:none}}
+
+/* #49 AAA Services workspace: scoped subtabs/folds/focus.
+   Every selector under .aaa--scoped (root only on the AAA
+   subtabs); main tables/forms are never collapsed. */
+.aaa--scoped .aaa-subtabs{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;margin-bottom:var(--space-3)}
+.aaa--scoped .aaa-subtab{min-height:40px;padding:0 var(--space-3);border:1px solid var(--frame-border);border-radius:999px;background:var(--surface-gradient);color:var(--ink-muted);font:inherit;font-weight:600;cursor:pointer}
+.aaa--scoped .aaa-subtab:hover{color:var(--ink)}
+.aaa--scoped .aaa-subtab[aria-current="page"]{color:var(--ink);border-color:var(--focus-ring);box-shadow:inset 0 0 0 1px var(--focus-ring)}
+.aaa--scoped .aaa-subtab:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.aaa--scoped .aaa-subtabs-spacer{flex:1}
+.aaa--scoped .aaa-views{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;margin-bottom:var(--space-3)}
+.aaa--scoped .aaa-view{min-height:40px;padding:0 var(--space-3);border:1px solid transparent;border-radius:999px;background:transparent;color:var(--ink-muted);font:inherit;font-weight:600;cursor:pointer}
+.aaa--scoped .aaa-view:hover{color:var(--ink)}
+.aaa--scoped .aaa-view[aria-current="page"]{color:var(--ink);border-color:var(--frame-border);background:var(--surface-gradient)}
+.aaa--scoped .aaa-view:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.aaa--scoped .aaa-fold{border:1px solid var(--frame-border);border-radius:var(--radius-frame);background:var(--surface-gradient);box-shadow:var(--shadow-frame);overflow:clip;margin-bottom:var(--space-4)}
+.aaa--scoped .aaa-fold>summary{list-style:none;cursor:pointer;min-height:44px;display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;padding:0 var(--space-4);font-weight:700}
+.aaa--scoped .aaa-fold>summary::-webkit-details-marker{display:none}
+.aaa--scoped .aaa-fold>summary::before{content:"›";flex:none;width:20px;text-align:center;font-weight:700;color:var(--ink-muted);transition:transform var(--duration-fast) var(--ease-out)}
+.aaa--scoped .aaa-fold[open]>summary::before{transform:rotate(90deg)}
+.aaa--scoped .aaa-fold>summary:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px;border-radius:var(--radius-control)}
+.aaa--scoped .aaa-guide-body{padding:0 var(--space-4) var(--space-3);color:var(--ink-muted);line-height:1.6}
+.aaa--scoped .aaa-guide-body p{margin:0 0 var(--space-2)}
+.aaa--scoped .aaa-secondary-body{padding:var(--space-3) var(--space-4);min-width:0}
+@media (max-width:768px){.aaa--scoped .aaa-subtab{flex:1 1 auto}.aaa--scoped .aaa-view{flex:1 1 auto}}
+@media (prefers-reduced-motion:reduce){.aaa--scoped .aaa-fold>summary::before{transition:none}}

@@ -10,6 +10,7 @@ import {
 import { ConfirmDialog, Dialog, ErrorState, LoadingState, Skeleton } from "../components/feedback";
 import { DataTable, type Column } from "../components/Table";
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
+import { AaaWorkspace } from "./AaaWorkspace";
 import { useToast } from "../lib/toast";
 import {
   combineValidators,
@@ -340,7 +341,7 @@ export function AaaPoliciesPage() {
   };
 
   return (
-    <div>
+    <AaaWorkspace active="policies">
       <PageHeader drawingNo="MOL-AA-001"
         title="AAA policies"
         description="Vendor-neutral authentication, authorization, and accounting policies. Policies describe intent; the Rust engine enforces them."
@@ -372,7 +373,6 @@ export function AaaPoliciesPage() {
         <ErrorState
           title="Could not load AAA policies"
           description="The policy list could not be loaded from the AAA engine."
-          details={error.message}
           onRetry={() => void load()}
         />
       ) : (
@@ -416,6 +416,6 @@ export function AaaPoliciesPage() {
           setDialogOpen(true);
         }}
       />
-    </div>
+    </AaaWorkspace>
   );
 }

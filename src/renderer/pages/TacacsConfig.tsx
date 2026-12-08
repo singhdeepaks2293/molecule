@@ -11,6 +11,7 @@ import {
 } from "../components/primitives";
 import { ErrorState, LoadingState } from "../components/feedback";
 import { getApi, hasPermission, isDesignPreview, PREVIEW_TACACS_CONFIG } from "../lib/api";
+import { AaaSecondary, AaaWorkspace } from "./AaaWorkspace";
 import { useToast } from "../lib/toast";
 import {
   combineValidators,
@@ -158,7 +159,7 @@ export function TacacsConfigPage() {
   const protocolServer = config?.protocolServer ?? "not-implemented";
 
   return (
-    <div>
+    <AaaWorkspace active="tacacs" view="config">
       <PageHeader drawingNo="MOL-TC-001"
         title="TACACS+ configuration"
         description="Service settings for Molecule's TACACS+ service, stored by the Rust AAA engine."
@@ -194,7 +195,6 @@ export function TacacsConfigPage() {
               ? "Your account is not allowed to read TACACS+ configuration. Ask an administrator for access."
               : "The TACACS+ configuration could not be loaded from the AAA engine."
           }
-          details={error.message}
           onRetry={() => void load()}
         />
       ) : (
@@ -210,10 +210,10 @@ export function TacacsConfigPage() {
             <form onSubmit={form.handleSubmit} noValidate>
               <ValidationSummary errors={form.errorList} />
               <Select
-                label="Service enabled"
-                hint="Whether the TACACS+ service is enabled. The protocol server is not implemented, so enabling it records intent only — it does not start a listener."
+                label="Configured enabled"
+                hint="Whether TACACS+ is enabled in stored configuration. The protocol server is not implemented, so this is configured, not running — enabling it records intent only and does not start a listener."
                 options={[
-                  { value: "enabled", label: "Enabled" },
+                  { value: "enabled", label: "Enabled (configured only, not running)" },
                   { value: "disabled", label: "Disabled" },
                 ]}
                 disabled={form.isSubmitting || !canManage}
@@ -279,16 +279,16 @@ export function TacacsConfigPage() {
             </form>
           </Card>
           <div style={{ marginTop: 20 }}>
-            <Card title="Applying TACACS+ configuration">
+            <AaaSecondary title="Applying TACACS+ configuration">
               <p style={{ marginTop: 0, lineHeight: 1.6 }}>
                 Configuration changes are validated before they are applied
                 and recorded in the audit log with the actor and the new
                 values. The service is never reconfigured silently.
               </p>
-            </Card>
+            </AaaSecondary>
           </div>
         </>
       )}
-    </div>
+    </AaaWorkspace>
   );
 }

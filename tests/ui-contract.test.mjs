@@ -788,3 +788,89 @@ test("identity P0: permissions preserved, multi-role, auth fields, revoke-all, s
   assert.match(handlers, /You cannot remove your own Admin role/);
   assert.match(handlers, /You cannot suspend or disable your own account/);
 });
+
+test("aaa #49: workspace subtabs, folds, focus, configured not running, secret write-only", () => {
+  const shell = read("src/renderer/pages/AaaWorkspace.tsx");
+  const css = read("src/renderer/styles/components.css");
+  for (const [label, path] of [
+    ["TACACS+", "/app/tacacs"],
+    ["RADIUS", "/app/radius"],
+    ["Server Groups", "/app/server-groups"],
+    ["AAA Policies", "/app/aaa-policies"],
+    ["Network Device Clients", "/app/clients"],
+    ["TACACS+ configuration", "/app/tacacs-config"],
+    ["RADIUS configuration", "/app/radius-config"],
+  ]) {
+    assert.ok(shell.includes(label), label);
+    assert.ok(shell.includes(path), path);
+  }
+  assert.match(shell, /aria-current=\{tab\.id === active \? "page" : undefined\}/);
+  assert.match(shell, /aria-current=\{v\.id === view \? "page" : undefined\}/);
+  assert.match(shell, /navigate\(tab\.path\)/);
+  assert.match(shell, /aria-label="AAA Services"/);
+  assert.match(shell, /aaa-workspace aaa--scoped aaa--\$\{active\}/);
+  assert.match(shell, /molecule\.aaa\.focus\.v1/);
+  assert.match(shell, /molecule\.aaa\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && guideOpen\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.ok(shell.lastIndexOf("{children}") > shell.indexOf("aaa-guide"));
+  // Configured is not running; secrets write-only; unavailable honest.
+  assert.match(shell, /configured is not running/);
+  assert.match(shell, /secrets are write-only/);
+  assert.match(shell, /never as an empty list, a zero/);
+  assert.match(shell, /shown exactly once at creation or rotation/);
+  const pages = {
+    "TacacsDashboard.tsx": '<AaaWorkspace active="tacacs" view="overview">',
+    "TacacsConfig.tsx": '<AaaWorkspace active="tacacs" view="config">',
+    "RadiusDashboard.tsx": '<AaaWorkspace active="radius" view="overview">',
+    "RadiusConfig.tsx": '<AaaWorkspace active="radius" view="config">',
+    "ServerGroups.tsx": '<AaaWorkspace active="groups">',
+    "AaaPolicies.tsx": '<AaaWorkspace active="policies">',
+    "DeviceClients.tsx": '<AaaWorkspace active="clients">',
+  };
+  for (const [file, tag] of Object.entries(pages)) {
+    const src = read(`src/renderer/pages/${file}`);
+    assert.ok(src.includes(tag), file);
+    assert.doesNotMatch(src, /details=\{error/);
+  }
+  for (const [file, title] of [
+    ["RadiusDashboard.tsx", "Transport security"],
+    ["RadiusConfig.tsx", "UDP RADIUS vs RadSec"],
+    ["TacacsConfig.tsx", "Applying TACACS+ configuration"],
+    ["ServerGroups.tsx", "Validation rules"],
+  ]) {
+    assert.ok(read(`src/renderer/pages/${file}`).includes(`<AaaSecondary title="${title}">`), file);
+  }
+  // Dashboards: per-source unavailable, configured-enabled wording.
+  for (const file of ["TacacsDashboard.tsx", "RadiusDashboard.tsx"]) {
+    const src = read(`src/renderer/pages/${file}`);
+    assert.match(src, /sourceError/);
+    assert.match(src, /Configured enabled/);
+    assert.match(src, /configured only, not running/);
+    assert.match(src, /Configuration status — not running/);
+    assert.match(src, /not a count of zero/);
+    assert.match(src, /not an empty history/);
+    assert.doesNotMatch(src, /\?\? "not-configured"/);
+  }
+  for (const file of ["TacacsConfig.tsx", "RadiusConfig.tsx"]) {
+    const src = read(`src/renderer/pages/${file}`);
+    assert.match(src, /Configured enabled/);
+    assert.match(src, /configured, not running/);
+    assert.doesNotMatch(src, /label="Service enabled"/);
+  }
+  // Device clients: secret write-only — no show/hide, never in
+  // search text or table value, shown once only after create/rotate.
+  const clients = read("src/renderer/pages/DeviceClients.tsx");
+  assert.doesNotMatch(clients, /allowShowHide/);
+  assert.match(clients, /Configured \(write-only\)/);
+  assert.match(clients, /Write-only: leave blank/);
+  assert.match(clients, /searchText=\{\(r\) => `\$\{r\.name\} \$\{r\.address\} \$\{r\.protocol\}`\}/);
+  assert.match(clients, /shown once, now only/);
+  assert.doesNotMatch(clients, /allowed to authenticate through Molecule again/);
+  // CSS scoped: no unscoped .aaa selectors in the #49 tail.
+  const tail = css.slice(css.indexOf("#49 AAA"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.aaa(?!-)/m);
+  assert.match(tail, /\.aaa--scoped \.aaa-fold>summary\{[^}]*min-height:44px/);
+  assert.match(tail, /\.aaa--scoped \.aaa-subtab\{min-height:40px/);
+});

@@ -3,6 +3,7 @@ import { Badge, Button, Card, PageHeader, ReadingRow, ServiceStateBadge } from "
 import { EmptyState, ErrorState, LoadingState } from "../components/feedback";
 import { DataTable, type Column } from "../components/Table";
 import { getApi, isDesignPreview } from "../lib/api";
+import { AaaSecondary, AaaWorkspace } from "./AaaWorkspace";
 import type { AccountingRecord, ApiError, HealthEntry, RadiusConfig } from "../../shared/ipc";
 
 /**
@@ -118,6 +119,8 @@ export function RadiusDashboardPage() {
   const [backendAvailable, setBackendAvailable] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
+  /** Per-source failures: unavailable, never zero/not-configured. */
+  const [sourceError, setSourceError] = useState<{ config?: boolean; clients?: boolean; accounting?: boolean }>({});
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -141,6 +144,7 @@ export function RadiusDashboardPage() {
       return;
     }
     setBackendAvailable(statusRes.data.backendAvailable);
+    setSourceError({ config: !configRes.ok, clients: !clientsRes.ok, accounting: !accountingRes.ok });
     setHealth(healthRes.data);
     if (configRes.ok) setConfig(configRes.data);
     if (clientsRes.ok) {
@@ -156,7 +160,7 @@ export function RadiusDashboardPage() {
   }, [load]);
 
   const radius = health.find((h) => h.service.toLowerCase().includes("radius"));
-  const state = radius?.state ?? "not-configured";
+  const state = radius?.state ?? "unavailable";
   const unavailable = <Badge tone="muted">Unavailable</Badge>;
   const requests = isDesignPreview
     ? PREVIEW_REQUESTS
@@ -166,7 +170,7 @@ export function RadiusDashboardPage() {
   const deniedCount = accounting.filter((r) => r.result === "denied").length;
 
   return (
-    <div>
+    <AaaWorkspace active="radius" view="overview">
       <PageHeader drawingNo="MOL-RD-001"
         title="RADIUS"
         description="Molecule's own RADIUS service: authentication and accounting for network devices and network access."
@@ -186,14 +190,12 @@ export function RadiusDashboardPage() {
           <ErrorState
             title="You do not have permission to view RADIUS status"
             description="Your account is not allowed to read RADIUS service data. Ask an administrator to grant the required permission."
-            details={error.message}
             onRetry={() => void load()}
           />
         ) : (
           <ErrorState
             title="Could not load RADIUS status"
             description="RADIUS status could not be loaded from the local backend."
-            details={error.message}
             onRetry={() => void load()}
           />
         )
@@ -217,21 +219,21 @@ export function RadiusDashboardPage() {
           ) : null}
 
           <div className="card-grid" style={{ marginBottom: 20 }}>
-            <Card title="Service status">
+            <Card title="Configuration status — not running">
               <p>
                 <ServiceStateBadge state={state} />
               </p>
               <dl className="kv-list">
-                <dt>Enabled</dt>
-                <dd>{config ? (config.enabled ? "Yes" : "No") : "Not configured"}</dd>
+                <dt>Configured enabled</dt>
+                <dd>{config ? (config.enabled ? "Yes — configured only, not running" : "No") : sourceError.config ? "Unavailable" : "Not configured"}</dd>
                 <dt>Authentication port</dt>
-                <dd>{config ? String(config.authPort) : "Not configured"}</dd>
+                <dd>{config ? String(config.authPort) : sourceError.config ? "Unavailable" : "Not configured"}</dd>
                 <dt>Accounting port</dt>
-                <dd>{config ? String(config.accountingPort) : "Not configured"}</dd>
+                <dd>{config ? String(config.accountingPort) : sourceError.config ? "Unavailable" : "Not configured"}</dd>
                 <dt>Transport</dt>
                 <dd>UDP RADIUS (RadSec not configured)</dd>
                 <dt>Detail</dt>
-                <dd>{radius?.detail ?? "The RADIUS service is not configured. It starts with the Rust AAA engine."}</dd>
+                <dd>{radius?.detail ?? "Unavailable — no service health entry was returned."}</dd>
                 <dt>Last check</dt>
                 <dd>
                   {radius?.lastCheckedAt
@@ -240,7 +242,7 @@ export function RadiusDashboardPage() {
                 </dd>
               </dl>
             </Card>
-            <Card title="Transport security">
+            <AaaSecondary title="Transport security">
               <dl className="kv-list">
                 <dt>UDP RADIUS</dt>
                 <dd>Default transport. The shared secret protects only the password attribute — it is not end-to-end encryption, and other attributes travel in the clear.</dd>
@@ -249,9 +251,11 @@ export function RadiusDashboardPage() {
                 <dt>EAP / 802.1X</dt>
                 <dd><Badge tone="muted">Not implemented</Badge> — no EAP or 802.1X controls are exposed.</dd>
               </dl>
-            </Card>
+            </AaaSecondary>
             <Card title="Registered clients">
-              {clientCount === 0 && !isDesignPreview ? (
+              {sourceError.clients && !isDesignPreview ? (
+                <p className="form-note" role="status">Registered clients unavailable — the client registry failed to load; this is not a count of zero.</p>
+              ) : clientCount === 0 && !isDesignPreview ? (
                 <EmptyState
                   title="No clients registered"
                   description="No devices have been registered as RADIUS clients. See Device clients to register a device."
@@ -274,11 +278,11 @@ export function RadiusDashboardPage() {
               <h2 className="readings-title">Readings — RADIUS</h2>
               <span className="readings-title">Recorded by the engine</span>
             </div>
-            <ReadingRow label="Accounting records" value={backendAvailable ? accounting.length : unavailable} sub="Recorded by the engine" />
-            <ReadingRow label="Successful records" value={backendAvailable ? successCount : unavailable} sub="Result: success" />
-            <ReadingRow label="Failed records" value={backendAvailable ? failedCount : unavailable} sub="Result: failure" />
-            <ReadingRow label="Denied records" value={backendAvailable ? deniedCount : unavailable} sub="Result: denied" />
-            <ReadingRow label="Registered clients" value={backendAvailable ? clientCount : unavailable} sub="From the client registry" />
+            <ReadingRow label="Accounting records" value={backendAvailable && !sourceError.accounting ? accounting.length : unavailable} sub="Recorded by the engine" />
+            <ReadingRow label="Successful records" value={backendAvailable && !sourceError.accounting ? successCount : unavailable} sub="Result: success" />
+            <ReadingRow label="Failed records" value={backendAvailable && !sourceError.accounting ? failedCount : unavailable} sub="Result: failure" />
+            <ReadingRow label="Denied records" value={backendAvailable && !sourceError.accounting ? deniedCount : unavailable} sub="Result: denied" />
+            <ReadingRow label="Registered clients" value={backendAvailable && !sourceError.clients ? clientCount : unavailable} sub="From the client registry" />
           </section>
 
           <Card title="Recent requests">
@@ -287,7 +291,12 @@ export function RadiusDashboardPage() {
                 Design preview data — not real operational data
               </div>
             ) : null}
-            {requests.length === 0 && !isDesignPreview ? (
+            {sourceError.accounting && !isDesignPreview ? (
+              <EmptyState
+                title="RADIUS requests unavailable"
+                description="Accounting records failed to load, so recent requests are unavailable — this is not an empty history."
+              />
+            ) : requests.length === 0 && !isDesignPreview ? (
               <EmptyState
                 title="No RADIUS requests recorded"
                 description="Authentication and accounting requests will appear here once the RADIUS service is running. Nothing is simulated."
@@ -320,6 +329,6 @@ export function RadiusDashboardPage() {
           </Card>
         </>
       )}
-    </div>
+    </AaaWorkspace>
   );
 }

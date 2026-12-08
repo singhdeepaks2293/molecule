@@ -11,6 +11,7 @@ import {
 } from "../components/primitives";
 import { ErrorState, LoadingState } from "../components/feedback";
 import { getApi, hasPermission, isDesignPreview, PREVIEW_RADIUS_CONFIG } from "../lib/api";
+import { AaaSecondary, AaaWorkspace } from "./AaaWorkspace";
 import { useToast } from "../lib/toast";
 import {
   combineValidators,
@@ -170,7 +171,7 @@ export function RadiusConfigPage() {
   const protocolServer = config?.protocolServer ?? "not-implemented";
 
   return (
-    <div>
+    <AaaWorkspace active="radius" view="config">
       <PageHeader drawingNo="MOL-RC-001"
         title="RADIUS configuration"
         description="Service settings for Molecule's RADIUS service, stored by the Rust AAA engine."
@@ -208,7 +209,6 @@ export function RadiusConfigPage() {
               ? "Your account is not allowed to read RADIUS configuration. Ask an administrator for access."
               : "The RADIUS configuration could not be loaded from the AAA engine."
           }
-          details={error.message}
           onRetry={() => void load()}
         />
       ) : (
@@ -224,10 +224,10 @@ export function RadiusConfigPage() {
             <form onSubmit={form.handleSubmit} noValidate>
               <ValidationSummary errors={form.errorList} />
               <Select
-                label="Service enabled"
-                hint="Whether the RADIUS service is enabled. The protocol server is not implemented, so enabling it records intent only — it does not start a listener."
+                label="Configured enabled"
+                hint="Whether RADIUS is enabled in stored configuration. The protocol server is not implemented, so this is configured, not running — enabling it records intent only and does not start a listener."
                 options={[
-                  { value: "enabled", label: "Enabled" },
+                  { value: "enabled", label: "Enabled (configured only, not running)" },
                   { value: "disabled", label: "Disabled" },
                 ]}
                 disabled={form.isSubmitting || !canManage}
@@ -297,7 +297,7 @@ export function RadiusConfigPage() {
             </form>
           </Card>
           <div style={{ marginTop: 20 }}>
-            <Card title="UDP RADIUS vs RadSec">
+            <AaaSecondary title="UDP RADIUS vs RadSec">
               <p style={{ marginTop: 0, lineHeight: 1.6 }}>
                 Plain RADIUS runs over UDP with a shared secret; RadSec runs
                 RADIUS over TLS, with certificates instead of relying on the
@@ -305,10 +305,10 @@ export function RadiusConfigPage() {
                 configured for one cannot talk to a server configured for the
                 other. Neither is simulated — both require the Rust engine.
               </p>
-            </Card>
+            </AaaSecondary>
           </div>
         </>
       )}
-    </div>
+    </AaaWorkspace>
   );
 }

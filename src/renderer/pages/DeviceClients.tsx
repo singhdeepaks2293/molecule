@@ -15,6 +15,7 @@ import {
 } from "../components/feedback";
 import { DataTable, type Column } from "../components/Table";
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
+import { AaaWorkspace } from "./AaaWorkspace";
 import { useToast } from "../lib/toast";
 import {
   combineValidators,
@@ -221,7 +222,7 @@ export function DeviceClientsPage() {
     { key: "name", header: "Client", sortable: true, sortValue: (r) => r.name, render: (r) => <span className="mono">{r.name}</span> },
     { key: "address", header: "Address", render: (r) => <span className="mono">{r.address}</span>, sortable: true, sortValue: (r) => r.address },
     { key: "protocol", header: "Protocol", render: (r) => r.protocol.toUpperCase() },
-    { key: "secretRef", header: "Shared secret", hideable: true, render: () => "Configured" },
+    { key: "secretRef", header: "Shared secret", hideable: true, render: () => "Configured (write-only)" },
     {
       key: "status",
       header: "Status",
@@ -251,7 +252,7 @@ export function DeviceClientsPage() {
   ];
 
   return (
-    <div>
+    <AaaWorkspace active="clients">
       <PageHeader drawingNo="MOL-DC-001"
         title="Device clients"
         description="Network devices (NAS clients) allowed to send TACACS+ or RADIUS requests to Molecule's protocol services."
@@ -274,14 +275,12 @@ export function DeviceClientsPage() {
           <ErrorState
             title="You do not have permission to view device clients"
             description="Your account is not allowed to read device client data. Ask an administrator to grant the required permission."
-            details={error.message}
             onRetry={() => void load()}
           />
         ) : (
           <ErrorState
             title="Could not load device clients"
             description="Device client data could not be loaded from the local backend."
-            details={error.message}
             onRetry={() => void load()}
           />
         )
@@ -373,8 +372,7 @@ export function DeviceClientsPage() {
               <TextField
                 label="Shared secret (optional)"
                 type="password"
-                allowShowHide
-                hint="Leave blank and the engine generates one and shows it once. Stored as a secret reference by the engine and never displayed again."
+                hint="Write-only: leave blank and the engine generates one and shows it exactly once. A secret you enter here is never displayed, listed or read back again."
                 {...form.fieldProps("secret")}
               />
             )}
@@ -405,8 +403,8 @@ export function DeviceClientsPage() {
         }
         description={
           disableTarget?.enabled
-            ? "The device will no longer be able to authenticate through Molecule until it is enabled again."
-            : "The device will be allowed to authenticate through Molecule again."
+            ? "The client will be disabled in the registry. The protocol servers are not implemented, so no live authentication is running either way."
+            : "The client will be enabled in the registry — configured only: the protocol servers are not implemented, so nothing starts listening."
         }
         confirmLabel={disableTarget?.enabled ? "Disable client" : "Enable client"}
         onConfirm={() => void (async () => {
@@ -514,6 +512,6 @@ export function DeviceClientsPage() {
           </p>
         </Dialog>
       ) : null}
-    </div>
+    </AaaWorkspace>
   );
 }
