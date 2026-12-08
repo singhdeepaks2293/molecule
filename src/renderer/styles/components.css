@@ -2522,3 +2522,6 @@ select.field-input option {
   .login-right { padding: var(--space-3); align-items: flex-start; }
   .login-card { padding: var(--space-4); }
 }
+
+/* Operations subgroup headings inside a nav section */
+.nav-subgroup-title{font-size:10px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--rail-faint);padding:10px 10px 3px}

@@ -65,6 +65,8 @@ import { EventsPage } from "./pages/Events";
 import { IntegrationsPage } from "./pages/Integrations";
 import { EcaRulesPage } from "./pages/EcaRules";
 import { AutomationStudioPage } from "./pages/AutomationStudio";
+import { StudioCompanionPage } from "./pages/StudioViews";
+import { HelpPage, ProfilePage } from "./pages/HelpProfile";
 import { RelayPage } from "./pages/Relay";
 import { ChecksPage } from "./pages/Checks";
 import { TextFsmTemplatesPage } from "./pages/TextFsmTemplates";
@@ -137,7 +139,13 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/events": () => <EventsPage />,
   "/app/integrations": () => <IntegrationsPage />,
   "/app/eca-rules": () => <EcaRulesPage />,
+  "/app/studio/home": () => <StudioCompanionPage view="home" />,
+  "/app/studio/library": () => <StudioCompanionPage view="library" />,
   "/app/studio": () => <AutomationStudioPage view="builder" />,
+  "/app/studio/versions": () => <StudioCompanionPage view="versions" />,
+  "/app/studio/triggers": () => <StudioCompanionPage view="triggers" />,
+  "/app/studio/templates": () => <StudioCompanionPage view="templates" />,
+  "/app/studio/catalogue": () => <StudioCompanionPage view="catalogue" />,
   "/app/studio/approvals": () => <AutomationStudioPage view="approvals" />,
   "/app/studio/runs": () => <AutomationStudioPage view="runs" />,
   // Legacy paths land in the Studio (nav lives under Automation Studio).
@@ -147,6 +155,8 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/checks": () => <ChecksPage />,
   "/app/textfsm-templates": () => <TextFsmTemplatesPage />,
   "/app/intelligence": () => <DecisionIntelligencePage />,
+  "/app/profile": (session) => <ProfilePage session={session} />,
+  "/app/help": () => <HelpPage />,
 };
 
 /** Honest state for an unknown shell route: never silently render

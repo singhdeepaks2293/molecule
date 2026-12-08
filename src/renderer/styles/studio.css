@@ -2392,3 +2392,29 @@
   .studio-top-actions button { min-height: 40px; }
 }
 .studio-field input, .studio-field textarea, .studio-field select { width: 100%; }
+
+/* Companion views: Home / Library / Versions / Triggers /
+   Templates / Catalogue, Help, Profile */
+.studio-view{display:flex;flex-direction:column;gap:16px;padding:18px;overflow:auto}
+.studio-stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
+.studio-stat{display:flex;flex-direction:column;gap:2px;padding:14px;border:1px solid var(--surface-border);border-radius:10px;background:var(--surface)}
+.studio-stat-value{font-size:26px;font-weight:700;line-height:1.1}
+.studio-stat-label{font-weight:600}
+.studio-view-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;align-items:start}
+.studio-card-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;align-items:start}
+.studio-checklist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
+.studio-checklist li{display:flex;gap:10px;align-items:flex-start}
+.studio-checklist li>div{flex:1}
+.studio-checklist p{margin:2px 0 0}
+.studio-check-mark{flex:none;width:16px;height:16px;margin-top:2px;border:2px solid var(--rule-strong);border-radius:4px;background:transparent}
+.studio-checklist li[data-done="true"] .studio-check-mark{background:var(--ok);border-color:var(--ok)}
+.studio-plain-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
+.studio-toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.studio-toolbar .studio-search{flex:1;min-width:220px}
+.studio-toolbar .studio-select{width:auto}
+.studio-row-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+td .studio-row-actions{margin-top:0;flex-wrap:nowrap}
+.studio-chip-row{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
+.studio-banner{padding:10px 14px;border:1px solid var(--danger);background:var(--danger-bg);border-radius:8px}
+.studio-help-steps{display:flex;flex-direction:column;gap:10px;margin:0;padding-left:20px}
+@media (max-width:640px){.studio-view{padding:12px}.studio-view-grid,.studio-card-grid{grid-template-columns:1fr}}

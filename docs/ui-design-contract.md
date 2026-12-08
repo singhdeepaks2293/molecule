@@ -6,9 +6,12 @@ never invents a capability, metric, or state the engine did not return.
 
 ## Shell
 
-- Nav IA: **Operations** (identity, device AAA, accounting/security,
-  Relay, Checks) · **Automation Studio** (separate immersive section,
-  never under ITSM) · **ITSM** · **Intelligence** · **Administration**.
+- Nav IA: **Operations** (subgroups Home · Identity & Access ·
+  AAA Services · Observability) · **Automation Studio** (separate
+  immersive section, never under ITSM: Studio Home, Library, Builder,
+  Versions, Triggers, Templates, Action Catalogue, Approvals, Runs) ·
+  **ITSM** · **Intelligence** · **Administration** (incl. Profile &
+  API Tokens, Help & Shortcuts).
 - Top bar: breadcrumb section / page, global search, Ctrl/Cmd+K,
   density, theme, notifications, account. Status bar: section, route,
   theme, density, session — no invented engine health.
@@ -25,7 +28,7 @@ never invents a capability, metric, or state the engine did not return.
 | `table-drawer` | dense ledger, filters, row opens detail/dialog | Users, Roles, Sessions, Accounting, Audit, Security Events, Access Decisions, Incidents, Problems, Requests, Catalog, CMDB, Knowledge, Changes, Pending Approvals, Change Calendar, Event Outbox/Stream lists, Approvals |
 | `split` | primary record + context/timeline aside | Incident/Problem/Request/Catalog/CI/Knowledge/Change detail, Search, Checks, Relay, Events |
 | `config` | grouped form, sticky save where page supports it, validation inline | Auth/AAA Policies, TACACS/RADIUS Config, Server Groups, MFA, Custom Fields, Integrations, Automation Rules, Change Templates, Secret References, Vault, Settings |
-| `studio` | palette / canvas / inspector, approvals, runs | Automation Studio Builder, Approvals, Runs |
+| `studio` | palette / canvas / inspector, approvals, runs, companion ledgers | Automation Studio Home, Library, Builder, Versions, Triggers, Templates, Action Catalogue, Approvals, Runs |
 
 Detail pages keep `.detail-header/.detail-grid/.detail-panel/.meta-list`.
 Tables: sticky header, mono IDs never wrap, sort/filter/pagination only
@@ -40,6 +43,12 @@ hint/error adjacent, destructive actions confirm with consequence.
 - **Studio:** IDE-like editor; canvas derives from the governed
   definition, palette from the Rust catalogue (permission/NEVER shown),
   inspector schema-driven, simulation labelled local/non-executing.
+  Companion views (Home/Library/Versions/Triggers/Templates/Catalogue)
+  read the same real RPC data; the Home onboarding checklist derives
+  from live definitions/catalogue/runs, never a hand-ticked box.
+  Templates are labelled starter drafts until saved. API tokens are
+  an honest placeholder until the public API (#34) exists — no fake
+  token manager.
 - **ITSM:** lifecycle first (priority, SLA, assignment, CI, timeline);
   change detail separates risk/approval/window/evidence/rollback;
   CMDB table + CI detail; catalog/knowledge readable detail.

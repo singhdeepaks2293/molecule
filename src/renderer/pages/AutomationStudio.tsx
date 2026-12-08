@@ -317,6 +317,32 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     notify("success", `Template "${t.name}" loaded as a draft — save to create a version.`);
   };
 
+  // Deep links from Library / Versions / Templates:
+  // /app/studio?definition=<id>&version=<n> or ?template=<key>.
+  // Consumed once after the initial load so catalogue pinning and
+  // the existing-definition check see real data.
+  const deepLinkConsumed = useRef(false);
+  useEffect(() => {
+    if (loading || error || deepLinkConsumed.current || view !== "builder") return;
+    let params: URLSearchParams;
+    try {
+      params = new URLSearchParams(window.location.hash.split("?")[1] ?? "");
+    } catch {
+      return;
+    }
+    const definition = params.get("definition");
+    const template = params.get("template");
+    if (!definition && !template) return;
+    deepLinkConsumed.current = true;
+    if (definition) {
+      const v = Number(params.get("version"));
+      void openDefinition(definition, Number.isInteger(v) && v > 0 ? v : undefined);
+    } else if (template) {
+      loadTemplate(template);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, error, view]);
+
   const addStep = (type: string) => {
     if (isNeverActionType(type, catalogue)) return;
     mutate((d) => {
@@ -525,6 +551,12 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
             Approvals {(waiting.length + pendingApprovals.length) > 0 ? <span className="studio-count">{waiting.length + pendingApprovals.length}</span> : null}
           </button>
           <button type="button" className={`studio-navitem${view === "runs" ? " active" : ""}`} onClick={() => navigate("/app/studio/runs")}>Runs</button>
+          <button type="button" className="studio-navitem" onClick={() => navigate("/app/studio/home")}>Studio Home</button>
+          <button type="button" className="studio-navitem" onClick={() => navigate("/app/studio/library")}>Library</button>
+          <button type="button" className="studio-navitem" onClick={() => navigate("/app/studio/versions")}>Versions</button>
+          <button type="button" className="studio-navitem" onClick={() => navigate("/app/studio/triggers")}>Triggers</button>
+          <button type="button" className="studio-navitem" onClick={() => navigate("/app/studio/templates")}>Templates</button>
+          <button type="button" className="studio-navitem" onClick={() => navigate("/app/studio/catalogue")}>Action Catalogue</button>
 
           <div className="studio-divider" />
           <div className="studio-side-title">Definitions</div>

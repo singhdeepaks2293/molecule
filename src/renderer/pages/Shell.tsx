@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import type { Session } from "../App";
 import { Badge, Button } from "../components/primitives";
 import { Dialog, EmptyState } from "../components/feedback";
@@ -36,6 +36,8 @@ interface NavItem {
    *  permission (or is in design preview). The target page still
    *  enforces the permission itself for direct-hash access. */
   permission?: string;
+  /** Optional subgroup heading inside the section (Operations). */
+  group?: string;
 }
 
 interface NavSection {
@@ -49,31 +51,37 @@ const NAV_SECTIONS: NavSection[] = [
   {
     title: "Operations",
     items: [
-      { path: "/app/overview", label: "Overview", icon: "grid" },
-      { path: "/app/users", label: "Users", icon: "user" },
-      { path: "/app/roles", label: "Roles & Permissions", icon: "shield" },
-      { path: "/app/auth-policies", label: "Authentication Policies", icon: "doc" },
-      { path: "/app/sessions", label: "Sessions", icon: "clock" },
-      { path: "/app/mfa", label: "MFA Management", icon: "lock" },
-      { path: "/app/tacacs", label: "TACACS+ Server", icon: "server" },
-      { path: "/app/tacacs-config", label: "TACACS+ Configuration", icon: "gear" },
-      { path: "/app/radius", label: "RADIUS Server", icon: "server" },
-      { path: "/app/radius-config", label: "RADIUS Configuration", icon: "gear" },
-      { path: "/app/server-groups", label: "Server Groups", icon: "layers" },
-      { path: "/app/aaa-policies", label: "AAA Policies", icon: "doc" },
-      { path: "/app/clients", label: "Network Device Clients", icon: "monitor" },
-      { path: "/app/accounting", label: "Accounting", icon: "list" },
-      { path: "/app/audit", label: "Audit Logs", icon: "list" },
-      { path: "/app/security-events", label: "Security Events", icon: "alert" },
-      { path: "/app/access-decisions", label: "Access Decisions", icon: "checkShield" },
-      { path: "/app/relay", label: "Relay", icon: "radio", permission: "relay:read" },
-      { path: "/app/checks", label: "Checks", icon: "checkCircle", permission: "checks:read" },
+      { path: "/app/overview", label: "Overview", icon: "grid" , group: "Home" },
+      { path: "/app/users", label: "Users", icon: "user" , group: "Identity & Access" },
+      { path: "/app/roles", label: "Roles & Permissions", icon: "shield" , group: "Identity & Access" },
+      { path: "/app/auth-policies", label: "Authentication Policies", icon: "doc" , group: "Identity & Access" },
+      { path: "/app/sessions", label: "Sessions", icon: "clock" , group: "Identity & Access" },
+      { path: "/app/mfa", label: "MFA Management", icon: "lock" , group: "Identity & Access" },
+      { path: "/app/tacacs", label: "TACACS+ Server", icon: "server" , group: "AAA Services" },
+      { path: "/app/tacacs-config", label: "TACACS+ Configuration", icon: "gear" , group: "AAA Services" },
+      { path: "/app/radius", label: "RADIUS Server", icon: "server" , group: "AAA Services" },
+      { path: "/app/radius-config", label: "RADIUS Configuration", icon: "gear" , group: "AAA Services" },
+      { path: "/app/server-groups", label: "Server Groups", icon: "layers" , group: "AAA Services" },
+      { path: "/app/aaa-policies", label: "AAA Policies", icon: "doc" , group: "AAA Services" },
+      { path: "/app/clients", label: "Network Device Clients", icon: "monitor" , group: "AAA Services" },
+      { path: "/app/accounting", label: "Accounting", icon: "list" , group: "Observability" },
+      { path: "/app/audit", label: "Audit Logs", icon: "list" , group: "Observability" },
+      { path: "/app/security-events", label: "Security Events", icon: "alert" , group: "Observability" },
+      { path: "/app/access-decisions", label: "Access Decisions", icon: "checkShield" , group: "Observability" },
+      { path: "/app/relay", label: "Relay", icon: "radio", permission: "relay:read" , group: "Observability" },
+      { path: "/app/checks", label: "Checks", icon: "checkCircle", permission: "checks:read" , group: "Observability" },
     ],
   },
   {
     title: "Automation Studio",
     items: [
+      { path: "/app/studio/home", label: "Studio Home", icon: "grid", permission: "workflow:read" },
+      { path: "/app/studio/library", label: "Library", icon: "book", permission: "workflow:read" },
       { path: "/app/studio", label: "Builder", icon: "flow", permission: "workflow:read" },
+      { path: "/app/studio/versions", label: "Versions", icon: "layers", permission: "workflow:read" },
+      { path: "/app/studio/triggers", label: "Triggers", icon: "bolt", permission: "workflow:read" },
+      { path: "/app/studio/templates", label: "Templates", icon: "clipboard", permission: "workflow:read" },
+      { path: "/app/studio/catalogue", label: "Action Catalogue", icon: "list", permission: "workflow:read" },
       { path: "/app/studio/approvals", label: "Approvals", icon: "checkCircle", permission: "workflow:read" },
       { path: "/app/studio/runs", label: "Runs", icon: "play", permission: "workflow:read" },
     ],
@@ -115,6 +123,8 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/app/health", label: "Service Health", icon: "pulse" },
       { path: "/app/approvals", label: "Approvals", icon: "checkCircle" },
       { path: "/app/settings", label: "Settings", icon: "gear" },
+      { path: "/app/profile", label: "Profile & API Tokens", icon: "user" },
+      { path: "/app/help", label: "Help & Shortcuts", icon: "keyboard" },
     ],
   },
 ];
@@ -573,7 +583,10 @@ export function Shell({
                     session.preview ||
                     session.permissions.includes(item.permission),
                 )
-                .map((item) => {
+                .map((item, itemIndex, visibleItems) => {
+                const showGroup =
+                  !collapsed && !narrow && item.group &&
+                  visibleItems[itemIndex - 1]?.group !== item.group;
                 const isActive =
                   routePath === item.path ||
                   (item.path === "/app/incidents" &&
@@ -592,6 +605,10 @@ export function Shell({
                     routePath.startsWith("/app/changes/") &&
                     routePath !== "/app/changes/calendar");
                 return (
+                <Fragment key={item.path}>
+                {showGroup ? (
+                  <div className="nav-subgroup-title" data-nav-group={item.group}>{item.group}</div>
+                ) : null}
                 <button
                   key={item.path}
                   type="button"
@@ -608,6 +625,7 @@ export function Shell({
                     <span className="nav-item-label">{item.label}</span>
                   )}
                 </button>
+                </Fragment>
                 );
               })}
             </div>

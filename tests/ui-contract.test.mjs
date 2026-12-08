@@ -55,3 +55,32 @@ test("visual audit: select chevron, table scroll, log pane, bare inputs", () => 
   assert.match(app, /input:not\(\[type="checkbox"\]\)[^{]*\{[^}]*background: var\(--input-bg\)/);
   assert.match(studio, /@media \(max-width: 640px\) \{[^}]*\.studio-minimap \{ display: none; \}/);
 });
+
+test("studio companion views, subgroups, help/profile nav", () => {
+  for (const path of [
+    "/app/studio/home", "/app/studio/library", "/app/studio/versions",
+    "/app/studio/triggers", "/app/studio/templates", "/app/studio/catalogue",
+    "/app/profile", "/app/help",
+  ]) {
+    assert.match(shell, new RegExp(path.replaceAll("/", "\\/")));
+  }
+  for (const group of ["Home", "Identity & Access", "AAA Services", "Observability"]) {
+    assert.match(shell, new RegExp(`group: "${group}"`));
+  }
+  assert.match(shell, /nav-subgroup-title/);
+  const views = read("src/renderer/pages/StudioViews.tsx");
+  for (const label of ["Studio Home", "Workflow Library", "Workflow Versions", "Triggers", "Workflow Templates", "Action Catalogue", "Getting started"]) {
+    assert.match(views, new RegExp(label));
+  }
+  // Real data only: companion views read engine RPCs, never hardcode counts.
+  assert.match(views, /listWorkflowDefinitions/);
+  assert.match(views, /getWorkflowCatalog/);
+  assert.match(views, /listWorkflowInstances/);
+  const help = read("src/renderer/pages/HelpProfile.tsx");
+  assert.match(help, /Help & Shortcuts/);
+  assert.match(help, /Not available yet/);
+  assert.match(help, /issue #34/);
+  const app = read("src/renderer/App.tsx");
+  assert.match(app, /StudioCompanionPage/);
+  assert.match(app, /ProfilePage/);
+});
