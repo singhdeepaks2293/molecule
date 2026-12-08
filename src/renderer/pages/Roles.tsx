@@ -12,6 +12,7 @@ import {
 import { ConfirmDialog, Dialog, ErrorState, LoadingState, Skeleton } from "../components/feedback";
 import { DataTable, type Column } from "../components/Table";
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
+import { IdentitySecondary, IdentityWorkspace } from "./IdentityWorkspace";
 import { useToast } from "../lib/toast";
 import type { ApiError, Role } from "../../shared/ipc";
 import {
@@ -478,7 +479,7 @@ export function RolesPage() {
   ];
 
   return (
-    <div>
+    <IdentityWorkspace active="roles">
       <PageHeader drawingNo="MOL-RL-001"
         title="Roles"
         description="Role templates and the permission matrix enforced by the Rust AAA engine."
@@ -515,7 +516,6 @@ export function RolesPage() {
               ? "Your account is not allowed to list roles. Ask an administrator for access."
               : "The role list could not be loaded."
           }
-          details={error.message}
           onRetry={() => void load()}
         />
       ) : (
@@ -536,7 +536,7 @@ export function RolesPage() {
         emptyDescription="No roles have been defined."
       />
 
-      <h2 style={{ marginTop: 24 }}>Permission matrix</h2>
+      <IdentitySecondary title="Permission matrix and identifiers">
       <div className="table-wrap" style={{ marginBottom: 20 }}>
         <div className="table-scroll">
           <table className="data-table">
@@ -604,6 +604,7 @@ export function RolesPage() {
             : "The matrix above is built from the roles the engine returns; the engine enforces them, the UI only displays them."}
         </p>
       </Card>
+      </IdentitySecondary>
         </>
       )}
 
@@ -651,6 +652,6 @@ export function RolesPage() {
           }
         }}
       />
-    </div>
+    </IdentityWorkspace>
   );
 }

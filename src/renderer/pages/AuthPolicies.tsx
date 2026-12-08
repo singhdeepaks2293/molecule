@@ -11,6 +11,7 @@ import {
 } from "../components/primitives";
 import { ConfirmDialog, ErrorState, LoadingState } from "../components/feedback";
 import { getApi, hasPermission, isDesignPreview, PREVIEW_AUTH_POLICY } from "../lib/api";
+import { IdentityWorkspace } from "./IdentityWorkspace";
 import { useToast } from "../lib/toast";
 import type { AuthPolicy } from "../../shared/ipc";
 import {
@@ -315,7 +316,7 @@ export function AuthPoliciesPage() {
   };
 
   return (
-    <div>
+    <IdentityWorkspace active="policies">
       <PageHeader drawingNo="MOL-AU-001"
         title="Authentication policies"
         description="Password, account protection, MFA, and session policies."
@@ -336,7 +337,6 @@ export function AuthPoliciesPage() {
         <ErrorState
           title="Could not load the authentication policy"
           description="The policy could not be loaded from the AAA engine."
-          details={error}
           onRetry={() => void load()}
         />
       ) : (
@@ -403,6 +403,6 @@ export function AuthPoliciesPage() {
         onConfirm={unsaved.confirmLeave}
         onCancel={unsaved.cancelLeave}
       />
-    </div>
+    </IdentityWorkspace>
   );
 }

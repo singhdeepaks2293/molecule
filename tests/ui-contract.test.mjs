@@ -700,3 +700,62 @@ test("overview #47: exceptions first, grouped readings, folds, focus, honest una
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.overview(?!-)/m);
   assert.match(tail, /\.overview--scoped \.overview-fold>summary\{[^}]*min-height:44px/);
 });
+
+test("identity #48: workspace subtabs, folds, focus, honest unavailable", () => {
+  const shell = read("src/renderer/pages/IdentityWorkspace.tsx");
+  const css = read("src/renderer/styles/components.css");
+  // Five subtabs, current marked, navigation via guarded router.
+  for (const [label, path] of [
+    ["Users", "/app/users"],
+    ["Roles & Permissions", "/app/roles"],
+    ["Authentication Policies", "/app/auth-policies"],
+    ["Sessions", "/app/sessions"],
+    ["MFA Management", "/app/mfa"],
+  ]) {
+    assert.ok(shell.includes(label), label);
+    assert.ok(shell.includes(path), path);
+  }
+  assert.match(shell, /aria-current=\{tab\.id === active \? "page" : undefined\}/);
+  assert.match(shell, /navigate\(tab\.path\)/);
+  assert.match(shell, /aria-label="Identity and Access"/);
+  // Scoped root + persisted focus/guide; focus collapses guide only,
+  // expanding it exits focus, main content always rendered.
+  assert.match(shell, /identity-workspace identity--scoped identity--\$\{active\}/);
+  assert.match(shell, /molecule\.identity\.focus\.v1/);
+  assert.match(shell, /molecule\.identity\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && guideOpen\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.ok(shell.lastIndexOf("{children}") > shell.indexOf("identity-guide"));
+  // Honest: engine-enforced, unavailable never empty/zero, preview
+  // labelled, no invented other-user MFA enrolment.
+  assert.match(shell, /engine-enforced, not UI-enforced/);
+  assert.match(shell, /shown as unavailable/);
+  assert.match(shell, /never as an empty list or a zero/);
+  assert.match(shell, /last active administrator cannot be suspended/);
+  assert.match(shell, /not sent/);
+  assert.match(shell, /shown once and never again/);
+  assert.match(shell, /engine has no method for it/);
+  // Every subtab page mounts the workspace with its own tab and no
+  // raw engine error detail is rendered.
+  const pages = {
+    "Users.tsx": "users",
+    "Roles.tsx": "roles",
+    "AuthPolicies.tsx": "policies",
+    "Sessions.tsx": "sessions",
+    "MfaManagement.tsx": "mfa",
+  };
+  for (const [file, tab] of Object.entries(pages)) {
+    const src = read(`src/renderer/pages/${file}`);
+    assert.ok(src.includes(`<IdentityWorkspace active="${tab}">`), file);
+    assert.doesNotMatch(src, /details=\{error/);
+  }
+  // Secondary folds: Roles matrix, MFA policy cards.
+  assert.match(read("src/renderer/pages/Roles.tsx"), /<IdentitySecondary title="Permission matrix and identifiers">/);
+  assert.match(read("src/renderer/pages/MfaManagement.tsx"), /<IdentitySecondary title="MFA policy, methods and requirement by role">/);
+  // CSS scoped: no unscoped .identity selectors in the #48 tail.
+  const tail = css.slice(css.indexOf("#48 Identity"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.identity(?!-)/m);
+  assert.match(tail, /\.identity--scoped \.identity-fold>summary\{[^}]*min-height:44px/);
+  assert.match(tail, /\.identity--scoped \.identity-subtab\{min-height:40px/);
+});

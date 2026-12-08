@@ -3,6 +3,7 @@ import { Badge, Button, Card, PageHeader, TextField, ValidationSummary } from ".
 import { Dialog, ErrorState, LoadingState } from "../components/feedback";
 import { DataTable, type Column } from "../components/Table";
 import { getApi, getCurrentSession, isDesignPreview } from "../lib/api";
+import { IdentitySecondary, IdentityWorkspace } from "./IdentityWorkspace";
 import { useToast } from "../lib/toast";
 import { combineValidators, minLength, required, useForm } from "../lib/forms";
 import type { ApiError, UserSummary } from "../../shared/ipc";
@@ -242,7 +243,7 @@ export function MfaManagementPage() {
   };
 
   return (
-    <div>
+    <IdentityWorkspace active="mfa">
       <PageHeader drawingNo="MOL-MM-001"
         title="MFA management"
         description="Multi-factor authentication enrollments and policy."
@@ -293,6 +294,9 @@ export function MfaManagementPage() {
             this phase — the engine has no method for it.
           </p>
         </Card>
+      </div>
+      <IdentitySecondary title="MFA policy, methods and requirement by role">
+      <div className="card-grid" style={{ marginBottom: 20 }}>
         <Card title="MFA policy">
           <dl className="kv-list">
             <dt>Method</dt>
@@ -334,6 +338,7 @@ export function MfaManagementPage() {
           </p>
         </Card>
       </div>
+      </IdentitySecondary>
 
       {loading ? (
         <LoadingState label="Loading MFA enrollments…" />
@@ -342,15 +347,13 @@ export function MfaManagementPage() {
           <ErrorState
             title="You do not have permission to view MFA enrollments"
             description="Your account is not allowed to read MFA enrollment data. Ask an administrator to grant the required permission."
-            details={error.message}
-            onRetry={() => void load()}
+              onRetry={() => void load()}
           />
         ) : (
           <ErrorState
             title="Could not load MFA enrollments"
             description="MFA enrollment data could not be loaded from the local backend."
-            details={error.message}
-            onRetry={() => void load()}
+              onRetry={() => void load()}
           />
         )
       ) : (
@@ -542,6 +545,6 @@ export function MfaManagementPage() {
           </form>
         </Dialog>
       ) : null}
-    </div>
+    </IdentityWorkspace>
   );
 }

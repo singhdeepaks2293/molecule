@@ -16,6 +16,7 @@ import {
 } from "../components/feedback";
 import { DataTable, type Column } from "../components/Table";
 import { getApi, getCurrentSession, hasPermission, isDesignPreview } from "../lib/api";
+import { IdentityWorkspace } from "./IdentityWorkspace";
 import { useToast } from "../lib/toast";
 import {
   combineValidators,
@@ -727,7 +728,7 @@ export function UsersPage() {
       };
 
   return (
-    <div>
+    <IdentityWorkspace active="users">
       <PageHeader drawingNo="MOL-US-001"
         title="Users"
         description="Local user accounts managed by the Molecule AAA engine."
@@ -770,7 +771,6 @@ export function UsersPage() {
                 ? "The user list could not be loaded because the AAA engine is unavailable. It may have stopped — use Restart engine on the Service Health page and try again."
                 : "The user list could not be loaded."
           }
-          details={error.message}
           onRetry={() => void load()}
         />
       ) : (
@@ -934,6 +934,6 @@ export function UsersPage() {
           </div>
         </Dialog>
       ) : null}
-    </div>
+    </IdentityWorkspace>
   );
 }

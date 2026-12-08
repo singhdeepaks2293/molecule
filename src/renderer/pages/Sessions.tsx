@@ -8,6 +8,7 @@ import {
 } from "../components/feedback";
 import { DataTable, type Column } from "../components/Table";
 import { getApi, getCurrentSession, hasPermission, isDesignPreview } from "../lib/api";
+import { IdentityWorkspace } from "./IdentityWorkspace";
 import { useToast } from "../lib/toast";
 import type { ApiError, SessionInfo } from "../../shared/ipc";
 
@@ -330,7 +331,7 @@ export function SessionsPage() {
   ];
 
   return (
-    <div>
+    <IdentityWorkspace active="sessions">
       <PageHeader drawingNo="MOL-SE-001"
         title="Sessions"
         description="Authenticated sessions. Sessions are issued and revoked by the Rust AAA engine."
@@ -373,7 +374,6 @@ export function SessionsPage() {
                 ? "The session list could not be loaded because the AAA engine is unavailable. It may have stopped — use Restart engine on the Service Health page and try again."
                 : "The session list could not be loaded."
           }
-          details={error.message}
           onRetry={() => void load()}
         />
       ) : (
@@ -442,6 +442,6 @@ export function SessionsPage() {
         onConfirm={() => void runConfirmedAction()}
         onCancel={() => setConfirmAction(null)}
       />
-    </div>
+    </IdentityWorkspace>
   );
 }

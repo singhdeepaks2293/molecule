@@ -3187,3 +3187,24 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .overview--scoped.overview--focus .overview-grid{opacity:.92}
 @media (max-width:900px){.overview--scoped .overview-grid{grid-template-columns:minmax(0,1fr)}}
 @media (prefers-reduced-motion:reduce){.overview--scoped .overview-fold>summary::before{transition:none}}
+
+/* #48 Identity & Access workspace: scoped subtabs/folds/focus.
+   Every selector under .identity--scoped (root only on the five
+   Identity subtabs); main tables/forms are never collapsed. */
+.identity--scoped .identity-subtabs{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;margin-bottom:var(--space-3)}
+.identity--scoped .identity-subtab{min-height:40px;padding:0 var(--space-3);border:1px solid var(--frame-border);border-radius:999px;background:var(--surface-gradient);color:var(--ink-muted);font:inherit;font-weight:600;cursor:pointer}
+.identity--scoped .identity-subtab:hover{color:var(--ink)}
+.identity--scoped .identity-subtab[aria-current="page"]{color:var(--ink);border-color:var(--focus-ring);box-shadow:inset 0 0 0 1px var(--focus-ring)}
+.identity--scoped .identity-subtab:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.identity--scoped .identity-subtabs-spacer{flex:1}
+.identity--scoped .identity-fold{border:1px solid var(--frame-border);border-radius:var(--radius-frame);background:var(--surface-gradient);box-shadow:var(--shadow-frame);overflow:clip;margin-bottom:var(--space-4)}
+.identity--scoped .identity-fold>summary{list-style:none;cursor:pointer;min-height:44px;display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;padding:0 var(--space-4);font-weight:700}
+.identity--scoped .identity-fold>summary::-webkit-details-marker{display:none}
+.identity--scoped .identity-fold>summary::before{content:"›";flex:none;width:20px;text-align:center;font-weight:700;color:var(--ink-muted);transition:transform var(--duration-fast) var(--ease-out)}
+.identity--scoped .identity-fold[open]>summary::before{transform:rotate(90deg)}
+.identity--scoped .identity-fold>summary:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px;border-radius:var(--radius-control)}
+.identity--scoped .identity-guide-body{padding:0 var(--space-4) var(--space-3);color:var(--ink-muted);line-height:1.6}
+.identity--scoped .identity-guide-body p{margin:0 0 var(--space-2)}
+.identity--scoped .identity-secondary-body{padding:var(--space-3) var(--space-4);min-width:0}
+@media (max-width:768px){.identity--scoped .identity-subtab{flex:1 1 auto}}
+@media (prefers-reduced-motion:reduce){.identity--scoped .identity-fold>summary::before{transition:none}}
