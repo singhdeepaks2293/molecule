@@ -912,6 +912,8 @@ export function ciStatusLabel(s: CiStatus): string {
       return "Decommissioned";
     case "unknown":
       return "Unknown";
+    default:
+      return "Unknown status";
   }
 }
 
@@ -929,6 +931,8 @@ export function ciLifecycleLabel(s: CiLifecycleState): string {
       return "Superseded";
     case "cancelled":
       return "Cancelled";
+    default:
+      return "Unknown lifecycle";
   }
 }
 
@@ -942,6 +946,8 @@ export function ciCriticalityLabel(c: CiCriticality): string {
       return "High";
     case "critical":
       return "Critical";
+    default:
+      return "Unknown criticality";
   }
 }
 
@@ -955,6 +961,8 @@ export function ciConfidenceLabel(c: CiConfidence): string {
       return "Multi-source";
     case "verified":
       return "Verified";
+    default:
+      return "Unknown confidence";
   }
 }
 
@@ -968,6 +976,8 @@ export function ciRelationshipLabel(t: CiRelationshipType): string {
       return "Connected to";
     case "member-of":
       return "Member of";
+    default:
+      return "Unknown relationship";
   }
 }
 

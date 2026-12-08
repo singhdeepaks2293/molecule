@@ -50,6 +50,13 @@ import {
   type ConfigurationItem,
 } from "../lib/itsmStep4";
 import { step4Cmdb } from "../lib/step4Api";
+import {
+  CmdbSecondary,
+  CmdbStaleBanner,
+  CmdbWorkspace,
+  safeCmdbError,
+  useCmdbLoad,
+} from "./CmdbWorkspace";
 
 function statusTone(s: CiStatus): "ok" | "warning" | "danger" | "info" | "muted" {
   switch (s) {
@@ -64,6 +71,8 @@ function statusTone(s: CiStatus): "ok" | "warning" | "danger" | "info" | "muted"
     case "decommissioned":
     case "unknown":
       return "muted";
+    default:
+      return "warning";
   }
 }
 
@@ -77,6 +86,8 @@ function criticalityTone(c: CiCriticality): "danger" | "warning" | "info" | "mut
       return "info";
     case "low":
       return "muted";
+    default:
+      return "warning";
   }
 }
 
@@ -342,26 +353,34 @@ export function CmdbPage() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [classes, setClasses] = useState<CmdbClass[]>([]);
+  const [loaded, setLoaded] = useState(isDesignPreview);
+  const loadGuard = useCmdbLoad();
 
   const canRead = isDesignPreview || hasPermission(PERM_CMDB_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_CMDB_WRITE);
   const rows = isDesignPreview ? previewRows : realRows;
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const [res, cls] = await Promise.all([
       step4Cmdb.list(),
       step4Cmdb.listClasses(),
     ]);
     if (cls.ok) setClasses(cls.data);
     if (!res.ok) {
-      setError(res.error);
+      // Failed refresh keeps last-good rows labelled stale;
+      // first-load failure is unavailable, never empty/zero.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
     setRealRows(res.data.rows);
+    setLoaded(true);
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -418,7 +437,7 @@ export function CmdbPage() {
       attributes,
     });
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeCmdbError(res.error));
       return;
     }
     notify("success", `CI ${res.data.number} created.`);
@@ -517,11 +536,15 @@ export function CmdbPage() {
 
 
   return (
-    <div>
+    <CmdbWorkspace view="ledger">
       <PageHeader drawingNo="MOL-CM-001"
         title="CMDB"
         description="The inventory of what exists, what it depends on, and what state it is in. List-first browser (D-04) — the visual relationship graph is deferred until list UX is proven. No discovery, no live probing: recorded state only."
         actions={
+          <>
+          <Button onClick={() => void load()} disabled={loading}>
+            Refresh
+          </Button>
           <Button
             variant="primary"
             disabled={!canWrite}
@@ -530,8 +553,17 @@ export function CmdbPage() {
           >
             New CI
           </Button>
+          </>
         }
       />
+      <CmdbStaleBanner staleSince={loadGuard.staleSince} />
+      <CmdbSecondary title="Ledger scope — at most 200 CIs, total unknown">
+        <p className="form-note" style={{ margin: 0 }}>
+          {loaded
+            ? `${rows.length} CI${rows.length === 1 ? "" : "s"} loaded — the engine returns at most 200 and reports no global total, so the total is unknown; search, filters and sorting cover loaded rows only.`
+            : "CMDB total unknown until the ledger loads."}
+        </p>
+      </CmdbSecondary>
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
@@ -543,7 +575,7 @@ export function CmdbPage() {
           description="Your account does not have the itsm.cmdb:read permission."
           details="Missing permission: itsm.cmdb:read"
         />
-      ) : loading ? (
+      ) : loading && !loaded ? (
         <>
           <LoadingState label="Loading CIs…" />
           <Skeleton lines={4} label="Loading CIs" />
@@ -555,8 +587,7 @@ export function CmdbPage() {
               ? "You don't have permission to view the CMDB"
               : "Could not load CIs"
           }
-          description={error.message}
-          details={error.message}
+          description={safeCmdbError(error)}
           onRetry={() => void load()}
         />
       ) : (
@@ -631,6 +662,6 @@ export function CmdbPage() {
           <CreateCiForm classes={classes} onClose={() => setDialogOpen(false)} onSubmit={submitCreate} />
         </Dialog>
       ) : null}
-    </div>
+    </CmdbWorkspace>
   );
 }

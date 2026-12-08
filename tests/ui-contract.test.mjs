@@ -1237,3 +1237,44 @@ test("itsm catalog #55 workspace contract", () => {
   assert.match(tail, /\.itsm--scoped\.itsm--catalog/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("itsm cmdb #56 workspace contract", () => {
+  const shell = read("src/renderer/pages/CmdbWorkspace.tsx");
+  const list = read("src/renderer/pages/Cmdb.tsx");
+  const detail = read("src/renderer/pages/CiDetail.tsx");
+  const lib = read("src/renderer/lib/itsmStep4.ts");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /itsm--scoped itsm--cmdb/);
+  assert.match(shell, /molecule\.itsm\.cmdb\.focus\.v1/);
+  assert.match(shell, /molecule\.itsm\.cmdb\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /unknown, never operational/);
+  assert.match(shell, /recorded state only/);
+  assert.match(list, /<CmdbWorkspace view="ledger">/);
+  assert.match(detail, /<CmdbWorkspace view="detail">/);
+  // Ledger honesty: 200 cap disclosed, total unknown, loaded-rows scope.
+  assert.match(list, /at most 200 and reports no global total, so the total is unknown/);
+  assert.match(list, /search, filters and sorting cover loaded rows only/);
+  assert.match(list, /CMDB total unknown until the ledger loads/);
+  assert.match(list, /<CmdbSecondary title="Ledger scope/);
+  assert.match(lib, /return "Unknown status"/);
+  assert.match(lib, /return "Unknown lifecycle"/);
+  assert.match(lib, /return "Unknown relationship"/);
+  // Stale retention + unavailable secondary sources, safe errors only.
+  for (const src of [list, detail]) {
+    assert.match(src, /useCmdbLoad\(\)/);
+    assert.match(src, /CmdbStaleBanner/);
+    assert.match(src, /safeCmdbError/);
+    assert.doesNotMatch(src, /\.error\?*\.message|details=\{error/);
+  }
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.match(detail, /Unavailable from the engine:/);
+  assert.match(detail, /sections are not empty/);
+  assert.ok(detail.includes('<CmdbSecondary title="Ownership & provenance">'));
+  assert.ok(detail.includes('<CmdbSecondary title="Typed attributes">'));
+  const tail = css.slice(css.indexOf("#56 ITSM CMDB"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
+  assert.match(tail, /\.itsm--scoped\.itsm--cmdb/);
+  assert.match(tail, /prefers-reduced-motion/);
+});

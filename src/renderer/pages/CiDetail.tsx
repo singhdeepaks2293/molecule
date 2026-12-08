@@ -51,6 +51,13 @@ import {
   type ConfigurationItem,
 } from "../lib/itsmStep4";
 import { step4Cmdb } from "../lib/step4Api";
+import {
+  CmdbSecondary,
+  CmdbStaleBanner,
+  CmdbWorkspace,
+  safeCmdbError,
+  useCmdbLoad,
+} from "./CmdbWorkspace";
 
 function lifecycleTone(s: CiLifecycleState): "info" | "warning" | "ok" | "muted" | "danger" {
   switch (s) {
@@ -65,7 +72,7 @@ function lifecycleTone(s: CiLifecycleState): "info" | "warning" | "ok" | "muted"
     case "cancelled":
       return "muted";
     default:
-      return "muted";
+      return "warning";
   }
 }
 
@@ -373,29 +380,39 @@ export function CiDetailPage({ number }: { number: string }) {
   const [relToRemove, setRelToRemove] = useState<CiRelationship | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [unavailable, setUnavailable] = useState<string[]>([]);
+  const loadGuard = useCmdbLoad();
 
   const canRead = isDesignPreview || hasPermission(PERM_CMDB_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_CMDB_WRITE);
   const canDelete = isDesignPreview || hasPermission(PERM_RECORD_DELETE);
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const res = await step4Cmdb.get(number);
     if (!res.ok) {
-      setError(res.error);
+      // Failed refresh keeps the last-good CI labelled stale;
+      // first-load failure is unavailable, never empty.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
     setCi(res.data);
+    const missing: string[] = [];
     const relRes = await step4Cmdb.listRelationships({ ciId: res.data.id });
     if (relRes.ok) setRelationships(relRes.data);
+    else missing.push("relationships");
     const dupRes = await step4Cmdb.findDuplicates({ ciId: res.data.id });
     if (dupRes.ok) {
       setDuplicates(dupRes.data.candidates);
       setDuplicatesLoaded(true);
-    }
+    } else missing.push("duplicate candidates");
+    setUnavailable(missing);
     setLoading(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [number]);
 
   useEffect(() => {
@@ -423,7 +440,7 @@ export function CiDetailPage({ number }: { number: string }) {
         );
         await load();
       } else {
-        notify("error", res.error?.message ?? "The action could not be completed.");
+        notify("error", safeCmdbError(res.error));
       }
       return false;
     }
@@ -492,7 +509,7 @@ export function CiDetailPage({ number }: { number: string }) {
         types: ["depends-on"],
       });
       if (!res.ok) {
-        setTraversalError(res.error.message);
+        setTraversalError(safeCmdbError(res.error));
         return;
       }
       setTraversal(
@@ -511,7 +528,7 @@ export function CiDetailPage({ number }: { number: string }) {
     }
     const res = await step4Cmdb.blastRadius({ ciId: ci.id, depth: 10 });
     if (!res.ok) {
-      setTraversalError(res.error.message);
+      setTraversalError(safeCmdbError(res.error));
       return;
     }
     setTraversal(
@@ -551,20 +568,20 @@ export function CiDetailPage({ number }: { number: string }) {
 
   if (!canRead && !isDesignPreview) {
     return (
-      <div>
+      <CmdbWorkspace view="detail">
         <PageHeader drawingNo={number} title={`CI ${number}`} description="CI detail." />
         <ErrorState
           title="You don't have permission to view the CMDB"
           description="Your account does not have the itsm.cmdb:read permission."
           details="Missing permission: itsm.cmdb:read"
         />
-      </div>
+      </CmdbWorkspace>
     );
   }
 
-  if (loading || !ci) {
+  if (!ci) {
     return (
-      <div>
+      <CmdbWorkspace view="detail">
         <PageHeader drawingNo={number} title={`CI ${number}`} description="Loading CI detail…" />
         {loading ? (
           <>
@@ -578,19 +595,18 @@ export function CiDetailPage({ number }: { number: string }) {
                 ? "You don't have permission to view the CMDB"
                 : "Could not load CI"
             }
-            description={error?.message ?? "The CI could not be loaded."}
-            details={error?.message}
+            description={error ? safeCmdbError(error) : "The CI could not be loaded."}
             onRetry={() => void load()}
           />
         )}
-      </div>
+      </CmdbWorkspace>
     );
   }
 
   const state = ci.lifecycleState;
 
   return (
-    <div>
+    <CmdbWorkspace view="detail">
       <header className="detail-header">
         <div className="detail-header-main">
           <button type="button" className="detail-back" onClick={() => navigate("/app/cmdb")}>
@@ -619,6 +635,13 @@ export function CiDetailPage({ number }: { number: string }) {
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
+        </p>
+      ) : null}
+      <CmdbStaleBanner staleSince={loadGuard.staleSince} />
+      {unavailable.length > 0 ? (
+        <p className="form-note" role="alert">
+          Unavailable from the engine: {unavailable.join(", ")}. Those
+          sections are not empty — they could not be loaded.
         </p>
       ) : null}
 
@@ -696,7 +719,7 @@ export function CiDetailPage({ number }: { number: string }) {
             <div><dt>Asset tag</dt><dd className="mono">{ci.assetTag ?? "—"}</dd></div>
           </dl>
         </Card>
-        <Card className="detail-panel" title="Ownership & provenance">
+        <CmdbSecondary title="Ownership & provenance">
           <dl className="kv-list">
             <div><dt>Owner</dt><dd>{ci.ownerId ?? "Unassigned"}</dd></div>
             <div><dt>Owner group</dt><dd>{ci.ownerGroup ?? "—"}</dd></div>
@@ -716,10 +739,10 @@ export function CiDetailPage({ number }: { number: string }) {
               </div>
             ) : null}
           </dl>
-        </Card>
+        </CmdbSecondary>
         </div>
         <aside className="detail-aside">
-        <Card className="detail-panel" title="Typed attributes">
+        <CmdbSecondary title="Typed attributes">
           {Object.keys(ci.attributes).length === 0 ? (
             <p className="form-note">No attributes recorded for this CI.</p>
           ) : (
@@ -737,7 +760,7 @@ export function CiDetailPage({ number }: { number: string }) {
             version {ci.ciClassVersion}. A value the system does not know is
             absent — never inferred.
           </p>
-        </Card>
+        </CmdbSecondary>
         </aside>
       </div>
 
@@ -898,7 +921,7 @@ export function CiDetailPage({ number }: { number: string }) {
                   ownerId: extra.ownerId,
                 });
                 if (!upd.ok) {
-                  notify("error", upd.error?.message ?? "The owner could not be saved.");
+                  notify("error", safeCmdbError(upd.error));
                   return;
                 }
                 version = upd.data.version;
@@ -1010,7 +1033,7 @@ export function CiDetailPage({ number }: { number: string }) {
           />
         </Dialog>
       ) : null}
-    </div>
+    </CmdbWorkspace>
   );
 }
 
