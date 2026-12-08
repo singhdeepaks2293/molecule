@@ -180,10 +180,50 @@ const AUDIT_COLUMNS: Column<AuditEvent>[] = [
   },
 ];
 
+type OverviewFold = "exceptions" | "identity" | "auth" | "services" | "activity" | "health" | "alerts" | "audit";
+const FOLD_DEFAULTS: Record<OverviewFold, boolean> = {
+  exceptions: true, identity: true, auth: true, services: true,
+  activity: true, health: true, alerts: true, audit: true,
+};
+/** Secondary panels focus mode collapses; exceptions and the grouped
+ *  readings always stay — they are the point of this page. */
+const FOCUS_COLLAPSED: OverviewFold[] = ["activity", "health", "alerts", "audit"];
+
 export function OverviewPage() {
   const [data, setData] = useState<OverviewData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
+  const [focus, setFocus] = useState(() => {
+    try { return localStorage.getItem("molecule.overview.focus.v1") === "1"; } catch { return false; }
+  });
+  const [folds, setFolds] = useState<Record<OverviewFold, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem("molecule.overview.folds.v1");
+      return raw ? { ...FOLD_DEFAULTS, ...(JSON.parse(raw) as Partial<Record<OverviewFold, boolean>>) } : FOLD_DEFAULTS;
+    } catch { return FOLD_DEFAULTS; }
+  });
+  const toggleFocus = () => setFocus((f) => {
+    try { localStorage.setItem("molecule.overview.focus.v1", f ? "0" : "1"); } catch { /* session only */ }
+    return !f;
+  });
+  // Focus is a reversible overlay on fold prefs: it collapses only the
+  // secondary panels, never exceptions/readings, and exiting restores
+  // the exact prior fold state. Explicitly expanding a collapsed panel
+  // exits focus instead of fighting the controlled fold.
+  const foldOpen = (k: OverviewFold) =>
+    FOCUS_COLLAPSED.includes(k) ? !focus && folds[k] : folds[k];
+  const onFold = (k: OverviewFold) => (e: { currentTarget: HTMLDetailsElement }) => {
+    const open = e.currentTarget.open;
+    if (focus && open && FOCUS_COLLAPSED.includes(k)) {
+      try { localStorage.setItem("molecule.overview.focus.v1", "0"); } catch { /* session only */ }
+      setFocus(false);
+    }
+    setFolds((prev) => {
+      const next = { ...prev, [k]: open };
+      try { localStorage.setItem("molecule.overview.folds.v1", JSON.stringify(next)); } catch { /* session only */ }
+      return next;
+    });
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -249,11 +289,11 @@ export function OverviewPage() {
     void load();
   }, [load]);
 
-  if (loading) {
+  if (loading && data === null) {
     return <LoadingState label="Loading AAA overview…" />;
   }
 
-  if (error !== null) {
+  if (error !== null && data === null) {
     if (error.code === "PERMISSION_DENIED") {
       return (
         <ErrorState
@@ -371,15 +411,15 @@ export function OverviewPage() {
         id: "pending-approvals",
         tone: "warning",
         title: `${pendingApprovals} approval${pendingApprovals === 1 ? "" : "s"} awaiting a decision`,
-        detail: "Pending approvals from the local approval list.",
+        detail: "Pending approvals in the approval list returned by this read — not an all-time count.",
       });
     }
     if (!sectionUnavailable("audit") && failedAttempts > 0) {
       exceptions.push({
         id: "failed-auth",
         tone: "warning",
-        title: `${failedAttempts} failed authentication attempt${failedAttempts === 1 ? "" : "s"} in the audit log`,
-        detail: "Failed results recorded in the audit log returned by this read.",
+        title: `${failedAttempts} failed authentication attempt${failedAttempts === 1 ? "" : "s"} in the returned audit events`,
+        detail: "Failed results among the audit events returned by this read — not an all-time count.",
       });
     }
     if (!sectionUnavailable("health")) {
@@ -428,7 +468,7 @@ export function OverviewPage() {
   }
 
   return (
-    <div className="overview-dashboard">
+    <div className={`overview-dashboard overview--scoped${focus ? " overview--focus" : ""}`}>
       <PageHeader
         drawingNo="MOL-OV-001"
         title="AAA Overview"
@@ -440,7 +480,14 @@ export function OverviewPage() {
             <Badge tone="danger">Backend unavailable</Badge>
           )
         }
-        actions={<Button onClick={() => void load()}>Refresh</Button>}
+        actions={
+          <>
+            <Button aria-pressed={focus} onClick={toggleFocus}>
+              {focus ? "Exit focus" : "Focus"}
+            </Button>
+            <Button loading={loading} onClick={() => void load()}>Refresh</Button>
+          </>
+        }
       />
 
       {!backendAvailable ? (
@@ -462,11 +509,13 @@ export function OverviewPage() {
         </Card>
       ) : null}
 
-      <section
-        className="overview-exceptions"
+      <details
+        className="overview-exceptions overview-fold"
         aria-label="Exceptions needing attention"
+        open={foldOpen("exceptions")}
+        onToggle={onFold("exceptions")}
       >
-        <div className="exceptions-head">
+        <summary className="exceptions-head overview-fold-summary">
           <h2 className="exceptions-title">Exceptions</h2>
           <span className="exceptions-count">
             {exceptions.length === 0 ? (
@@ -485,7 +534,7 @@ export function OverviewPage() {
               </Badge>
             )}
           </span>
-        </div>
+        </summary>
         {exceptions.length === 0 ? (
           <ul className="exception-list">
             <li className="exception-item exception-item--ok" data-state="ok">
@@ -518,7 +567,7 @@ export function OverviewPage() {
             ))}
           </ul>
         )}
-      </section>
+      </details>
 
       <section
         className="readings readings-grid"
@@ -536,8 +585,11 @@ export function OverviewPage() {
           </div>
         </div>
 
-        <div className="readings-group">
-          <h3 className="readings-group-title">Identity &amp; sessions</h3>
+        <details className="readings-group overview-fold" open={foldOpen("identity")} onToggle={onFold("identity")}>
+          <summary className="overview-fold-summary readings-group-summary">
+            <h3 className="readings-group-title">Identity &amp; sessions</h3>
+            {sectionUnavailable("users") || sectionUnavailable("sessions") ? <Badge tone="muted">Unavailable</Badge> : null}
+          </summary>
           <div className="readings-group-grid">
             <ReadingRow
               label="Total users"
@@ -568,17 +620,18 @@ export function OverviewPage() {
               }
             />
           </div>
-        </div>
+        </details>
 
-        <div className="readings-group">
-          <h3 className="readings-group-title">
-            Authentication &amp; approvals
-          </h3>
+        <details className="readings-group overview-fold" open={foldOpen("auth")} onToggle={onFold("auth")}>
+          <summary className="overview-fold-summary readings-group-summary">
+            <h3 className="readings-group-title">Authentication &amp; approvals</h3>
+            {sectionUnavailable("audit") || sectionUnavailable("approvals") ? <Badge tone="muted">Unavailable</Badge> : null}
+          </summary>
           <div className="readings-group-grid">
             <ReadingRow
               label="Failed authentication attempts"
               value={sectionUnavailable("audit") ? unavailable : failedAttempts}
-              sub={sectionSub("audit", "Failed results in the audit log")}
+              sub={sectionSub("audit", "Failed results in the returned audit events")}
               state={
                 sectionUnavailable("audit")
                   ? "unavailable"
@@ -618,14 +671,17 @@ export function OverviewPage() {
             <ReadingRow
               label="Recent audit events"
               value={sectionUnavailable("audit") ? unavailable : audit.length}
-              sub={sectionSub("audit", "Events recorded in the audit log")}
+              sub={sectionSub("audit", "Audit events returned by this read")}
               state={sectionUnavailable("audit") ? "unavailable" : "neutral"}
             />
           </div>
-        </div>
+        </details>
 
-        <div className="readings-group">
-          <h3 className="readings-group-title">AAA services</h3>
+        <details className="readings-group overview-fold" open={foldOpen("services")} onToggle={onFold("services")}>
+          <summary className="overview-fold-summary readings-group-summary">
+            <h3 className="readings-group-title">AAA services</h3>
+            {sectionUnavailable("health") ? <Badge tone="muted">Unavailable</Badge> : null}
+          </summary>
           <div className="readings-group-grid">
             <ReadingRow
               label="TACACS+ service status"
@@ -652,11 +708,16 @@ export function OverviewPage() {
               state={serviceState(radius)}
             />
           </div>
-        </div>
+        </details>
       </section>
 
       <div className="overview-grid">
-        <Card title="Authentication activity" className="overview-panel overview-panel--activity">
+        <details className="overview-panel overview-panel--activity overview-fold" open={foldOpen("activity")} onToggle={onFold("activity")}>
+          <summary className="overview-fold-summary overview-panel-summary">
+            <h3 className="overview-panel-title">Authentication activity</h3>
+            {sectionUnavailable("audit") && !isDesignPreview ? <Badge tone="muted">Unavailable</Badge> : null}
+          </summary>
+          <div className="overview-panel-body">
           {!isDesignPreview && sectionUnavailable("audit") ? (
             <EmptyState
               title="Authentication activity unavailable"
@@ -699,9 +760,15 @@ export function OverviewPage() {
               ))}
             </ol>
           )}
-        </Card>
+          </div>
+        </details>
 
-        <Card title="Service health" className="overview-panel overview-panel--health">
+        <details className="overview-panel overview-panel--health overview-fold" open={foldOpen("health")} onToggle={onFold("health")}>
+          <summary className="overview-fold-summary overview-panel-summary">
+            <h3 className="overview-panel-title">Service health</h3>
+            {sectionUnavailable("health") ? <Badge tone="muted">Unavailable</Badge> : null}
+          </summary>
+          <div className="overview-panel-body">
           {HEALTH_ROWS.map((row) => {
             const entry = findHealth(health, row.match);
             // Unread health is "unavailable", not "not configured":
@@ -724,9 +791,15 @@ export function OverviewPage() {
               </div>
             );
           })}
-        </Card>
+          </div>
+        </details>
 
-        <Card title="Security alerts" className="overview-panel overview-panel--alerts">
+        <details className="overview-panel overview-panel--alerts overview-fold" open={foldOpen("alerts")} onToggle={onFold("alerts")}>
+          <summary className="overview-fold-summary overview-panel-summary">
+            <h3 className="overview-panel-title">Security alerts</h3>
+            {sectionUnavailable("security events") ? <Badge tone="muted">Unavailable</Badge> : null}
+          </summary>
+          <div className="overview-panel-body">
           {sectionUnavailable("security events") ? (
             <EmptyState
               title="Security events unavailable"
@@ -772,9 +845,15 @@ export function OverviewPage() {
                 ))}
             </ol>
           )}
-        </Card>
+          </div>
+        </details>
 
-        <Card title="Recent audit activity" className="overview-panel overview-panel--audit">
+        <details className="overview-panel overview-panel--audit overview-fold" open={foldOpen("audit")} onToggle={onFold("audit")}>
+          <summary className="overview-fold-summary overview-panel-summary">
+            <h3 className="overview-panel-title">Recent audit activity</h3>
+            {sectionUnavailable("audit") && !isDesignPreview ? <Badge tone="muted">Unavailable</Badge> : null}
+          </summary>
+          <div className="overview-panel-body">
           {isDesignPreview ? (
             <div className="preview-banner" role="note">
               Design preview data — not real operational data
@@ -809,7 +888,8 @@ export function OverviewPage() {
             ]}
           />
           )}
-        </Card>
+          </div>
+        </details>
       </div>
     </div>
   );

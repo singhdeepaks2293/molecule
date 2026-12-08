@@ -651,3 +651,34 @@ test("runs #46: scoped ledger, inspector, focus, honest confirm", () => {
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--runs)/m);
   assert.match(tail, /\.studio--runs \.studio-runs-fold>summary\{min-height:44px/);
 });
+
+test("overview #47: exceptions first, grouped readings, folds, focus, honest unavailable", () => {
+  const app = read("src/renderer/pages/Overview.tsx");
+  const css = read("src/renderer/styles/components.css");
+  // Scoped root + focus class only on Overview.
+  assert.match(app, /overview-dashboard overview--scoped\$\{focus \? " overview--focus" : ""\}/);
+  assert.match(app, /aria-pressed=\{focus\}/);
+  assert.match(app, /molecule\.overview\.focus\.v1/);
+  assert.match(app, /molecule\.overview\.folds\.v1/);
+  // Exceptions render before readings, readings before panels.
+  assert.ok(app.indexOf('className="overview-exceptions') < app.indexOf("readings readings-grid"));
+  assert.ok(app.indexOf("readings readings-grid") < app.indexOf('<div className="overview-grid">'));
+  for (const g of ["Identity &amp; sessions", "Authentication &amp; approvals", "AAA services"])
+    assert.ok(app.includes(g), g);
+  // Focus collapses only secondary panels, never exceptions/readings.
+  assert.match(app, /const FOCUS_COLLAPSED: OverviewFold\[\] = \["activity", "health", "alerts", "audit"\]/);
+  assert.match(app, /FOCUS_COLLAPSED\.includes\(k\) \? !focus && folds\[k\] : folds\[k\]/);
+  // Honest unavailable: failed section is an exception, never zero/clear;
+  // bounded counts labelled as returned-by-this-read.
+  assert.match(app, /shown as unavailable, not as zero/);
+  assert.match(app, /not an all-time count/);
+  assert.match(app, /sectionUnavailable\("users"\) \? unavailable : users\.length/);
+  assert.match(app, /permissionDeniedSections/);
+  // Refresh keeps current data (no blanking on reload).
+  assert.match(app, /if \(loading && data === null\)/);
+  assert.match(app, /<Button loading=\{loading\}/);
+  // CSS scoped: no unscoped .overview selectors in the #47 tail.
+  const tail = css.slice(css.indexOf("#47 Overview"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.overview(?!-)/m);
+  assert.match(tail, /\.overview--scoped \.overview-fold>summary\{[^}]*min-height:44px/);
+});

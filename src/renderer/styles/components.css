@@ -3166,3 +3166,24 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .shell[data-collapsed="true"] .sidebar-brand { flex-direction: column; gap: 8px; }
 .shell[data-collapsed="true"] .sidebar-collapse-toggle { margin-left: 0; }
 @media (prefers-reduced-motion: reduce) { .shell { transition: none; } }
+
+/* #47 Overview: scoped folds/focus. Every selector under
+   .overview--scoped (root class only on Overview); exceptions first,
+   grouped readings, secondary panels collapsible. */
+.overview--scoped .overview-fold>summary{list-style:none;cursor:pointer;min-height:44px;display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap}
+.overview--scoped .overview-fold>summary::-webkit-details-marker{display:none}
+.overview--scoped .overview-fold>summary::before{content:"›";flex:none;width:20px;text-align:center;font-weight:700;color:var(--ink-muted);transition:transform var(--duration-fast) var(--ease-out)}
+.overview--scoped .overview-fold[open]>summary::before{transform:rotate(90deg)}
+.overview--scoped .overview-fold>summary:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px;border-radius:var(--radius-control)}
+.overview--scoped .exceptions-head.overview-fold-summary{justify-content:flex-start}
+.overview--scoped .exceptions-head .exceptions-count{margin-left:auto}
+.overview--scoped .readings-group-summary{padding:0}
+.overview--scoped .readings-group-summary .readings-group-title{margin:0}
+.overview--scoped .overview-panel{border:1px solid var(--frame-border);border-radius:var(--radius-frame);background:var(--surface-gradient);box-shadow:var(--shadow-frame);overflow:clip}
+.overview--scoped .overview-panel-summary{padding:var(--space-2) var(--space-4);background:var(--header-gradient);border-bottom:1px solid transparent}
+.overview--scoped .overview-panel[open]>.overview-panel-summary{border-bottom-color:var(--rule)}
+.overview--scoped .overview-panel-title{margin:0;font-size:15px;font-weight:700;letter-spacing:-0.01em}
+.overview--scoped .overview-panel-body{padding:var(--space-3) var(--space-4);min-width:0}
+.overview--scoped.overview--focus .overview-grid{opacity:.92}
+@media (max-width:900px){.overview--scoped .overview-grid{grid-template-columns:minmax(0,1fr)}}
+@media (prefers-reduced-motion:reduce){.overview--scoped .overview-fold>summary::before{transition:none}}
