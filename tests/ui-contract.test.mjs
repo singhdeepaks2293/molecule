@@ -1920,3 +1920,38 @@ test("administration vault #72 workspace contract", () => {
   assert.match(tail, /\.admin--scoped\.admin--vault/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("administration service health #73 workspace contract", () => {
+  const shell = read("src/renderer/pages/HealthWorkspace.tsx");
+  const page = read("src/renderer/pages/Health.tsx");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /admin--scoped admin--health/);
+  assert.match(shell, /molecule\.admin\.health\.focus\.v1/);
+  assert.match(shell, /molecule\.admin\.health\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /navigate\(tab\.path\)/);
+  assert.match(shell, /"\/app\/secrets"/);
+  assert.match(shell, /"\/app\/vault"/);
+  assert.match(shell, /"\/app\/settings"/);
+  assert.match(shell, /configured is not running/);
+  assert.match(shell, /never an empty list or a zero/);
+  assert.match(page, /<HealthWorkspace>/);
+  assert.match(page, /<HealthSecondary title="Known services/);
+  assert.match(page, /applySource\(prev, statusRes, isRecord\)/);
+  assert.match(page, /applySource\(prev, healthRes, isArray\)/);
+  assert.match(page, /HealthStaleBanner/);
+  assert.match(page, /safeHealthError/);
+  assert.doesNotMatch(page, /\.error\.message|details=\{error\.message\}/);
+  assert.match(page, /Unknown state/);
+  assert.match(page, /Unknown date/);
+  assert.match(page, /state unknown, not healthy/);
+  assert.match(page, /not an empty or healthy reading/);
+  assert.match(page, /loading && !health\.hasLoaded/);
+  assert.match(page, /health\.error && !health\.hasLoaded/);
+  assert.match(shell, /Stale data — the latest refresh failed/);
+  const tail = css.slice(css.indexOf("#73 Administration Service Health"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.admin(?!-)/m);
+  assert.match(tail, /\.admin--scoped\.admin--health/);
+  assert.match(tail, /prefers-reduced-motion/);
+});
