@@ -3085,3 +3085,47 @@ hardcoded stroke was near-invisible in dark mode. background-color
 @media (max-width:1100px){.studio--approvals .studio-approvals-layout{grid-template-columns:minmax(0,1fr) 44px}.studio--approvals .studio-approvals-inspector{position:fixed;right:16px;top:120px;width:min(340px,85vw);z-index:30;max-height:calc(100vh - 150px);overflow:auto}.studio--approvals .studio-approvals-crumb{display:none}}
 @media (prefers-reduced-motion:reduce){.studio--approvals .studio-approvals-fold>summary::before{transition:none}}
 .studio--approvals .studio-approvals-ledger tr[tabindex]:focus-visible{outline:2px solid var(--focus-ring,var(--accent));outline-offset:-2px}
+/* #46 Runs: scoped ledger + inspector, macOS-clean,
+   collapsible/focus. ALL rules scoped under .studio--runs. */
+.studio--runs{gap:14px;padding:16px 20px;background:var(--sheet)}
+.studio--runs .studio-runs-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.studio--runs .studio-runs-title{display:flex;align-items:baseline;gap:10px;min-width:0}
+.studio--runs .studio-runs-title strong{font-size:17px;letter-spacing:-.01em}
+.studio--runs .studio-runs-crumb{color:var(--ink-muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.studio--runs .studio-runs-actions{display:flex;gap:4px;margin-left:auto;align-items:center;overflow-x:auto;max-width:100%;scrollbar-width:thin;padding:2px}
+.studio--runs .studio-runs-actions button{min-height:40px;border-radius:999px;padding:6px 14px;flex:none;white-space:nowrap}
+.studio--runs .studio-runs-start{border:1px solid var(--rule);border-radius:16px;background:var(--surface);padding:6px 16px 14px;box-shadow:0 4px 16px rgba(18,35,58,.06)}
+.studio--runs .studio-runs-start>summary{min-height:44px;display:flex;align-items:center;cursor:pointer;font-size:13px;font-weight:700;letter-spacing:.02em;list-style:none;border-radius:8px}
+.studio--runs .studio-runs-start>summary::-webkit-details-marker{display:none}
+.studio--runs .studio-runs-start>summary::before{content:"›";display:inline-block;margin-right:8px;color:var(--ink-muted);transition:transform .15s}
+.studio--runs .studio-runs-start[open]>summary::before{transform:rotate(90deg)}
+.studio--runs .studio-runs-start-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px}
+.studio--runs .studio-runs-start button{min-height:40px;border-radius:999px}
+.studio--runs .studio-runs-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.studio--runs .studio-runs-toolbar .studio-search{flex:1 1 240px;min-height:40px;border-radius:999px;padding:6px 16px}
+.studio--runs .studio-runs-toolbar .studio-select{width:auto;flex:0 1 220px;min-height:40px;border-radius:999px;padding:6px 32px 6px 14px}
+.studio--runs .studio-runs-layout{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:12px;align-items:start}
+.studio--runs .studio-runs-layout.inspector-collapsed{grid-template-columns:minmax(0,1fr) 44px}
+.studio--runs .studio-runs-ledger{border:1px solid var(--rule);border-radius:16px;background:var(--surface);padding:6px 14px 12px;box-shadow:0 4px 16px rgba(18,35,58,.06);min-width:0;overflow-x:auto}
+.studio--runs .studio-runs-ledger .data-table{width:100%}
+.studio--runs .studio-runs-ledger td{overflow-wrap:anywhere}
+.studio--runs .studio-runs-ledger .badge{white-space:normal;text-align:left}
+.studio--runs .studio-runs-ledger tbody tr{cursor:pointer}
+.studio--runs .studio-runs-ledger tbody tr[data-selected="true"]{background:var(--highlight-soft,var(--surface-muted))}
+.studio--runs .studio-runs-ledger tr[tabindex]:focus-visible{outline:2px solid var(--focus-ring,var(--accent));outline-offset:-2px}
+.studio--runs .studio-runs-inspector{border:1px solid var(--rule);border-radius:16px;background:var(--surface);padding:14px 16px;box-shadow:0 4px 16px rgba(18,35,58,.06);display:flex;flex-direction:column;gap:10px;min-width:0}
+.studio--runs .studio-runs-inspector-head{display:flex;align-items:center;gap:10px;justify-content:space-between;overflow-wrap:anywhere}
+.studio--runs .studio-runs-fold{border-top:1px solid var(--rule);padding-top:2px;min-width:0}
+.studio--runs .studio-runs-fold>summary{min-height:44px;display:flex;align-items:center;cursor:pointer;font-size:13px;font-weight:700;letter-spacing:.02em;list-style:none;border-radius:8px}
+.studio--runs .studio-runs-fold>summary::-webkit-details-marker{display:none}
+.studio--runs .studio-runs-fold>summary::before{content:"›";display:inline-block;margin-right:8px;color:var(--ink-muted);transition:transform .15s}
+.studio--runs .studio-runs-fold[open]>summary::before{transform:rotate(90deg)}
+.studio--runs .studio-runs-trace{margin:6px 0;padding-left:20px;font-size:13px;display:flex;flex-direction:column;gap:6px;overflow-wrap:anywhere}
+.studio--runs .studio-runs-inspector-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;align-items:center}
+.studio--runs .studio-runs-inspector-actions button{min-height:40px;border-radius:999px}
+.studio--runs .studio-runs-inspector .studio-json{max-height:320px;overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap}
+.studio--runs .studio-runs-rail{width:44px;min-height:180px;border:1px solid var(--rule);border-radius:16px;background:var(--surface);color:var(--ink-muted);cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:10px;padding:14px 0;font-size:13px}
+.studio--runs .studio-runs-rail-label{writing-mode:vertical-rl;letter-spacing:.04em}
+.studio--runs .studio-runs-rail:focus-visible,.studio--runs .studio-runs-fold>summary:focus-visible,.studio--runs .studio-runs-start>summary:focus-visible{outline:2px solid var(--focus-ring,var(--highlight));outline-offset:2px}
+@media (max-width:1100px){.studio--runs .studio-runs-layout{grid-template-columns:minmax(0,1fr) 44px}.studio--runs .studio-runs-inspector{position:fixed;right:16px;top:120px;width:min(360px,85vw);z-index:30;max-height:calc(100vh - 150px);overflow:auto}.studio--runs .studio-runs-crumb{display:none}}
+@media (prefers-reduced-motion:reduce){.studio--runs .studio-runs-fold>summary::before,.studio--runs .studio-runs-start>summary::before{transition:none}}

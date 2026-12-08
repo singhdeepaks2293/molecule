@@ -240,9 +240,6 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
   const [simTrace, setSimTrace] = useState<SimTraceEntry[] | null>(null);
   const [showSim, setShowSim] = useState(false);
   const [paletteSearch, setPaletteSearch] = useState("");
-  const [runDetail, setRunDetail] = useState<WorkflowInstanceDetail | null>(null);
-  const [startInput, setStartInput] = useState("{}");
-  const [delegation, setDelegation] = useState({ executor: "", changeId: "", expiresAt: "" });
   const dragRef = useRef<{ key: string; dx: number; dy: number } | null>(null);
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -542,28 +539,6 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
     setShowSim(true);
   };
 
-  const startRun = async () => {
-    if (draft.isNew) { notify("error", "Save the definition before starting a run."); return; }
-    const input = parseObject(startInput);
-    if (!input.ok) { notify("error", `Input: ${input.error}`); return; }
-    const filled = delegation.executor || delegation.changeId || delegation.expiresAt;
-    if (filled && !(delegation.executor && delegation.changeId && delegation.expiresAt)) {
-      notify("error", "Delegation needs executor, changeId and expiresAt.");
-      return;
-    }
-    setBusy(true);
-    const res = await getApi().startWorkflow({
-      definitionId: draft.id,
-      ...(startInput.trim() !== "{}" ? { input: input.value } : {}),
-      ...(filled ? { delegation } : {}),
-    });
-    setBusy(false);
-    if (!res.ok) { notify("error", res.error.message); return; }
-    notify("success", `Run ${res.data.id.slice(0, 8)}… started (${res.data.status}).`);
-    await load();
-    navigate("/app/studio/runs");
-  };
-
   /* Keyboard shortcuts. One listener delegating to the latest
    * render's handler via ref, so it never sees stale state. */
   const onShortcut = (e: KeyboardEvent) => {
@@ -630,6 +605,20 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
         approvalsError={approvalsError}
         canSignal={canSignal}
         canManage={canManage}
+        reload={() => load(true)}
+        notify={notify}
+      />
+    );
+  }
+
+  if (view === "runs") {
+    return (
+      <RunsLedger
+        definitions={definitions}
+        instances={instances}
+        instancesError={instancesError}
+        canManage={canManage}
+        canSignal={canSignal}
         reload={() => load(true)}
         notify={notify}
       />
@@ -945,88 +934,6 @@ export function AutomationStudioPage({ view }: { view: StudioView }) {
             </>
           ) : null}
 
-          {view === "runs" ? (
-            <section className="studio-page">
-              <h1>Runs</h1>
-              <p className="studio-sub">Real engine instances. Start the open definition, or inspect a run's steps, timers and signals.</p>
-              <div className="studio-card">
-                <strong>Start run — {draft.id || "no definition open"}</strong>
-                <label className="studio-field"><span>Input (JSON)</span>
-                  <textarea rows={3} value={startInput} onChange={(e) => setStartInput(e.target.value)} />
-                </label>
-                <div className="studio-row">
-                  <input placeholder="delegation executor" value={delegation.executor} onChange={(e) => setDelegation({ ...delegation, executor: e.target.value })} aria-label="Delegation executor" />
-                  <input placeholder="delegation change id" value={delegation.changeId} onChange={(e) => setDelegation({ ...delegation, changeId: e.target.value })} aria-label="Delegation change id" />
-                  <input placeholder="expiresAt RFC3339" value={delegation.expiresAt} onChange={(e) => setDelegation({ ...delegation, expiresAt: e.target.value })} aria-label="Delegation expiry" />
-                  <Button variant="primary" disabled={!canManage || busy || draft.isNew} onClick={() => void startRun()}>Start run</Button>
-                </div>
-                <p className="studio-sub">Relay steps run only under a human delegation for one change until expiry; absent/mismatched/expired delegation fails closed.</p>
-              </div>
-              <table className="studio-table">
-                <thead><tr><th>Run</th><th>Workflow</th><th>Started</th><th>By</th><th>Result</th><th /></tr></thead>
-                <tbody>
-                  {instances.map((i) => (
-                    <tr key={i.id} className={runDetail?.id === i.id ? "selected" : ""}>
-                      <td><code>{i.id.slice(0, 8)}…</code></td>
-                      <td>{i.definitionId} v{i.definitionVersion}</td>
-                      <td>{formatDateTime(i.createdAt)}</td>
-                      <td>{i.startedBy}</td>
-                      <td><Badge tone={i.status === "completed" ? "ok" : i.status === "failed" || i.status === "cancelled" ? "danger" : "muted"}>{instanceStatusLabel(i.status)}</Badge></td>
-                      <td><Button variant="ghost" onClick={async () => {
-                        const res = await getApi().describeWorkflow(i.id);
-                        if (!res.ok) notify("error", res.error.message);
-                        else setRunDetail(res.data);
-                      }}>Inspect</Button></td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              {instances.length === 0 ? <p className="studio-sub">No runs yet.</p> : null}
-              {runDetail ? (
-                <div className="studio-card">
-                  <strong>Run <code>{runDetail.id}</code></strong> · {instanceStatusLabel(runDetail.status)} · current step <code>{runDetail.currentStep ?? "—"}</code>
-                  <div className="studio-row">
-                    <Button variant="ghost" disabled={!canManage} onClick={async () => {
-                      const res = await getApi().advanceWorkflow(runDetail.id);
-                      if (!res.ok) notify("error", res.error.message);
-                      else { notify("success", `Advanced; run is ${res.data.status}.`); void load(); }
-                    }}>Advance</Button>
-                    <Button variant="ghost" disabled={!canManage} onClick={async () => {
-                      const res = await getApi().cancelWorkflow({ instanceId: runDetail.id, reason: "cancelled from Automation Studio runs" });
-                      if (!res.ok) notify("error", res.error.message);
-                      else { notify("success", "Run cancelled."); void load(); }
-                    }}>Cancel</Button>
-                  </div>
-                  <h3>Steps</h3>
-                  <ol className="studio-trace">
-                    {runDetail.steps.map((s) => (
-                      <li key={s.id}>
-                        <code>{s.stepKey}</code> — {stepStatusLabel(s.status)} · attempt {s.attempt}/{s.maxAttempts}
-                        {s.errorCode ? <> · <code>{s.errorCode}</code></> : null}
-                        {s.outputRef ? <> · output <code>{s.outputRef}</code></> : null}
-                        {s.status === "state-check" && canManage ? (
-                          <> {(["completed", "failed", "retry"] as const).map((outcome) => (
-                            <Button key={outcome} variant="ghost" onClick={async () => {
-                              const res = await getApi().checkWorkflowStep({ instanceId: runDetail.id, stepKey: s.stepKey, outcome });
-                              if (!res.ok) notify("error", res.error.message);
-                              else { notify("success", `Step checked: ${outcome}.`); void load(); }
-                            }}>{outcome}</Button>
-                          ))}</>
-                        ) : null}
-                      </li>
-                    ))}
-                  </ol>
-                  <h3>Timers / signals</h3>
-                  <p className="studio-sub">
-                    {runDetail.timers.length ? runDetail.timers.map((t) => `${t.purpose} @ ${formatDateTime(t.fireAt)}${t.fired ? " (fired)" : ""}`).join(" · ") : "No timers."}
-                    {" — "}
-                    {runDetail.signals.length ? runDetail.signals.map((s) => `${s.name}${s.consumed ? " (consumed)" : ""}`).join(" · ") : "No signals."}
-                  </p>
-                  <details><summary>Run state</summary><pre className="studio-json">{JSON.stringify(runDetail.state, null, 2)}</pre></details>
-                </div>
-              ) : null}
-            </section>
-          ) : null}
         </main>
         <PaneSeparator
           label="Resize inspector column"
@@ -1982,6 +1889,449 @@ function ApprovalsQueue({ waiting, instancesError, approvals, approvalsError, ca
           else if (confirm?.action === "signal") void deliverSignal();
           else void decide();
         }}
+        onCancel={() => setConfirm(null)}
+      />
+    </div>
+  );
+}
+
+/* ---------------- Runs #46 ----------------
+ * Scoped ledger + inspector. Real engine instances only: a run's
+ * status is whatever the engine recorded — unknown statuses are
+ * shown raw, never green, and waiting is not proof an approval is
+ * pending. Start/advance/cancel/signal/check-step are real
+ * executions (device/ticket actions may run), so every one is
+ * confirmed with its consequence, never optimistic, and success
+ * is reported only after an awaited reload + detail refetch. */
+
+type RunConfirm =
+  | { action: "start"; definition: WorkflowDefinition }
+  | { action: "advance"; instance: WorkflowInstance }
+  | { action: "cancel"; instance: WorkflowInstance }
+  | { action: "signal"; instance: WorkflowInstance; name: string }
+  | { action: "check"; instance: WorkflowInstance; stepKey: string; outcome: "completed" | "failed" | "retry" };
+
+const RUN_TERMINAL = ["completed", "failed", "cancelled"];
+
+function RunsLedger({ definitions, instances, instancesError, canManage, canSignal, reload, notify }: {
+  definitions: WorkflowDefinition[];
+  instances: WorkflowInstance[];
+  instancesError: string | null;
+  canManage: boolean;
+  canSignal: boolean;
+  reload: () => Promise<void>;
+  notify: (kind: "success" | "error", message: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [status, setStatus] = useState("all");
+  const [selected, setSelected] = useState<string | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [focus, setFocus] = useState(() => {
+    try { return localStorage.getItem("studio-runs-focus") === "1"; } catch { return false; }
+  });
+  const toggleFocus = () => setFocus((f) => {
+    try { localStorage.setItem("studio-runs-focus", f ? "0" : "1"); } catch { /* session only */ }
+    return !f;
+  });
+  const inspectorShown = inspectorOpen && !focus;
+  const [detail, setDetail] = useState<
+    | { forId: string; status: "loading" }
+    | { forId: string; status: "error"; message: string }
+    | { forId: string; status: "ok"; data: WorkflowInstanceDetail }
+    | null
+  >(null);
+  const [startId, setStartId] = useState("");
+  const [startInput, setStartInput] = useState("{}");
+  const [delegation, setDelegation] = useState({ executor: "", changeId: "", expiresAt: "" });
+  const [signalName, setSignalName] = useState("");
+  const [signalPayload, setSignalPayload] = useState("{}");
+  const [cancelReason, setCancelReason] = useState("");
+  const [confirm, setConfirm] = useState<RunConfirm | null>(null);
+  const [busy, setBusy] = useState(false);
+  // Design preview evaluates no permissions and performs no
+  // execution, so every mutation is inert there, never faked.
+  const mayManage = !isDesignPreview && canManage;
+  const maySignal = !isDesignPreview && canSignal;
+
+  useEffect(() => {
+    if (!inspectorShown) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setInspectorOpen(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [inspectorShown]);
+
+  const sorted = useMemo(
+    () => [...instances].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id)),
+    [instances],
+  );
+  const statuses = useMemo(() => [...new Set(sorted.map((i) => i.status))].sort(), [sorted]);
+  const q = query.trim().toLowerCase();
+  const visible = sorted.filter((i) =>
+    (status === "all" || i.status === status) &&
+    (!q || `${i.id} ${i.definitionId} ${i.currentStep ?? ""} ${i.startedBy}`.toLowerCase().includes(q)));
+  const inspected = sorted.find((i) => i.id === selected) ?? visible[0] ?? null;
+  const detailFor = inspected && detail?.forId === inspected.id ? detail : null;
+  const terminal = inspected ? RUN_TERMINAL.includes(inspected.status) : true;
+  const startDef = definitions.find((d) => d.id === startId) ?? null;
+
+  const fetchDetail = useCallback(async (id: string) => {
+    setDetail({ forId: id, status: "loading" });
+    const res = await getApi().describeWorkflow(id);
+    if (!res.ok) setDetail({ forId: id, status: "error", message: res.error.message });
+    else setDetail({ forId: id, status: "ok", data: res.data });
+    return res.ok;
+  }, []);
+  useEffect(() => {
+    if (inspected) void fetchDetail(inspected.id);
+    else setDetail(null);
+    // Refetch only when the inspected run changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inspected?.id]);
+
+  // Awaited reconcile: reload ledger AND refetch detail before
+  // reporting success, so what the user sees is engine truth.
+  const reconcile = async (done: string, id?: string) => {
+    try {
+      await reload();
+      if (id) await fetchDetail(id);
+      notify("success", `${done} Ledger refreshed from the engine.`);
+    } catch {
+      notify("error", `${done} But refreshing failed — run state is unknown here; use Refresh.`);
+    }
+  };
+  const run = async (fn: () => Promise<{ ok: true; data: WorkflowInstance } | { ok: false; error: { message: string } }>, done: (i: WorkflowInstance) => string) => {
+    setBusy(true);
+    const res = await fn();
+    setConfirm(null);
+    if (!res.ok) { setBusy(false); notify("error", res.error.message); return; }
+    setSelected(res.data.id);
+    await reconcile(done(res.data), res.data.id);
+    setBusy(false);
+  };
+  const doConfirm = () => {
+    if (!confirm) return;
+    if (confirm.action === "start") {
+      const input = parseObject(startInput);
+      if (!input.ok) { setConfirm(null); notify("error", `Input: ${input.error}`); return; }
+      const filled = delegation.executor || delegation.changeId || delegation.expiresAt;
+      void run(() => getApi().startWorkflow({
+        definitionId: confirm.definition.id,
+        ...(startInput.trim() !== "{}" ? { input: input.value } : {}),
+        ...(filled ? { delegation } : {}),
+      }), (i) => `Run ${i.id.slice(0, 8)}… started (${instanceStatusLabel(i.status)}).`);
+    } else if (confirm.action === "advance") {
+      void run(() => getApi().advanceWorkflow(confirm.instance.id),
+        (i) => `Advanced; run is ${instanceStatusLabel(i.status)}.`);
+    } else if (confirm.action === "cancel") {
+      void run(() => getApi().cancelWorkflow({ instanceId: confirm.instance.id, reason: cancelReason.trim() }),
+        () => "Run cancelled.");
+    } else if (confirm.action === "signal") {
+      const payload = parseObject(signalPayload);
+      if (!payload.ok) { setConfirm(null); notify("error", `Signal payload: ${payload.error}`); return; }
+      void run(() => getApi().signalWorkflow({
+        instanceId: confirm.instance.id, name: confirm.name,
+        ...(signalPayload.trim() !== "{}" ? { payload: payload.value } : {}),
+      }), (i) => `Signal "${confirm.name}" delivered; run is ${instanceStatusLabel(i.status)}.`);
+    } else if (confirm.action === "check") {
+      void run(() => getApi().checkWorkflowStep({
+        instanceId: confirm.instance.id, stepKey: confirm.stepKey, outcome: confirm.outcome,
+      }), (i) => `Step ${confirm.stepKey} checked: ${confirm.outcome}; run is ${instanceStatusLabel(i.status)}.`);
+    }
+  };
+  const requestStart = () => {
+    if (!startDef) { notify("error", "Choose an enabled definition first."); return; }
+    if (!startDef.enabled) { notify("error", `"${startDef.id}" is disabled — the engine refuses to start a disabled definition. Enable it in Library first.`); return; }
+    const input = parseObject(startInput);
+    if (!input.ok) { notify("error", `Input: ${input.error}`); return; }
+    const filled = delegation.executor || delegation.changeId || delegation.expiresAt;
+    if (filled && !(delegation.executor && delegation.changeId && delegation.expiresAt)) {
+      notify("error", "Delegation needs executor, changeId and expiresAt — partial delegation fails closed.");
+      return;
+    }
+    setConfirm({ action: "start", definition: startDef });
+  };
+
+  const badge = (s: string) => (
+    <Badge tone={s === "completed" ? "ok" : s === "failed" || s === "cancelled" ? "danger"
+      : s === "waiting" ? "warning" : s === "running" ? "info" : "muted"}>
+      {instanceStatusLabel(s)}
+    </Badge>
+  );
+
+  return (
+    <div className={`studio-view studio--runs${focus ? " studio--runs-focus" : ""}`}>
+      <div className="studio-runs-head">
+        <div className="studio-runs-title">
+          <strong>Runs</strong>
+          <span className="studio-runs-crumb">
+            {instancesError ? "Runs unknown" : `${instances.length} run${instances.length === 1 ? "" : "s"} (latest 100)`}
+          </span>
+        </div>
+        <div className="studio-runs-actions">
+          <Button variant="ghost" aria-pressed={inspectorShown}
+            onClick={() => { if (focus) toggleFocus(); setInspectorOpen((o) => !o); }}>Inspector</Button>
+          <Button variant="ghost" aria-pressed={focus} onClick={toggleFocus}>
+            {focus ? "Exit focus" : "Focus"}
+          </Button>
+          <Button variant="ghost" onClick={() => void reload()}>Refresh</Button>
+          <Button variant="ghost" onClick={() => navigate("/app/studio")}>Open Builder</Button>
+        </div>
+      </div>
+
+      <p className="studio-sub">
+        Real engine instances, latest 100 — not an all-time count. A waiting run may be paused
+        on a signal or timer; waiting is not proof an approval is pending, and delivering a
+        signal records no approval. Start, advance, signal and step-check can execute real
+        device or ticket actions, so each asks first.
+        {isDesignPreview ? " Design preview: permissions are not evaluated and no run is started, advanced, signalled or cancelled here." : ""}
+      </p>
+      {instancesError ? (
+        <p className="studio-sub" role="alert">
+          Runs unavailable: {instancesError}. Which runs exist is unknown here — not “no runs”.
+          Refresh to retry.
+        </p>
+      ) : null}
+
+      <details className="studio-runs-start" open>
+        <summary>Start a run</summary>
+        <div className="studio-runs-start-grid">
+          <label className="studio-field"><span>Definition (enabled only can start)</span>
+            <select className="studio-select" value={startId} onChange={(e) => setStartId(e.target.value)}
+              aria-label="Definition to start">
+              <option value="">— choose definition —</option>
+              {definitions.map((d) => (
+                <option key={d.id} value={d.id} disabled={!d.enabled}>
+                  {d.id} v{d.version}{d.enabled ? "" : " (disabled)"}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="studio-field"><span>Input (JSON object)</span>
+            <textarea rows={3} value={startInput} onChange={(e) => setStartInput(e.target.value)} />
+          </label>
+          <label className="studio-field"><span>Delegation executor (optional, all three or none)</span>
+            <input value={delegation.executor} onChange={(e) => setDelegation({ ...delegation, executor: e.target.value })} />
+          </label>
+          <label className="studio-field"><span>Delegation change id</span>
+            <input value={delegation.changeId} onChange={(e) => setDelegation({ ...delegation, changeId: e.target.value })} />
+          </label>
+          <label className="studio-field"><span>Delegation expiresAt (RFC3339)</span>
+            <input value={delegation.expiresAt} onChange={(e) => setDelegation({ ...delegation, expiresAt: e.target.value })} />
+          </label>
+        </div>
+        <p className="studio-sub">
+          Relay steps run only under a human delegation for one change until expiry;
+          absent/mismatched/expired delegation fails closed. Starting needs workflow:manage
+          {!mayManage && !isDesignPreview ? " — your role lacks it, so starting is disabled here; the engine would refuse it" : ""}.
+        </p>
+        <Button variant="primary" disabled={!mayManage || busy || !startDef} onClick={requestStart}>
+          Start run…
+        </Button>
+      </details>
+
+      <div className="studio-runs-toolbar">
+        <input className="studio-search" placeholder="Search run, workflow, step, person…"
+          value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Search runs" />
+        <select className="studio-select" value={status} onChange={(e) => setStatus(e.target.value)}
+          aria-label="Filter by run status">
+          <option value="all">All statuses</option>
+          {statuses.map((s) => <option key={s} value={s}>{instanceStatusLabel(s)}</option>)}
+        </select>
+        <span className="studio-sub">{visible.length} of {sorted.length} shown</span>
+      </div>
+
+      <div className={`studio-runs-layout${inspectorShown ? "" : " inspector-collapsed"}`}>
+        <div className="studio-runs-ledger">
+          <table className="data-table">
+            <thead><tr><th>Run</th><th>Workflow</th><th>Status</th><th>Current step</th><th>Started</th><th>By</th></tr></thead>
+            <tbody>
+              {visible.map((i, idx) => (
+                <tr key={i.id} data-selected={inspected?.id === i.id}
+                  tabIndex={0} aria-selected={inspected?.id === i.id}
+                  aria-label={`Run ${i.definitionId} ${instanceStatusLabel(i.status)}`}
+                  onClick={() => setSelected(i.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault(); setSelected(i.id); setInspectorOpen(true);
+                    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                      e.preventDefault();
+                      const next = visible[idx + (e.key === "ArrowDown" ? 1 : -1)];
+                      if (next) {
+                        setSelected(next.id);
+                        const el = e.currentTarget.parentElement?.children[idx + (e.key === "ArrowDown" ? 1 : -1)];
+                        if (el instanceof HTMLElement) el.focus();
+                      }
+                    }
+                  }}>
+                  <td><code>{i.id.slice(0, 8)}…</code></td>
+                  <td><strong>{i.definitionId}</strong> v{i.definitionVersion}</td>
+                  <td>{badge(i.status)}</td>
+                  <td><code>{i.currentStep ?? "—"}</code></td>
+                  <td>{formatDateTime(i.createdAt)}</td>
+                  <td>{i.startedBy}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {visible.length === 0 ? (
+            <p className="studio-sub">
+              {sorted.length === 0
+                ? instancesError
+                  ? "Nothing can be shown — runs are unavailable above, so an empty ledger is not proven."
+                  : "No runs yet. Runs appear when a trigger matches an enabled workflow or a run is started above."
+                : "No runs match the current search/filter."}
+            </p>
+          ) : null}
+        </div>
+
+        {inspectorShown ? (
+          <aside className="studio-runs-inspector" aria-label="Run inspector">
+            {inspected ? (
+              <>
+                <div className="studio-runs-inspector-head">
+                  <strong>{inspected.definitionId} v{inspected.definitionVersion}</strong>
+                  {badge(inspected.status)}
+                </div>
+                <details className="studio-runs-fold" open>
+                  <summary>Details</summary>
+                  <dl className="studio-kv">
+                    <dt>Run id</dt><dd><code>{inspected.id}</code></dd>
+                    <dt>Current step</dt><dd><code>{inspected.currentStep ?? "—"}</code></dd>
+                    <dt>Started by</dt><dd>{inspected.startedBy}</dd>
+                    <dt>Authorized by</dt><dd>{inspected.authorizedBy ?? "—"}</dd>
+                    <dt>Started</dt><dd>{formatDateTime(inspected.createdAt)}</dd>
+                    <dt>Updated</dt><dd>{formatDateTime(inspected.updatedAt)}</dd>
+                    <dt>Completed</dt><dd>{inspected.completedAt ? formatDateTime(inspected.completedAt) : "—"}</dd>
+                    <dt>Trigger event</dt><dd><code>{inspected.triggerEventId}</code></dd>
+                  </dl>
+                  {terminal ? (
+                    <p className="studio-sub">This run is {instanceStatusLabel(inspected.status).toLowerCase()} — advance, signal and cancel no longer apply.</p>
+                  ) : null}
+                </details>
+                <details className="studio-runs-fold" open>
+                  <summary>Steps, timers, signals</summary>
+                  {!detailFor || detailFor.status === "loading" ? (
+                    <p className="studio-sub">Loading run detail from the engine…</p>
+                  ) : detailFor.status === "error" ? (
+                    <p className="studio-sub" role="alert">
+                      Run detail unavailable: {detailFor.message}. Steps, timers and signals are
+                      unknown here — not empty. Refresh to retry.
+                    </p>
+                  ) : (
+                    <>
+                      <ol className="studio-runs-trace">
+                        {detailFor.data.steps.map((s) => (
+                          <li key={s.id}>
+                            <code>{s.stepKey}</code> — {stepStatusLabel(s.status)} · attempt {s.attempt}/{s.maxAttempts}
+                            {s.errorCode ? <> · <code>{s.errorCode}</code></> : null}
+                            {s.outputRef ? <> · output <code>{s.outputRef}</code></> : null}
+                            {s.status === "state-check" ? (
+                              <div className="studio-runs-inspector-actions">
+                                <span className="studio-sub">Uncertain after restart — verify reality before recording an outcome; never blindly re-execute.</span>
+                                {(["completed", "failed", "retry"] as const).map((outcome) => (
+                                  <Button key={outcome} variant="ghost" disabled={!mayManage || busy}
+                                    onClick={() => setConfirm({ action: "check", instance: inspected, stepKey: s.stepKey, outcome })}>
+                                    Check: {outcome}…
+                                  </Button>
+                                ))}
+                              </div>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ol>
+                      {detailFor.data.steps.length === 0 ? <p className="studio-sub">Engine reports no step rows for this run.</p> : null}
+                      <p className="studio-sub">
+                        Timers: {detailFor.data.timers.length
+                          ? detailFor.data.timers.map((t) => `${t.purpose} @ ${formatDateTime(t.fireAt)}${t.fired ? " (fired)" : ""}`).join(" · ")
+                          : "none reported."}
+                      </p>
+                      <p className="studio-sub">
+                        Signals: {detailFor.data.signals.length
+                          ? detailFor.data.signals.map((s) => `${s.name}${s.consumed ? " (consumed)" : " (pending)"}`).join(" · ")
+                          : "none reported."}
+                      </p>
+                      <details className="studio-runs-fold">
+                        <summary>Run state (engine-reported)</summary>
+                        <pre className="studio-json">{JSON.stringify(detailFor.data.state, null, 2)}</pre>
+                      </details>
+                    </>
+                  )}
+                </details>
+                <details className="studio-runs-fold" open>
+                  <summary>Advance / signal / cancel</summary>
+                  <p className="studio-sub">
+                    Advance asks the engine to progress this run now; signal delivers a named
+                    signal to a waiting run; cancel ends it. Any of these may execute next
+                    steps, including device or ticket actions. Advance/cancel/check need
+                    workflow:manage; signal needs workflow:signal.
+                  </p>
+                  <label className="studio-field"><span>Signal name</span>
+                    <input value={signalName} onChange={(e) => setSignalName(e.target.value)}
+                      placeholder="e.g. change-decision" aria-label="Signal name" />
+                  </label>
+                  <label className="studio-field"><span>Signal payload (JSON object)</span>
+                    <textarea rows={2} value={signalPayload} onChange={(e) => setSignalPayload(e.target.value)} />
+                  </label>
+                  <label className="studio-field"><span>Cancel reason (required to cancel)</span>
+                    <input value={cancelReason} onChange={(e) => setCancelReason(e.target.value)}
+                      placeholder="why this run is being cancelled" aria-label="Cancel reason" />
+                  </label>
+                  <div className="studio-runs-inspector-actions">
+                    <Button variant="primary" disabled={!mayManage || busy || terminal}
+                      onClick={() => setConfirm({ action: "advance", instance: inspected })}>
+                      Advance…
+                    </Button>
+                    <Button variant="ghost" disabled={!maySignal || busy || terminal || !signalName.trim()}
+                      onClick={() => setConfirm({ action: "signal", instance: inspected, name: signalName.trim() })}>
+                      Deliver signal…
+                    </Button>
+                    <Button variant="ghost" disabled={!mayManage || busy || terminal || !cancelReason.trim()}
+                      onClick={() => setConfirm({ action: "cancel", instance: inspected })}>
+                      Cancel run…
+                    </Button>
+                  </div>
+                </details>
+              </>
+            ) : (
+              <p className="studio-sub">Select a run to inspect it.</p>
+            )}
+          </aside>
+        ) : (
+          <button type="button" className="studio-runs-rail"
+            aria-expanded={false} aria-label="Expand inspector"
+            onClick={() => { if (focus) toggleFocus(); setInspectorOpen(true); }}>
+            <span aria-hidden="true">‹</span>
+            <span className="studio-runs-rail-label">Inspector</span>
+          </button>
+        )}
+      </div>
+
+      <ConfirmDialog
+        open={confirm !== null}
+        title={confirm?.action === "start" ? `Start run of "${confirm.definition.id}" v${confirm.definition.version}?`
+          : confirm?.action === "advance" ? "Advance this run?"
+          : confirm?.action === "cancel" ? "Cancel this run?"
+          : confirm?.action === "signal" ? `Deliver signal "${confirm.name}"?`
+          : confirm?.action === "check" ? `Record step "${confirm.stepKey}" as ${confirm.outcome}?` : ""}
+        description={confirm?.action === "start"
+          ? `A real run of ${confirm.definition.id} v${confirm.definition.version} starts now with the input shown. Its steps may execute device or ticket actions; relay steps still fail closed without a matching delegation. This is not a simulation.`
+          : confirm?.action === "advance"
+            ? `Run ${confirm.instance.id.slice(0, 8)}… (${confirm.instance.definitionId} v${confirm.instance.definitionVersion}, ${instanceStatusLabel(confirm.instance.status)} at ${confirm.instance.currentStep ?? "—"}) will be progressed by the engine now and may execute its next steps, including device or ticket actions.`
+            : confirm?.action === "cancel"
+              ? `Run ${confirm.instance.id.slice(0, 8)}… (${confirm.instance.definitionId} v${confirm.instance.definitionVersion}) will be cancelled with your reason recorded and will not resume. Compensation, if the workflow defines it, is the engine's to run.`
+              : confirm?.action === "signal"
+                ? `Signal "${confirm.name}" will be delivered to run ${confirm.instance.id.slice(0, 8)}… (${confirm.instance.definitionId} v${confirm.instance.definitionVersion}, waiting at ${confirm.instance.currentStep ?? "—"}). If it is waiting on this signal it resumes immediately and may execute next steps. This records no approval decision.`
+                : confirm?.action === "check"
+                  ? `Step "${confirm.stepKey}" is state-check: its real outcome is uncertain. Recording "${confirm.outcome}" asserts you verified reality${confirm.outcome === "retry" ? " and authorises re-execution, which may repeat a device or ticket action" : ""}. The engine records your verdict; a wrong verdict can corrupt the run.`
+                  : ""}
+        confirmLabel={confirm?.action === "start" ? "Start run"
+          : confirm?.action === "advance" ? "Advance run"
+          : confirm?.action === "cancel" ? "Cancel run"
+          : confirm?.action === "signal" ? "Deliver signal"
+          : confirm?.action === "check" ? `Record ${confirm.outcome}` : ""}
+        danger={confirm?.action === "cancel" || (confirm?.action === "check" && confirm.outcome !== "completed")}
+        loading={busy}
+        onConfirm={doConfirm}
         onCancel={() => setConfirm(null)}
       />
     </div>

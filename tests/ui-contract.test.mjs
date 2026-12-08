@@ -572,7 +572,55 @@ test("approvals #45: scoped queue, inspector, focus, waiting is not approval", (
   assert.match(app, /e\.key === "ArrowDown" \|\| e\.key === "ArrowUp"/);
   assert.match(app, /e\.key === "Enter" \|\| e\.key === " "/);
   // Approvals CSS scoped: no unscoped .studio selectors in its tail.
-  const tail = studio.slice(studio.indexOf("#45 Approvals"));
+  const tail = studio.slice(studio.indexOf("#45 Approvals"), studio.indexOf("#46 Runs"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--approvals)/m);
   assert.match(tail, /\.studio--approvals \.studio-approvals-fold>summary\{min-height:44px/);
+});
+
+test("runs #46: scoped ledger, inspector, focus, honest confirm", () => {
+  const builder = read("src/renderer/pages/AutomationStudio.tsx");
+  const studio = read("src/renderer/styles/studio.css");
+  const app = builder.slice(builder.indexOf("function RunsLedger"));
+  assert.match(app, /studio--runs\$\{focus/);
+  assert.match(app, /studio-runs-ledger/);
+  assert.match(app, /studio-runs-inspector/);
+  assert.match(app, /studio-runs-rail/);
+  assert.match(app, /aria-pressed=\{focus\}/);
+  assert.match(app, /studio-runs-focus/);
+  assert.match(app, /e\.key === "Escape"\) setInspectorOpen\(false\)/);
+  // Runs renders standalone, not inside Builder chrome.
+  assert.match(builder, /if \(view === "runs"\) \{\s+return \(\s+<RunsLedger/);
+  assert.doesNotMatch(builder, /\{view === "runs" \? \(/);
+  // Honest: bounded count, waiting != approval, unknown not empty/zero.
+  assert.match(app, /latest 100 — not an all-time count/);
+  assert.match(app, /waiting is not proof an approval is pending/);
+  assert.match(app, /unknown here — not “no runs”/);
+  assert.match(app, /an empty ledger is not proven/);
+  assert.match(app, /unknown here — not empty/);
+  assert.doesNotMatch(app, /waiting for approval/i);
+  // Every execution confirmed with consequence, never optimistic.
+  for (const label of ["Start run…", "Advance…", "Deliver signal…", "Cancel run…"])
+    assert.ok(app.includes(label), label);
+  assert.match(app, /This is not a simulation/);
+  assert.match(app, /may execute its next steps, including device or ticket actions/);
+  assert.match(app, /never blindly re-execute/);
+  assert.match(app, /disabled=\{!d\.enabled\}/);
+  assert.match(app, /engine refuses to start a disabled definition/);
+  assert.match(app, /partial delegation fails closed/);
+  assert.match(app, /reason: cancelReason\.trim\(\)/);
+  assert.match(app, /disabled=\{!mayManage \|\| busy \|\| terminal \|\| !cancelReason\.trim\(\)\}/);
+  // Permissions + preview inert.
+  assert.match(app, /const mayManage = !isDesignPreview && canManage/);
+  assert.match(app, /const maySignal = !isDesignPreview && canSignal/);
+  assert.match(app, /no run is started, advanced, signalled or cancelled here/);
+  // Awaited reconcile: reload + detail refetch before success.
+  assert.match(app, /await reload\(\);\s+if \(id\) await fetchDetail\(id\);/);
+  assert.match(app, /describeWorkflow\(id\)/);
+  // Keyboard rows.
+  assert.match(app, /tabIndex=\{0\} aria-selected=/);
+  assert.match(app, /e\.key === "ArrowDown" \|\| e\.key === "ArrowUp"/);
+  // CSS scoped.
+  const tail = studio.slice(studio.indexOf("#46 Runs"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.studio(?!--runs)/m);
+  assert.match(tail, /\.studio--runs \.studio-runs-fold>summary\{min-height:44px/);
 });
