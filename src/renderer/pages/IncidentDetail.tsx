@@ -64,6 +64,13 @@ import {
   stateLabel,
 } from "../lib/itsm";
 import { SlaStatusCard } from "../components/SlaStatus";
+import {
+  IncidentsSecondary,
+  IncidentsStaleBanner,
+  IncidentsWorkspace,
+  safeIncidentError,
+  useIncidentsLoad,
+} from "./IncidentsWorkspace";
 import { step4Problems } from "../lib/step4Api";
 import {
   PERM_PROBLEM_WRITE,
@@ -203,6 +210,8 @@ export function IncidentDetailPage({ number }: { number: string }) {
   const [action, setAction] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [unavailableSources, setUnavailableSources] = useState<string[]>([]);
+  const loadGuard = useIncidentsLoad();
 
   const canRead = isDesignPreview || hasPermission(PERM_INCIDENT_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_INCIDENT_WRITE);
@@ -218,15 +227,18 @@ export function IncidentDetailPage({ number }: { number: string }) {
   );
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const api = getApi();
     const res = await api.getIncident(number);
     if (!res.ok) {
-      setError(res.error);
+      // Failed refresh keeps the last-good incident labelled stale;
+      // only a first-load failure is unavailable.
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    setError(null);
     setIncident(res.data);
     const [actRes, attRes, defRes, usersRes, rolesRes, intelRes] = await Promise.all([
       api.listIncidentActivities(number),
@@ -242,8 +254,21 @@ export function IncidentDetailPage({ number }: { number: string }) {
     if (defRes.ok) setDefinitions(defRes.data);
     if (usersRes.ok) setUsers(usersRes.data);
     if (rolesRes.ok) setRoles(rolesRes.data);
+    // A failed secondary source is unavailable/stale, never silently
+    // empty: name it, and keep the stale label if we had good data.
+    const failed = [
+      ["activity timeline", actRes],
+      ["attachments", attRes],
+      ["custom-field definitions", defRes],
+      ["users", usersRes],
+      ["roles", rolesRes],
+      ["intelligence decisions", intelRes],
+    ].filter(([, r]) => !(r as { ok: boolean }).ok).map(([name]) => name as string);
+    setUnavailableSources(failed);
+    if (failed.length === 0) loadGuard.succeed(ticket);
+    else loadGuard.fail(ticket);
     setLoading(false);
-  }, [number]);
+  }, [number, loadGuard]);
 
   useEffect(() => {
     void load();
@@ -270,7 +295,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
         );
         await load();
       } else {
-        notify("error", res.error?.message ?? "The action could not be completed.");
+        notify("error", safeIncidentError(res.error));
       }
       return false;
     }
@@ -282,7 +307,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
 
   if (!canRead && !isDesignPreview) {
     return (
-      <div>
+      <IncidentsWorkspace view="detail">
         <PageHeader drawingNo={number}
           title={`Incident ${number}`}
           description="Incident detail."
@@ -292,13 +317,13 @@ export function IncidentDetailPage({ number }: { number: string }) {
           description="Your account does not have the itsm.incident:read permission. In Step 2, Approvers hold no ITSM permission, so they cannot read incidents yet."
           details="Missing permission: itsm.incident:read"
         />
-      </div>
+      </IncidentsWorkspace>
     );
   }
 
-  if (loading || !incident) {
+  if (!incident) {
     return (
-      <div>
+      <IncidentsWorkspace view="detail">
         <PageHeader drawingNo={number}
           title={`Incident ${number}`}
           description="Loading incident detail…"
@@ -320,7 +345,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
                 ? "Your account does not have the itsm.incident:read permission."
                 : `Incident ${number} could not be loaded. It may have been deleted, or the number may be wrong.`
             }
-            details={error.message}
+            details={safeIncidentError(error)}
             onRetry={() => void load()}
           />
         ) : (
@@ -330,7 +355,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
             onRetry={() => void load()}
           />
         )}
-      </div>
+      </IncidentsWorkspace>
     );
   }
 
@@ -375,19 +400,31 @@ export function IncidentDetailPage({ number }: { number: string }) {
     actionButtons.push({ label: "Cancel…", action: "cancel", danger: true });
 
   return (
-    <div>
+    <IncidentsWorkspace view="detail">
       <PageHeader drawingNo={number}
         title={`${inc.number} — ${inc.title}`}
         description={`${stateLabel(state)} · Priority ${inc.effectivePriority}${inc.priorityOverride ? " (override)" : ""} · ${inc.category}`}
         actions={
-          <Button onClick={() => navigate("/app/incidents")}>
-            Back to incidents
-          </Button>
+          <>
+            <Button onClick={() => void load()} loading={loading}>
+              Refresh
+            </Button>
+            <Button onClick={() => navigate("/app/incidents")}>
+              Back to incidents
+            </Button>
+          </>
         }
       />
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
+        </p>
+      ) : null}
+      <IncidentsStaleBanner staleSince={loadGuard.staleSince} />
+      {unavailableSources.length > 0 ? (
+        <p className="form-note" role="alert">
+          Unavailable from the engine: {unavailableSources.join(", ")}. Those
+          sections are not empty — they could not be loaded.
         </p>
       ) : null}
 
@@ -737,7 +774,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
           }}
         />
 
-        <Card title="Provenance">
+        <IncidentsSecondary title="Provenance"><Card title="Provenance">
           <dl className="kv-list">
             <dt>Source</dt>
             <dd>{inc.source}</dd>
@@ -778,7 +815,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
               )}
             </dd>
           </dl>
-        </Card>
+        </Card></IncidentsSecondary>
       </div>
 
       <div style={{ marginTop: 20 }}>
@@ -944,7 +981,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
           </p>
         </Card>
 
-        <Card title="Attachments (references only)">
+        <IncidentsSecondary title="Attachments (references only)"><Card title="Attachments (references only)">
           {attachments.length === 0 ? (
             <p className="form-note">
               No attachments. Attachments are remote references only — no
@@ -976,9 +1013,9 @@ export function IncidentDetailPage({ number }: { number: string }) {
               Add attachment reference…
             </Button>
           </p>
-        </Card>
+        </Card></IncidentsSecondary>
 
-        <Card title="Custom fields">
+        <IncidentsSecondary title="Custom fields"><Card title="Custom fields">
           {definitions.length === 0 ? (
             <p className="form-note">
               No custom-field definitions exist yet. An administrator can
@@ -1016,7 +1053,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
             Deprecated definitions keep their stored values but accept no
             new ones.
           </p>
-        </Card>
+        </Card></IncidentsSecondary>
       </div>
 
       {/* ---- Action dialogs ---- */}
@@ -1060,7 +1097,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
               if (target) {
                 const prob = await step4Problems.get(target);
                 if (!prob.ok) {
-                  notify("error", prob.error.message);
+                  notify("error", safeIncidentError(prob.error));
                   return;
                 }
                 if (!prob.data.knownError) {
@@ -1077,7 +1114,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
                     incidentId: inc.number,
                   });
                   if (!link.ok) {
-                    notify("error", link.error.message);
+                    notify("error", safeIncidentError(link.error));
                     return;
                   }
                 }
@@ -1316,7 +1353,7 @@ export function IncidentDetailPage({ number }: { number: string }) {
           }}
         />
       ) : null}
-    </div>
+    </IncidentsWorkspace>
   );
 }
 
@@ -2331,7 +2368,7 @@ function EditDialog({
           : {}),
       });
       if (!res.ok) {
-        notify("error", res.error.message);
+        notify("error", safeIncidentError(res.error));
         return;
       }
       notify("success", `Incident ${res.data.number} updated.`);

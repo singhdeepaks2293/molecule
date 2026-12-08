@@ -32,6 +32,13 @@ import {
 import { navigate } from "../lib/router";
 import type { ApiError, Incident, Role, UserSummary } from "../../shared/ipc";
 import {
+  IncidentsSecondary,
+  IncidentsStaleBanner,
+  IncidentsWorkspace,
+  safeIncidentError,
+  useIncidentsLoad,
+} from "./IncidentsWorkspace";
+import {
   INCIDENT_CATEGORIES,
   INCIDENT_PRIORITIES,
   INCIDENT_STATES,
@@ -69,6 +76,17 @@ function stateTone(s: string): "info" | "warning" | "ok" | "muted" | "danger" {
     default:
       return "muted";
   }
+}
+
+/** Unknown lifecycle/priority values stay unknown — never guessed
+ *  as a known state or a benign priority. */
+function stateDisplay(s: string): string {
+  return (INCIDENT_STATES as string[]).includes(s)
+    ? stateLabel(s as Incident["lifecycleState"])
+    : "Unknown state";
+}
+function priorityDisplay(p: string): string {
+  return (INCIDENT_PRIORITIES as string[]).includes(p) ? p : "Unknown priority";
 }
 
 type CreateFormValues = {
@@ -269,6 +287,8 @@ export function IncidentsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<ApiError | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [total, setTotal] = useState<number | null>(null);
+  const loadGuard = useIncidentsLoad();
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
 
   const canRead = isDesignPreview || hasPermission(PERM_INCIDENT_READ);
@@ -280,16 +300,21 @@ export function IncidentsPage() {
   );
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const api = getApi();
     const res = await api.listIncidents({ limit: 100 });
     if (!res.ok) {
-      setError(res.error);
+      // Failed refresh keeps last-good rows labelled stale; only a
+      // first-load failure is unavailable (never an empty ledger).
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
     setRealRows(res.data.incidents);
+    setTotal(res.data.total);
     // User/role lists only narrow the assignee picker; a failure here
     // must not fail the incident list.
     const [usersRes, rolesRes] = await Promise.all([
@@ -299,7 +324,7 @@ export function IncidentsPage() {
     if (usersRes.ok) setUsers(usersRes.data);
     if (rolesRes.ok) setRoles(rolesRes.data);
     setLoading(false);
-  }, []);
+  }, [loadGuard]);
 
   useEffect(() => {
     void load();
@@ -355,7 +380,7 @@ export function IncidentsPage() {
       source: "ui",
     });
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeIncidentError(res.error));
       return;
     }
     notify("success", `Incident ${res.data.number} created.`);
@@ -401,7 +426,7 @@ export function IncidentsPage() {
       sortValue: (r) => r.lifecycleState,
       render: (r) => (
         <Badge tone={stateTone(r.lifecycleState)}>
-          {stateLabel(r.lifecycleState)}
+          {stateDisplay(r.lifecycleState)}
         </Badge>
       ),
     },
@@ -412,7 +437,7 @@ export function IncidentsPage() {
       sortValue: (r) => priorityRankValue(r.effectivePriority),
       render: (r) => (
         <Badge tone={priorityTone(r.effectivePriority)}>
-          {r.effectivePriority}
+          {priorityDisplay(r.effectivePriority)}
           {r.priorityOverride ? " (override)" : ""}
         </Badge>
       ),
@@ -451,11 +476,15 @@ export function IncidentsPage() {
   ];
 
   return (
-    <div>
+    <IncidentsWorkspace view="ledger">
       <PageHeader drawingNo="MOL-IN-001"
         title="Incidents"
         description="Native incident records managed by the Molecule ITSM engine. Incidents only — changes, problems, requests and CMDB arrive in later steps."
         actions={
+          <>
+          <Button onClick={() => void load()} loading={loading}>
+            Refresh
+          </Button>
           <Button
             variant="primary"
             disabled={!canWrite}
@@ -468,8 +497,17 @@ export function IncidentsPage() {
           >
             New incident
           </Button>
+          </>
         }
       />
+      <IncidentsStaleBanner staleSince={loadGuard.staleSince} />
+      <p className="form-note" role="note">
+        {isDesignPreview
+          ? `${rows.length} preview record${rows.length === 1 ? "" : "s"} shown.`
+          : total === null
+            ? "Incident total unknown until the ledger loads successfully."
+            : `Showing ${rows.length} of ${total} incident${total === 1 ? "" : "s"} (latest 100 loaded; search, filters and sorting cover loaded rows only).`}
+      </p>
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
@@ -481,7 +519,7 @@ export function IncidentsPage() {
           description="Your account does not have the itsm.incident:read permission. In Step 2, Approvers hold no ITSM permission, so they cannot read incidents yet — this is a known open item awaiting a user decision."
           details="Missing permission: itsm.incident:read"
         />
-      ) : loading ? (
+      ) : loading && rows.length === 0 && !loadGuard.staleSince ? (
         <>
           <LoadingState label="Loading incidents…" />
           <Skeleton lines={4} label="Loading incidents" />
@@ -498,7 +536,7 @@ export function IncidentsPage() {
               ? "Your account does not have the itsm.incident:read permission. In Step 2, Approvers hold no ITSM permission, so they cannot read incidents yet."
               : "The incident list could not be loaded."
           }
-          details={error.message}
+          details={safeIncidentError(error)}
           onRetry={() => void load()}
         />
       ) : (
@@ -553,6 +591,14 @@ export function IncidentsPage() {
           onSelectionChange={setSelectedKeys}
         />
       )}
+      <IncidentsSecondary title="Ledger scope — what this list does and does not cover">
+        <p className="form-note">
+          This ledger is the latest 100 incident records from the engine, newest
+          first. The total above is the engine count; records beyond the loaded
+          100 are not searched or filtered here. Selection is for inspection
+          only — no bulk action is applied from this page.
+        </p>
+      </IncidentsSecondary>
       {dialogOpen ? (
         <Dialog
           title="New incident"
@@ -567,7 +613,7 @@ export function IncidentsPage() {
           />
         </Dialog>
       ) : null}
-    </div>
+    </IncidentsWorkspace>
   );
 }
 

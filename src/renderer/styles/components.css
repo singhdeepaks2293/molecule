@@ -3282,3 +3282,23 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 @media (max-width:1100px){.inventory--scoped .inventory-layout{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:768px){.inventory--scoped .inventory-subtab{flex:1 1 auto}.inventory--scoped .inventory-table{display:block;overflow-x:auto}}
 @media (prefers-reduced-motion:reduce){.inventory--scoped .inventory-fold>summary::before{transition:none}}
+
+/* #52 ITSM Incidents workspace: scoped subtabs/folds/focus.
+   Every selector under .itsm--scoped (root only on Incidents list
+   + detail); ledger, incident, actions and errors never collapsed. */
+.itsm--scoped .itsm-subtabs{display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;margin-bottom:var(--space-3)}
+.itsm--scoped .itsm-subtab{min-height:40px;padding:0 var(--space-3);border:1px solid var(--frame-border);border-radius:999px;background:var(--surface-gradient);color:var(--ink-muted);font:inherit;font-weight:600;cursor:pointer;display:inline-flex;align-items:center}
+.itsm--scoped .itsm-subtab[aria-current="page"]{color:var(--ink);border-color:var(--focus-ring);box-shadow:inset 0 0 0 1px var(--focus-ring)}
+.itsm--scoped .itsm-subtab:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
+.itsm--scoped .itsm-subtabs-spacer{flex:1}
+.itsm--scoped .itsm-fold{border:1px solid var(--frame-border);border-radius:var(--radius-frame);background:var(--surface-gradient);box-shadow:var(--shadow-frame);overflow:clip;margin-bottom:var(--space-4)}
+.itsm--scoped .itsm-fold>summary{list-style:none;cursor:pointer;min-height:44px;display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;padding:0 var(--space-4);font-weight:700}
+.itsm--scoped .itsm-fold>summary::-webkit-details-marker{display:none}
+.itsm--scoped .itsm-fold>summary::before{content:"›";flex:none;width:20px;text-align:center;font-weight:700;color:var(--ink-muted);transition:transform var(--duration-fast) var(--ease-out)}
+.itsm--scoped .itsm-fold[open]>summary::before{transform:rotate(90deg)}
+.itsm--scoped .itsm-fold>summary:focus-visible{outline:2px solid var(--focus-ring);outline-offset:-2px;border-radius:var(--radius-control)}
+.itsm--scoped .itsm-guide-body{padding:0 var(--space-4) var(--space-3);color:var(--ink-muted);line-height:1.6}
+.itsm--scoped .itsm-guide-body p{margin:0 0 var(--space-2)}
+.itsm--scoped .itsm-secondary-body{padding:var(--space-3) var(--space-4);min-width:0}
+@media (max-width:768px){.itsm--scoped .itsm-subtab{flex:1 1 auto;justify-content:center}}
+@media (prefers-reduced-motion:reduce){.itsm--scoped .itsm-fold>summary::before{transition:none}}

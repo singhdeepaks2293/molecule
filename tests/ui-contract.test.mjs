@@ -1045,3 +1045,44 @@ test("inventory/relay/checks/severity/secret P0 fixes", () => {
   assert.match(ipc, /export type AddClientResponse = AaaClient/);
   assert.doesNotMatch(ipc, /interface RotateClientSecretResponse \{[^}]*secret: string/);
 });
+
+test("itsm incidents #52 workspace contract", () => {
+  const shell = read("src/renderer/pages/IncidentsWorkspace.tsx");
+  const list = read("src/renderer/pages/Incidents.tsx");
+  const detail = read("src/renderer/pages/IncidentDetail.tsx");
+  const css = read("src/renderer/styles/components.css");
+  // Scoped shell, persisted focus/guide, reversible overlay.
+  assert.match(shell, /itsm--scoped itsm--incidents/);
+  assert.match(shell, /molecule\.itsm\.incidents\.focus\.v1/);
+  assert.match(shell, /molecule\.itsm\.incidents\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(list, /<IncidentsWorkspace view="ledger">/);
+  assert.match(detail, /<IncidentsWorkspace view="detail">/);
+  // Ledger honesty: engine total, loaded-rows scope, unknown stays unknown.
+  assert.match(list, /setTotal\(res\.data\.total\)/);
+  assert.match(list, /latest 100 loaded; search, filters and sorting cover loaded rows only/);
+  assert.match(list, /Incident total unknown until the ledger loads/);
+  assert.match(list, /"Unknown state"/);
+  assert.match(list, /"Unknown priority"/);
+  assert.match(list, /<IncidentsSecondary title="Ledger scope/);
+  // Stale retention + unavailable secondary sources, safe errors only.
+  for (const src of [list, detail]) {
+    assert.match(src, /useIncidentsLoad\(\)/);
+    assert.match(src, /IncidentsStaleBanner/);
+    assert.match(src, /safeIncidentError/);
+    assert.doesNotMatch(src, /\.error\?*\.message|details=\{error/);
+  }
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.match(detail, /Unavailable from the engine:/);
+  assert.match(detail, /those\s+sections are not empty|Those\s+sections are not empty/);
+  for (const t of ["Provenance", "Attachments (references only)", "Custom fields"]) {
+    assert.ok(detail.includes(`<IncidentsSecondary title="${t}">`), t);
+  }
+  // CSS scoped: no unscoped .itsm selectors in the #52 tail.
+  const tail = css.slice(css.indexOf("#52 ITSM Incidents"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
+  assert.match(tail, /\.itsm--scoped \.itsm-fold>summary\{[^}]*min-height:44px/);
+  assert.match(tail, /\.itsm--scoped \.itsm-subtab\{min-height:40px/);
+  assert.match(tail, /prefers-reduced-motion/);
+});
