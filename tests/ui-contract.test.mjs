@@ -1527,3 +1527,36 @@ test("itsm change calendar #61 workspace contract", () => {
   assert.match(tail, /\.itsm--scoped\.itsm--change-calendar/);
   assert.match(tail, /prefers-reduced-motion/);
 });
+
+test("itsm change templates #62 workspace contract", () => {
+  const shell = read("src/renderer/pages/ChangeTemplatesWorkspace.tsx");
+  const page = read("src/renderer/pages/ChangeTemplates.tsx");
+  const css = read("src/renderer/styles/components.css");
+  assert.match(shell, /itsm--scoped itsm--change-templates/);
+  assert.match(shell, /molecule\.itsm\.changeTemplates\.focus\.v1/);
+  assert.match(shell, /molecule\.itsm\.changeTemplates\.guide\.v1/);
+  assert.match(shell, /aria-pressed=\{focus\}/);
+  assert.match(shell, /open=\{!focus && open\}/);
+  assert.match(shell, /navigate\("\/app\/changes\/calendar"\)/);
+  assert.match(shell, /only the latest version of each/);
+  assert.match(shell, /no per-template pre-approved-by/);
+  assert.match(shell, /deviation voids pre-approval|voids\s+pre-approval/);
+  assert.match(page, /<ChangeTemplatesWorkspace>/);
+  assert.match(page, /<ChangeTemplatesSecondary title="Template scope/);
+  assert.match(page, /latest version of each template id, inactive included/);
+  assert.match(page, /search and sorting cover loaded rows only/);
+  assert.match(page, /Template total unknown until/);
+  // Stale retention, safe errors only, empty never claimed when stale.
+  assert.match(page, /useChangeTemplatesLoad\(\)/);
+  assert.match(page, /ChangeTemplatesStaleBanner/);
+  assert.match(page, /safeChangeTemplateError/);
+  assert.doesNotMatch(page, /\.error\.message|details=\{error\.message\}/);
+  assert.match(shell, /Stale data — the last successful load/);
+  assert.match(page, /Templates unknown/);
+  assert.match(page, /loading && !hasLoaded/);
+  assert.match(page, /error && !hasLoaded/);
+  const tail = css.slice(css.indexOf("#62 ITSM Change Templates"));
+  assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
+  assert.match(tail, /\.itsm--scoped\.itsm--change-templates/);
+  assert.match(tail, /prefers-reduced-motion/);
+});

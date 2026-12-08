@@ -3363,3 +3363,11 @@ button[data-variant="ghost"]:hover:not(:disabled) { box-shadow: none; }
 .itsm--scoped.itsm--change-calendar .itsm-secondary{margin-bottom:var(--space-4)}
 @media (max-width:768px){.itsm--scoped.itsm--change-calendar .itsm-subtab{flex:1 1 auto;justify-content:center}}
 @media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--change-calendar .itsm-fold>summary::before{transition:none}}
+
+/* #62 ITSM Change Templates workspace: reuses the #52
+   .itsm--scoped shell/fold/focus selectors; only the
+   .itsm--change-templates modifier is added here, every
+   selector scoped. */
+.itsm--scoped.itsm--change-templates .itsm-secondary{margin-bottom:var(--space-4)}
+@media (max-width:768px){.itsm--scoped.itsm--change-templates .itsm-subtab{flex:1 1 auto;justify-content:center}}
+@media (prefers-reduced-motion:reduce){.itsm--scoped.itsm--change-templates .itsm-fold>summary::before{transition:none}}

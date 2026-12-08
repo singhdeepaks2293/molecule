@@ -38,6 +38,13 @@ import {
   changeRiskLabel,
   formatDateTime,
 } from "../lib/itsm";
+import {
+  ChangeTemplatesSecondary,
+  ChangeTemplatesStaleBanner,
+  ChangeTemplatesWorkspace,
+  safeChangeTemplateError,
+  useChangeTemplatesLoad,
+} from "./ChangeTemplatesWorkspace";
 
 type TemplateFormValues = {
   name: string;
@@ -209,22 +216,34 @@ export function ChangeTemplatesPage() {
   const [viewing, setViewing] = useState<ChangeTemplate | null>(null);
   const [deactivateTarget, setDeactivateTarget] = useState<ChangeTemplate | null>(null);
   const [busy, setBusy] = useState(false);
+  const [total, setTotal] = useState<number | null>(null);
+  const [hasLoaded, setHasLoaded] = useState(isDesignPreview);
+  const loadGuard = useChangeTemplatesLoad();
 
   const canRead = isDesignPreview || hasPermission(PERM_CHANGE_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_CHANGE_WRITE);
   const rows = isDesignPreview ? previewRows : realRows;
 
   const load = useCallback(async () => {
+    const ticket = loadGuard.begin();
     setLoading(true);
-    setError(null);
     const res = await getApi().listChangeTemplates(true);
     if (!res.ok) {
-      setError(res.error);
+      // Failed refresh keeps last-good rows labelled stale; only a
+      // first-load failure is unavailable (never zero templates).
+      if (!loadGuard.fail(ticket)) setError(res.error);
       setLoading(false);
       return;
     }
+    if (!loadGuard.succeed(ticket)) return;
+    setError(null);
     setRealRows(res.data.templates);
+    setTotal(res.data.total);
+    setHasLoaded(true);
     setLoading(false);
+    // loadGuard identity changes with stale state; begin/succeed/fail
+    // close over refs, so the first instance stays correct.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -232,6 +251,7 @@ export function ChangeTemplatesPage() {
   }, [load]);
 
   const submitCreate = async (values: TemplateFormValues) => {
+    if (busy) return;
     const steps = values.steps
       .split("\n")
       .map((s) => s.trim())
@@ -289,6 +309,7 @@ export function ChangeTemplatesPage() {
       setSelected(null);
       return;
     }
+    setBusy(true);
     const res = await getApi().createChangeTemplate({
       name: values.name.trim(),
       description: values.description.trim() || undefined,
@@ -300,8 +321,9 @@ export function ChangeTemplatesPage() {
       allowedCiScope,
       approvalPolicyId: values.approvalPolicyId.trim() || undefined,
     });
+    setBusy(false);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeChangeTemplateError(res.error));
       return;
     }
     notify("success", `Template ${res.data.name} v${res.data.version} created.`);
@@ -311,12 +333,13 @@ export function ChangeTemplatesPage() {
   };
 
   const deactivate = async (template: ChangeTemplate) => {
+    if (busy) return;
     setBusy(true);
     const res = await getApi().deactivateChangeTemplate(template.id);
     setBusy(false);
     setDeactivateTarget(null);
     if (!res.ok) {
-      notify("error", res.error.message);
+      notify("error", safeChangeTemplateError(res.error));
       return;
     }
     notify("success", `Template ${template.name} deactivated.`);
@@ -430,11 +453,15 @@ export function ChangeTemplatesPage() {
   ];
 
   return (
-    <div>
+    <ChangeTemplatesWorkspace>
       <PageHeader drawingNo="MOL-CT-001"
         title="Standard change templates"
         description="Pre-approved, low-risk, repeatable procedures. A Standard change instantiates a template; a deviation voids the pre-approval and routes the instance as Normal. There is no edit: duplicating creates a new template (new id, version 1) — in-flight instances keep their pinned template and version."
         actions={
+          <>
+          <Button disabled={loading} onClick={() => void load()}>
+            Refresh
+          </Button>
           <Button
             variant="primary"
             disabled={!canWrite}
@@ -450,8 +477,17 @@ export function ChangeTemplatesPage() {
           >
             New template
           </Button>
+          </>
         }
       />
+      <ChangeTemplatesSecondary title="Template scope — latest version only, inactive included">
+        <p>
+          {hasLoaded
+            ? `${rows.length} of ${isDesignPreview ? rows.length : (total ?? rows.length)} templates loaded (the engine lists only the latest version of each template id, inactive included; search and sorting cover loaded rows only). Older versions are not listed — their absence is not a claim they do not exist.`
+            : "Template total unknown until the list loads successfully."}
+        </p>
+      </ChangeTemplatesSecondary>
+      <ChangeTemplatesStaleBanner staleSince={loadGuard.staleSince} />
       {isDesignPreview ? (
         <p className="form-note" role="note">
           <Badge tone="info">Design preview data — not real operational data</Badge>
@@ -463,12 +499,12 @@ export function ChangeTemplatesPage() {
           description="Your account does not have the itsm.change:read permission."
           details="Missing permission: itsm.change:read"
         />
-      ) : loading ? (
+      ) : loading && !hasLoaded ? (
         <>
           <LoadingState label="Loading templates…" />
           <Skeleton lines={4} label="Loading templates" />
         </>
-      ) : error ? (
+      ) : error && !hasLoaded ? (
         <ErrorState
           title={
             error.code === "PERMISSION_DENIED"
@@ -480,7 +516,7 @@ export function ChangeTemplatesPage() {
               ? "Your account does not have the itsm.change:read permission."
               : "The template list could not be loaded."
           }
-          details={error.message}
+          details={safeChangeTemplateError(error)}
           onRetry={() => void load()}
         />
       ) : (
@@ -490,8 +526,12 @@ export function ChangeTemplatesPage() {
           rowKey={(r) => `${r.id}-v${r.version}`}
           searchPlaceholder="Search templates"
           searchText={(r) => `${r.name} ${r.description} ${(r.allowedCiScope ?? []).join(" ")}`}
-          emptyTitle="No templates yet"
-          emptyDescription="No standard-change templates exist yet. Create the first one to make a repeatable procedure pre-approvable."
+          emptyTitle={loadGuard.staleSince ? "Templates unknown" : "No templates yet"}
+          emptyDescription={
+            loadGuard.staleSince
+              ? "The latest refresh failed, so whether templates exist is unknown — this is not a claim that none exist."
+              : "No standard-change templates exist yet. Create the first one to make a repeatable procedure pre-approvable."
+          }
           emptyAction={
             canWrite ? (
               <Button
@@ -587,6 +627,6 @@ export function ChangeTemplatesPage() {
           onCancel={() => setDeactivateTarget(null)}
         />
       ) : null}
-    </div>
+    </ChangeTemplatesWorkspace>
   );
 }
