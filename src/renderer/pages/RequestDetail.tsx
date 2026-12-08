@@ -80,6 +80,36 @@ function stateTone(s: string): "info" | "warning" | "ok" | "muted" | "danger" {
   }
 }
 
+/** Typed requested-field display. Secret-reference answers and
+ *  answers whose catalog definition could not be loaded are never
+ *  rendered raw — the type is what proves a value is safe to show. */
+function requestedFieldDisplay(
+  catalogItem: CatalogItem | null,
+  key: string,
+  value: unknown,
+): { label: string; display: string } {
+  const def = catalogItem?.formFields.find((f) => f.key === key);
+  if (!def) {
+    return {
+      label: key,
+      display: "Value recorded (field type unavailable — not shown)",
+    };
+  }
+  if (def.type === "secret-reference") {
+    return {
+      label: def.label,
+      display: "Secret reference recorded (name not shown)",
+    };
+  }
+  let display: string;
+  if (value === null || value === undefined || value === "") display = "—";
+  else if (typeof value === "boolean") display = value ? "Yes" : "No";
+  else if (Array.isArray(value)) display = value.map(String).join(", ");
+  else if (typeof value === "object") display = "Value recorded (structured value not shown)";
+  else display = String(value);
+  return { label: def.label, display };
+}
+
 function taskTone(s: FulfilmentTaskState): "info" | "warning" | "ok" | "muted" | "danger" {
   switch (s) {
     case "pending":
@@ -417,10 +447,13 @@ export function RequestDetailPage({ number }: { number: string }) {
   const [tab, setTab] = useState("overview");
   const loadGuard = useRequestsLoad();
   const [unavailable, setUnavailable] = useState<string[]>([]);
+  const [activityUnavailable, setActivityUnavailable] = useState(false);
 
   const canRead = isDesignPreview || hasPermission(PERM_REQUEST_READ);
   const canWrite = isDesignPreview || hasPermission(PERM_REQUEST_WRITE);
-  const canCreateChange = isDesignPreview || hasPermission(PERM_CHANGE_WRITE);
+  const canCreateChange =
+    isDesignPreview ||
+    (hasPermission(PERM_REQUEST_WRITE) && hasPermission(PERM_CHANGE_WRITE));
   const canDecide = isDesignPreview || hasPermission(PERM_APPROVAL_DECIDE);
   const canDelete = isDesignPreview || hasPermission(PERM_RECORD_DELETE);
 
@@ -445,8 +478,15 @@ export function RequestDetailPage({ number }: { number: string }) {
       else missing.push("catalog item");
     }
     const actRes = await step4Requests.listActivities({ number });
-    if (actRes.ok) setActivities(actRes.data as RequestActivity[]);
-    else missing.push("activity timeline");
+    if (actRes.ok) {
+      setActivities(actRes.data as RequestActivity[]);
+      setActivityUnavailable(false);
+    } else {
+      // Keep any last-good entries, but mark the timeline
+      // unavailable — never present it as empty/current.
+      setActivityUnavailable(true);
+      missing.push("activity timeline");
+    }
     const api = getApi();
     if (res.data.linkedChangeId) {
       const r = await api.getChange(res.data.linkedChangeId);
@@ -500,7 +540,7 @@ export function RequestDetailPage({ number }: { number: string }) {
   };
 
   /* Lifecycle moves go through the dedicated engine methods, not
-   *  the generic transition: triage (with `uncatalogued: true` when
+   *  the generic transition: triage (with an `uncatalogued` string description when
    *  the request has no catalog item), requestApproval (creates the
    *  approval instance AND moves to awaiting-approval),
    *  decideApproval (the ONLY way to approved/rejected),
@@ -521,7 +561,9 @@ export function RequestDetailPage({ number }: { number: string }) {
           step4Requests.triage({
             ...base,
             reason: opts?.reason,
-            uncatalogued: request.catalogItemId ? undefined : true,
+            uncatalogued: request.catalogItemId
+              ? undefined
+              : "Uncatalogued request triaged explicitly (no catalog item).",
           }),
         );
         return;
@@ -732,11 +774,18 @@ export function RequestDetailPage({ number }: { number: string }) {
           </Button>
           <Button
             variant="primary"
-            disabled={!canCreateChange || busy || (state !== "approved" && state !== "in-fulfilment")}
+            disabled={
+              !canCreateChange ||
+              busy ||
+              request.linkedChangeId != null ||
+              (state !== "approved" && state !== "in-fulfilment")
+            }
             title={
               !canCreateChange
-                ? "Requires the itsm.change:write permission."
-                : state !== "approved" && state !== "in-fulfilment"
+                ? "Requires both itsm.request:write and itsm.change:write permissions."
+                : request.linkedChangeId != null
+                  ? "This request already has a linked change; creating another would replace the link."
+                  : state !== "approved" && state !== "in-fulfilment"
                   ? "The engine creates a change from a request only once it is Approved or In fulfilment."
                   : "Create the change through the engine (origin: request) — it creates a draft change and links it to this request."
             }
@@ -774,7 +823,7 @@ export function RequestDetailPage({ number }: { number: string }) {
             { id: "overview", label: "Overview" },
             { id: "tasks", label: `Fulfilment tasks (${request.fulfilmentTasks.length})` },
             { id: "approvals", label: "Approvals" },
-            { id: "timeline", label: `Timeline (${activities.length})` },
+            { id: "timeline", label: activityUnavailable ? "Timeline (unavailable)" : `Timeline (${activities.length})` },
           ]}
         />
       </div>
@@ -842,12 +891,15 @@ export function RequestDetailPage({ number }: { number: string }) {
               <p className="form-note">No catalog form answers recorded.</p>
             ) : (
               <dl className="kv-list">
-                {Object.entries(request.requestedFields).map(([key, value]) => (
-                  <div key={key}>
-                    <dt className="mono">{key}</dt>
-                    <dd>{String(value)}</dd>
-                  </div>
-                ))}
+                {Object.entries(request.requestedFields).map(([key, value]) => {
+                  const field = requestedFieldDisplay(catalogItem, key, value);
+                  return (
+                    <div key={key}>
+                      <dt>{field.label}</dt>
+                      <dd>{field.display}</dd>
+                    </div>
+                  );
+                })}
               </dl>
             )}
             {request.fulfilmentEvidence ? (
@@ -996,11 +1048,18 @@ export function RequestDetailPage({ number }: { number: string }) {
       {tab === "timeline" ? (
         <div style={{ marginTop: 20 }}>
           <Card title="Activity timeline">
-            {activities.length === 0 ? (
+            {activityUnavailable ? (
+              <p className="form-note" role="alert">
+                Activity timeline unavailable — it could not be loaded from
+                the engine, so it is not empty and any entries below are
+                the last successful load, not current.
+              </p>
+            ) : null}
+            {activities.length === 0 && !activityUnavailable ? (
               <p className="form-note">
                 No timeline entries loaded. {isDesignPreview ? "Preview requests carry no activity history." : "Timeline entries appear here once the engine records activity for this request."}
               </p>
-            ) : (
+            ) : activities.length > 0 ? (
               <ul>
                 {activities.map((a) => (
                   <li key={a.id}>
@@ -1010,7 +1069,7 @@ export function RequestDetailPage({ number }: { number: string }) {
                   </li>
                 ))}
               </ul>
-            )}
+            ) : null}
           </Card>
         </div>
       ) : null}

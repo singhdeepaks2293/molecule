@@ -345,7 +345,10 @@ fn synthetic_def(key: &str, field: &Value) -> Result<CustomFieldDef, ApiError> {
         .get("type")
         .and_then(|v| v.as_str())
         .ok_or_else(|| ApiError::validation(format!("Form field '{key}' has no type")))?;
-    if !itsm::CUSTOM_FIELD_TYPES.contains(&field_type) {
+    // Catalog form fields additionally allow secret-reference: the
+    // answer is a vault secret NAME only, never a secret value, and
+    // is validated in validate_answers (not a custom-field type).
+    if field_type != "secret-reference" && !itsm::CUSTOM_FIELD_TYPES.contains(&field_type) {
         return Err(ApiError::validation(format!(
             "Form field '{key}' has unknown type '{field_type}'"
         )));
@@ -416,7 +419,21 @@ fn validate_answers(
         let def = synthetic_def(key, field)?;
         match obj.get(key) {
             Some(v) => {
-                let normalized = validate_custom_value(conn, &def, v)?;
+                let normalized = if def.field_type == "secret-reference" {
+                    let name = v.as_str().ok_or_else(|| {
+                        ApiError::validation(format!(
+                            "{label} field '{key}' must be a secret-reference name string, never a secret value"
+                        ))
+                    })?;
+                    if !crate::secret_scan::is_valid_secret_ref_name(name) {
+                        return Err(ApiError::validation(format!(
+                            "{label} field '{key}' must be a valid secret-reference name (letters, digits, underscore, dot, hyphen), never a secret value"
+                        )));
+                    }
+                    json!(name)
+                } else {
+                    validate_custom_value(conn, &def, v)?
+                };
                 out.insert(key.to_string(), normalized);
             }
             None => {
@@ -529,7 +546,7 @@ fn validate_form_fields(params: &Value, key: &str) -> Result<Vec<Value>, ApiErro
             .get("type")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ApiError::validation(format!("{key}[{i}] has no type")))?;
-        if !itsm::CUSTOM_FIELD_TYPES.contains(&ftype) {
+        if ftype != "secret-reference" && !itsm::CUSTOM_FIELD_TYPES.contains(&ftype) {
             return Err(ApiError::validation(format!(
                 "{key}[{i}] has unknown type '{ftype}'"
             )));
@@ -4243,13 +4260,15 @@ fn apply_request_transition(
     }
     if to == "triaged"
         && row.catalog_item_id.is_none()
-        && p_opt_str(params, "uncatalogued").is_none()
+        && p_opt_str(params, "uncatalogued")
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true)
     {
         // Uncatalogued requests are allowed, but the triage step must
         // say so explicitly — otherwise the catalog never grows from
         // demand and the request hides.
         return Err(ApiError::validation(
-            "Triaging an uncatalogued request requires uncatalogued: true with a description (the request has no catalog item)"
+            "Triaging an uncatalogued request requires uncatalogued as a non-empty string description (the request has no catalog item)"
         ));
     }
     if to == "awaiting-approval" {
@@ -4941,6 +4960,13 @@ pub fn delete_request(engine: &Engine, params: &Value) -> Result<Value, ApiError
 /// both ways.
 pub fn create_change_from_request(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let (ctx, row) = load_request_for_write(engine, params, "itsm.request.createChange")?;
+    check_version_generic(&engine.conn, "itsm_requests", &row.id, params, "Request")?;
+    if row.linked_change_id.is_some() {
+        return Err(ApiError::conflict(format!(
+            "Request {} already has a linked change; refusing to replace it",
+            row.number
+        )));
+    }
     if row.lifecycle_state != "in-fulfilment" && row.lifecycle_state != "approved" {
         return Err(ApiError::validation(format!(
             "A change can only be spawned from a request in 'approved' or 'in-fulfilment'; request {} is '{}'",

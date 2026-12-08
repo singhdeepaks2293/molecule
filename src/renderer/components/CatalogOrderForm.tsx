@@ -157,6 +157,16 @@ export function CatalogOrderForm({
     onSubmit: async (values) => {
       // Required-field validation for the catalog-defined form.
       for (const field of item.formFields) {
+        if (
+          field.type === "secret-reference" &&
+          (answers[field.key] ?? "").trim() &&
+          !/^[A-Za-z0-9_.-]{1,128}$/.test((answers[field.key] ?? "").trim())
+        ) {
+          setLocalError(
+            `“${field.label}” must be a secret-reference name only (letters, digits, underscore, dot, hyphen) — never a secret value.`,
+          );
+          return;
+        }
         if (field.required && !(answers[field.key] ?? "").trim()) {
           setLocalError(
             `“${field.label}” is required for ${item.name}.`,

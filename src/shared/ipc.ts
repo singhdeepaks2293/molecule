@@ -1752,8 +1752,8 @@ export interface MoleculeApi {
   listRequests(req: { sessionId: string; lifecycleState?: RequestLifecycleState; requesterId?: string; catalogItemId?: string; uncatalogued?: boolean; id?: string; number?: string }): Promise<ApiResult<ServiceRequest[]>>;
   getRequest(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<ServiceRequest>>;
   createRequest(req: { sessionId: string; title: string; description?: string; requesterId?: string; requestedForId?: string; configurationItemIds?: string[]; dueDate?: string; linkedIncidentId?: string; catalogItemId?: string; catalogItemVersion?: number; requestedFields?: Record<string, unknown> }): Promise<ApiResult<ServiceRequest>>;
-  transitionRequest(req: { sessionId: string; id?: string; number?: string; version: number; toState: RequestLifecycleState; reason?: string; uncatalogued?: boolean }): Promise<ApiResult<ServiceRequest>>;
-  triageRequest(req: { sessionId: string; id?: string; number?: string; version: number; reason?: string; uncatalogued?: boolean }): Promise<ApiResult<ServiceRequest>>;
+  transitionRequest(req: { sessionId: string; id?: string; number?: string; version: number; toState: RequestLifecycleState; reason?: string; uncatalogued?: string }): Promise<ApiResult<ServiceRequest>>;
+  triageRequest(req: { sessionId: string; id?: string; number?: string; version: number; reason?: string; uncatalogued?: string }): Promise<ApiResult<ServiceRequest>>;
   requestRequestApproval(req: { sessionId: string; id?: string; number?: string; version: number }): Promise<ApiResult<ServiceRequest>>;
   decideRequestApproval(req: { sessionId: string; approvalId: string; decision: "approve" | "reject"; reason: string; stepIndex?: number }): Promise<ApiResult<GenericApproval>>;
   startRequestFulfilment(req: { sessionId: string; id?: string; number?: string; version: number }): Promise<ApiResult<ServiceRequest>>;
@@ -1767,7 +1767,7 @@ export interface MoleculeApi {
   listRequestAttachments(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<RequestAttachment[]>>;
   listRequestActivities(req: { sessionId: string; id?: string; number?: string }): Promise<ApiResult<RequestActivity[]>>;
   deleteRequest(req: { sessionId: string; id?: string; number?: string; reason: string }): Promise<ApiResult<{ id: string; number: string; deleted: boolean }>>;
-  createChangeFromRequest(req: { sessionId: string; id?: string; number?: string; version?: number; taskId?: string; title?: string; description?: string; changeType?: ChangeType; riskLevel?: ChangeRiskLevel }): Promise<ApiResult<Change>>;
+  createChangeFromRequest(req: { sessionId: string; id?: string; number?: string; version: number; taskId?: string; title?: string; description?: string; changeType?: ChangeType; riskLevel?: ChangeRiskLevel }): Promise<ApiResult<Change>>;
   listCatalogItems(req: { sessionId: string; category?: string }): Promise<ApiResult<CatalogItem[]>>;
   getCatalogItem(req: { sessionId: string; id: string; version?: number }): Promise<ApiResult<CatalogItem>>;
   listCatalogCategories(req: { sessionId: string }): Promise<ApiResult<CatalogCategoryCount[]>>;
@@ -5291,9 +5291,8 @@ export interface DeactivateChangeTemplateRequest {
  * - Requests have NO generic update method (deliberate); transitions
  *   and the named actions cover it. Requests have NO priority field;
  *   SLA evaluation for requests uses P3 as the documented default.
- * - `triage` takes `uncatalogued` as a STRING description, not a
- *   boolean (a boolean is ignored by the engine's string param
- *   parser — a wart, not a feature).
+ * - `triage` takes `uncatalogued` as a non-empty STRING
+ *   description, not a boolean.
  * - SLA calendars carry a fixed UTC offset plus an explicit
  *   admin-supplied `dstTransitions` list; with transitions the
  *   arithmetic is DST-correct across them, without them the calendar

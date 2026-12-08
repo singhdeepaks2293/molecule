@@ -589,6 +589,41 @@ fn request_to_change_spawns_controlled_change() {
         json!({"sessionId": op, "id": req["id"]}),
     );
     assert_eq!(req["linkedChangeId"], ch["id"]);
+    // Change gate: a second spawn must not replace the linked
+    // change, and the version is required/enforced.
+    let (code, _) = rpc.err(
+        "itsm.request.createChange",
+        json!({"sessionId": op, "id": req["id"], "version": rpc.ver(&req), "changeType": "normal", "riskLevel": "medium"}),
+    );
+    assert_eq!(code, "CONFLICT");
+    let (code, _) = rpc.err(
+        "itsm.request.createChange",
+        json!({"sessionId": op, "id": req["id"], "changeType": "normal", "riskLevel": "medium"}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+}
+
+#[test]
+fn catalog_secret_reference_field_stores_name_only() {
+    let mut rpc = Rpc::new();
+    let (admin, op, _appr, _ro) = rpc.users();
+    rpc.ok(
+        "itsm.catalog.create",
+        json!({"sessionId": admin, "id": "cat-secret-ref", "name": "Secret ref item", "category": "access", "approvalRequired": false, "formFields": [{"key": "credential_ref", "label": "Credential reference", "type": "secret-reference", "required": true}]}),
+    );
+    let req = rpc.ok(
+        "itsm.catalog.order",
+        json!({"sessionId": op, "catalogItemId": "cat-secret-ref", "requestedFields": {"credential_ref": "device-admin-password"}}),
+    );
+    assert_eq!(req["requestedFields"]["credential_ref"], "device-admin-password");
+    // A secret-looking value with spaces/punctuation is refused and
+    // never echoed as a stored answer.
+    let (code, msg) = rpc.err(
+        "itsm.catalog.order",
+        json!({"sessionId": op, "catalogItemId": "cat-secret-ref", "requestedFields": {"credential_ref": "not a reference!"}}),
+    );
+    assert_eq!(code, "VALIDATION_FAILED");
+    assert!(msg.contains("never a secret value"), "unexpected: {msg}");
 }
 
 // ---------------------------------------------------------------------------

@@ -1156,6 +1156,21 @@ test("itsm requests #54 workspace contract", () => {
   assert.match(detail, /Unavailable from the engine:/);
   assert.match(detail, /sections are not empty/);
   assert.ok(detail.includes('<RequestsSecondary title="Requested fields">'));
+  // Requests P0s: typed/secret fields, activity unavailable, change
+  // gate, triage string contract, SLA unevaluated.
+  assert.match(detail, /Secret reference recorded \(name not shown\)/);
+  assert.match(detail, /field type unavailable — not shown/);
+  assert.doesNotMatch(detail, /<dd>\{String\(value\)\}<\/dd>/);
+  assert.match(detail, /Timeline \(unavailable\)/);
+  assert.match(detail, /Activity timeline unavailable/);
+  assert.match(detail, /hasPermission\(PERM_REQUEST_WRITE\) && hasPermission\(PERM_CHANGE_WRITE\)/);
+  assert.match(detail, /already has a linked change/);
+  assert.match(detail, /Uncatalogued request triaged explicitly/);
+  assert.doesNotMatch(detail, /uncatalogued:.*true/);
+  const sla = read("src/renderer/components/SlaStatus.tsx");
+  assert.match(sla, /Unevaluated — no deadline recorded/);
+  assert.match(sla, /Unknown — unevaluated/);
+  assert.match(sla, /not running or on track/);
   const tail = css.slice(css.indexOf("#54 ITSM Requests"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.itsm(?!-)/m);
   assert.match(tail, /\.itsm--scoped\.itsm--requests/);

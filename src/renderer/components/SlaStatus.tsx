@@ -17,14 +17,14 @@ function deadlineBadge(
   dueAt: string | null | undefined,
   breached: boolean,
 ): JSX.Element {
-  const tone = slaDeadlineTone(dueAt, breached);
+  const tone = breached ? slaDeadlineTone(dueAt, breached) : dueAt ? slaDeadlineTone(dueAt, breached) : "warning";
   return (
     <div>
       <dt>{label}</dt>
       <dd>
-        {dueAt ? formatDateTime(dueAt) : "No deadline recorded"}{" "}
+        {dueAt ? formatDateTime(dueAt) : "Unevaluated — no deadline recorded"}{" "}
         <Badge tone={tone}>
-          {breached ? "Breached" : dueAt ? "On track" : "No target"}
+          {breached ? "Breached" : dueAt ? "On track" : "Unevaluated"}
         </Badge>
       </dd>
     </div>
@@ -49,6 +49,7 @@ export function SlaStatusCard({
       : status.resolutionBreached;
   const anyBreach =
     status.responseBreached || status.resolutionBreached || status.fulfilmentBreached;
+  const unevaluated = !status.responseDueAt && !secondDue && !anyBreach;
 
   return (
     <Card title="Service level">
@@ -63,7 +64,13 @@ export function SlaStatusCard({
           <div>
             <dt>SLA clock</dt>
             <dd>
-              {status.paused ? (
+              {unevaluated ? (
+                <>
+                  <Badge tone="warning">Unevaluated</Badge> The engine has
+                  not evaluated this policy for the record yet, so clock
+                  and breach state are unknown — not running or on track.
+                </>
+              ) : status.paused ? (
                 <>
                   <Badge tone="warning">Paused</Badge> Total paused time:{" "}
                   {status.totalPausedMinutes} minutes.
@@ -81,6 +88,8 @@ export function SlaStatusCard({
             <dd>
               {anyBreach ? (
                 <Badge tone="danger">Breached — see SLA history</Badge>
+              ) : unevaluated ? (
+                <Badge tone="warning">Unknown — unevaluated</Badge>
               ) : (
                 <Badge tone="ok">No breach recorded</Badge>
               )}
