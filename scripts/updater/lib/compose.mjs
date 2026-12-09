@@ -13,7 +13,7 @@ import { encryptWithSnapshotKey, decryptWithSnapshotKey } from './keybundle.mjs'
 // full stdout (compose config render) pass a larger explicit cap.
 // Truncation is reported, never silent.
 export const RUN_ARGV_MAX_OUTPUT_BYTES = 1024 * 1024;
-export function runArgv(argv, { cwd = null, env = null, timeoutMs = 180000, input = null, onLine = null,
+export function runArgv(argv, { cwd = null, env = null, timeoutMs = 120000, input = null, onLine = null,
                                 maxOutputBytes = RUN_ARGV_MAX_OUTPUT_BYTES } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(argv[0], argv.slice(1), {
@@ -120,20 +120,19 @@ export class ComposeDriver {
   }
   async version() {
     const r = await this.runner([this.dockerBin, 'compose', 'version', '--short'],
-      { env: this.env(), timeoutMs: 180000 });
+      { env: this.env(), timeoutMs: 30000 });
     return r.stdout.trim();
   }
   async renderConfig() {
     const r = await this.compose(['config'],
-      { timeoutMs: 180000, maxOutputBytes: 8 * 1024 * 1024 });
+      { timeoutMs: 60000, maxOutputBytes: 8 * 1024 * 1024 });
     if (r.stdoutTruncated) {
       throw new Error('compose config render exceeded output cap; refusing truncated snapshot/drift input');
     }
     return r.stdout;
   }
   async stopService(graceSec = 30) {
-    return this.compose(['stop', '-t', String(graceSec), this.service],
-      { timeoutMs: Math.max(180000, (graceSec + 120) * 1000) });
+    return this.compose(['stop', '-t', String(graceSec), this.service], { timeoutMs: (graceSec + 60) * 1000 });
   }
   async upService() {
     // Images are built/verified/tagged by the orchestrator before any

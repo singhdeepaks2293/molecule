@@ -717,6 +717,7 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         // Qapp (#31): ids, versions, hashes, status, codes only —
         // never source, input, or output bodies.
         _ if event_type.starts_with("molecule.qapp.") => QAPP,
+        _ if event_type.starts_with("molecule.assurance.") => QAPP,
         _ if event_type.starts_with("itsm.integration.")
             || event_type.starts_with("itsm.sync.")
             || event_type.starts_with("itsm.webhook.") =>

@@ -108,6 +108,10 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "qapp:author",
     "qapp:run",
     "qapp:admin",
+    "assurance:read",
+    "assurance:author",
+    "assurance:run",
+    "assurance:admin",
 ];
 
 /// Built-in roles: (name, permissions, description).
@@ -152,7 +156,11 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "checks:read",
             "checks:manage",
             "qapp:read",
+            "assurance:read",
             "qapp:run",
+            "assurance:read",
+            "assurance:author",
+            "assurance:run",
         ],
         "Builds and requests network changes; no user/role administration, no self-approval. Writes ITSM incidents (D-01) and changes (Step 3: read/write/execute/verify, NOT approve). Step 4 decision (matrix OPEN-2 option (a) recommendation — needs user confirmation): Operator also writes problems, requests, CIs, and knowledge, and reads the catalog and SLA policies; catalog write and SLA management stay Admin-only. Step 7 decision (needs user confirmation): Operator holds `itsm.sync:manage` (configure/run sync, resolve conflicts) but NOT `integration:admin` (instance/credential administration stays Admin-only).",
     ),

@@ -1045,6 +1045,18 @@ export type MoleculeMethod =
   | "qapp.run.list"
   | "qapp.run.get"
   | "qapp.schema.describe"
+  | "assurance.definition.list"
+  | "assurance.definition.get"
+  | "assurance.definition.create"
+  | "assurance.definition.update"
+  | "assurance.definition.publish"
+  | "assurance.run"
+  | "assurance.run.list"
+  | "assurance.schedule.create"
+  | "assurance.schedule.list"
+  | "assurance.schedule.sweep"
+  | "assurance.definition.export"
+  | "assurance.definition.import"
   | "workflow.definition.list"
   | "workflow.definition.get"
   | "workflow.definition.enable"
@@ -1581,6 +1593,18 @@ export interface MoleculeApi {
   observeInventory(req: { sessionId: string; id: string; observed: Record<string, unknown> }): Promise<ApiResult<InventoryItem>>;
   deleteInventory(req: { sessionId: string; id: string }): Promise<ApiResult<{ deleted: boolean }>>;
   listQapps(req: { sessionId: string }): Promise<ApiResult<{ items: QappDefinition[]; total: number }>>;
+  listAssurance(req: any): Promise<ApiResult<any>>;
+  getAssurance(req: any): Promise<ApiResult<any>>;
+  createAssurance(req: any): Promise<ApiResult<any>>;
+  updateAssurance(req: any): Promise<ApiResult<any>>;
+  publishAssurance(req: any): Promise<ApiResult<any>>;
+  runAssurance(req: any): Promise<ApiResult<any>>;
+  listAssuranceRuns(req: any): Promise<ApiResult<any>>;
+  createAssuranceSchedule(req: any): Promise<ApiResult<any>>;
+  listAssuranceSchedules(req: any): Promise<ApiResult<any>>;
+  sweepAssuranceSchedules(req: any): Promise<ApiResult<any>>;
+  exportAssurance(req: any): Promise<ApiResult<any>>;
+  importAssurance(req: any): Promise<ApiResult<any>>;
   getQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: { sessionId: string } & QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { sessionId: string; id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;

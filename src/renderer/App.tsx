@@ -53,6 +53,7 @@ import { CatalogItemDetailPage } from "./pages/CatalogItemDetail";
 import { CmdbPage } from "./pages/Cmdb";
 import { InventoryPage } from "./pages/Inventory";
 import { QappsPage } from "./pages/Qapps";
+import { IntentChecksPage } from "./pages/IntentChecks";
 import { CiDetailPage } from "./pages/CiDetail";
 import { KnowledgePage } from "./pages/Knowledge";
 import { KnowledgeDetailPage } from "./pages/KnowledgeDetail";
@@ -133,6 +134,9 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/cmdb": () => <CmdbPage />,
   "/app/inventory": () => <InventoryPage />,
   "/app/scripts": () => <QappsPage />,
+  "/app/checks/pre": () => <IntentChecksPage phase="pre" />,
+  "/app/checks/post": () => <IntentChecksPage phase="post" />,
+  "/app/studio/checks": () => <IntentChecksPage phase="any" />,
   // Legacy route (pre-rename): redirect to Scripts.
   "/app/qapps": () => <LegacyQappsRedirect />,
   "/app/knowledge": () => <KnowledgePage />,

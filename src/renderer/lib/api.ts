@@ -721,6 +721,18 @@ export interface RendererApi {
   observeInventory(req: { id: string; observed: Record<string, unknown> }): Promise<ApiResult<InventoryItem>>;
   deleteInventory(id: string): Promise<ApiResult<{ deleted: boolean }>>;
   listQapps(): Promise<ApiResult<{ items: QappDefinition[]; total: number }>>;
+  listAssurance(req?: any): Promise<ApiResult<any>>;
+  getAssurance(req?: any): Promise<ApiResult<any>>;
+  createAssurance(req?: any): Promise<ApiResult<any>>;
+  updateAssurance(req?: any): Promise<ApiResult<any>>;
+  publishAssurance(req?: any): Promise<ApiResult<any>>;
+  runAssurance(req?: any): Promise<ApiResult<any>>;
+  listAssuranceRuns(req?: any): Promise<ApiResult<any>>;
+  createAssuranceSchedule(req?: any): Promise<ApiResult<any>>;
+  listAssuranceSchedules(req?: any): Promise<ApiResult<any>>;
+  sweepAssuranceSchedules(req?: any): Promise<ApiResult<any>>;
+  exportAssurance(req?: any): Promise<ApiResult<any>>;
+  importAssurance(req?: any): Promise<ApiResult<any>>;
   getQapp(id: string): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
@@ -3067,6 +3079,18 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     observeInventory: (req) => authed<InventoryItem>(null as unknown as InventoryItem, async (s) => { const res = await bridge!.observeInventory({ sessionId: s, ...req }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     deleteInventory: (id) => authed<{ deleted: boolean }>({ deleted: false }, async (s) => { const res = await bridge!.deleteInventory({ sessionId: s, id }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listQapps: () => authed<{ items: QappDefinition[]; total: number }>({ items: [], total: 0 }, async (s) => { const res = await bridge!.listQapps({ sessionId: s }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    listAssurance: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listAssurance({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    getAssurance: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).getAssurance({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    createAssurance: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).createAssurance({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    updateAssurance: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).updateAssurance({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    publishAssurance: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).publishAssurance({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    runAssurance: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).runAssurance({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    listAssuranceRuns: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listAssuranceRuns({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    createAssuranceSchedule: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).createAssuranceSchedule({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    listAssuranceSchedules: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listAssuranceSchedules({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sweepAssuranceSchedules: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sweepAssuranceSchedules({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    exportAssurance: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).exportAssurance({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    importAssurance: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).importAssurance({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     getQapp: (id) => authed<QappDefinitionDetail>(null as unknown as QappDefinitionDetail, async (s) => { const res = await bridge!.getQapp({ sessionId: s, id }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     createQapp: (req) => authed<QappDefinitionDetail>(null as unknown as QappDefinitionDetail, async (s) => { const res = await bridge!.createQapp({ sessionId: s, ...req }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     updateQapp: (req) => authed<QappDefinitionDetail>(null as unknown as QappDefinitionDetail, async (s) => { const res = await bridge!.updateQapp({ sessionId: s, ...req }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

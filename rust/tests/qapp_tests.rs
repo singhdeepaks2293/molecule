@@ -499,7 +499,7 @@ fn qapp_workflow_action() {
     assert_eq!(wf_run["workflowStepKey"], "q");
     // Catalogue v6: qapp.run present, simulation unsupported.
     let catalog = rpc.ok("workflow.catalog.get", json!({"sessionId": admin}));
-    assert_eq!(catalog["catalogueVersion"], 6);
+    assert_eq!(catalog["catalogueVersion"], 7);
     let action = catalog["actions"].as_array().unwrap().iter()
         .find(|a| a["type"] == "qapp.run")
         .expect("qapp.run in catalogue");

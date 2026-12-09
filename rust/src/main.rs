@@ -8,6 +8,7 @@
 //! is the NDJSON channel and must never carry log lines, and no log line
 //! ever contains a secret, token, password, TOTP code, or recovery code.
 
+mod assurance;
 mod checks;
 mod crypto;
 mod docker_gate;

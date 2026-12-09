@@ -88,6 +88,14 @@ const NAV_SECTIONS: NavSection[] = [
     ],
   },
   {
+    title: "Checks",
+    items: [
+      { path: "/app/checks/pre", label: "Pre-checks", icon: "checkCircle", permission: "assurance:read" },
+      { path: "/app/checks/post", label: "Post-checks", icon: "checkShield", permission: "assurance:read" },
+      { path: "/app/checks", label: "Check Packs", icon: "list", permission: "checks:read" },
+    ],
+  },
+  {
     title: "Inventory",
     items: [{ path: "/app/inventory", label: "Inventory", icon: "database", permission: "itsm.cmdb:read" }],
   },

@@ -162,6 +162,7 @@ pub const WORKFLOW_PERMISSIONS: &[&str] = &[
     // NOT qapp:author/qapp:admin — a workflow can never author,
     // publish, deprecate, or apply a Qapp (NEVER list below).
     "qapp:run",
+    "assurance:run",
 ];
 
 /// Default step lease: a step that holds its lease longer than this
@@ -282,6 +283,8 @@ pub const SUPPORTED_ACTION_TYPES: &[&str] = &[
     // Qapp (#31): pinned published version, sandboxed
     // propose-only analysis; simulation never executes Python.
     "qapp.run",
+    // #82 assurance: intent check gate pre/post.
+    "check.run",
 ];
 
 /// Verify-loop check-run step action types (D-V3/U4).
@@ -330,6 +333,8 @@ pub const NEVER_ACTION_TYPES: &[&str] = &[
     "qapp.definition.publish",
     "qapp.definition.deprecate",
     "qapp.apply",
+    "assurance.definition.create",
+    "assurance.definition.publish",
 ];
 
 /// True when the action type is a Step 14 action type.
@@ -1226,6 +1231,25 @@ fn validate_step(
                     "Workflow step '{key}' (qapp.run) 'input' must be a JSON object"
                 )));
             }
+        }
+    }
+    if action_type == "check.run" {
+        if crate::qapp::contains_secret_ref(&params) {
+            return Err(ApiError::denied(format!("Workflow step '{key}' (check.run) contains $secretRef, refused")));
+        }
+        for k in params.as_object().map(|o| o.keys().collect::<Vec<_>>()).unwrap_or_default() {
+            if !matches!(k.as_str(), "checkId" | "version" | "target" | "baseline" | "phase") {
+                return Err(ApiError::validation(format!("Workflow step '{key}' (check.run) param '{k}' not allowed (checkId/version/target/baseline/phase)")));
+            }
+        }
+        match params.get("checkId") {
+            Some(Value::String(v)) if !v.trim().is_empty() => {}
+            _ => return Err(ApiError::validation(format!("Workflow step '{key}' (check.run) needs checkId"))),
+        }
+        match params.get("version") {
+            Some(Value::Number(n)) if n.as_i64().is_some_and(|v| v >= 1) => {}
+            Some(Value::String(v)) if is_param_reference(v) => {}
+            _ => return Err(ApiError::validation(format!("Workflow step '{key}' (check.run) needs pinned version"))),
         }
     }
     Ok(TreeNode {
@@ -3906,6 +3930,23 @@ fn execute_step_action(
     let state: Value = serde_json::from_str(&instance.state_json).unwrap_or(json!({}));
     let trigger = state.get("triggerEvent").cloned().unwrap_or(json!({}));
     match step.action_type.as_str() {
+        "check.run" => {
+            if !workflow_can(crate::assurance::PERM_RUN) {
+                return StepOutcome::Failed { error_code: "PERMISSION_DENIED".to_string(), message: "system:workflow does not hold assurance:run".to_string(), retryable: false };
+            }
+            let check_id = params.get("checkId").and_then(|v| v.as_str()).unwrap_or("");
+            let version = params.get("version").and_then(|v| v.as_i64());
+            let actor = workflow_session_ctx();
+            match crate::assurance::run_check(engine, check_id, version, params.get("target"), params.get("baseline"),
+                &crate::assurance::RunRequest { actor: &actor, origin: "workflow", published_only: true }) {
+                Ok(run) if run["verdict"].as_str() == Some("pass") => StepOutcome::Completed { detail: run.to_string() },
+                Ok(run) => StepOutcome::Failed {
+                    error_code: if run["verdict"].as_str() == Some("unknown") { "CHECK_UNKNOWN".to_string() } else { "CHECK_FAILED".to_string() },
+                    message: format!("intent check verdict {} (unknown blocks gate, never passes): {}", run["verdict"], run["results"]),
+                    retryable: false },
+                Err(e) => failed_from_api(e),
+            }
+        }
         "qapp.run" => {
             if !workflow_can(crate::qapp::PERM_QAPP_RUN) {
                 return StepOutcome::Failed { error_code: "PERMISSION_DENIED".to_string(), message: "system:workflow does not hold qapp:run".to_string(), retryable: false };
@@ -12552,10 +12593,10 @@ mod tests {
             "workflow.catalog.get",
             json!({"sessionId": "tok-alice-admin"}),
         );
-        assert_eq!(out["format"], json!("molecule-catalogue/6"));
-        assert_eq!(out["catalogueVersion"], json!(6));
-        assert_eq!(out["actions"].as_array().unwrap().len(), 19);
-        assert_eq!(out["neverList"].as_array().unwrap().len(), 24);
+        assert_eq!(out["format"], json!("molecule-catalogue/7"));
+        assert_eq!(out["catalogueVersion"], json!(7));
+        assert_eq!(out["actions"].as_array().unwrap().len(), 20);
+        assert_eq!(out["neverList"].as_array().unwrap().len(), 26);
         assert_eq!(out["expressionOperators"].as_array().unwrap().len(), 18);
         assert_eq!(
             out["relayCapabilities"],
@@ -12602,7 +12643,7 @@ mod tests {
         assert_eq!(out["format"], json!("molecule-flow/1"));
         // New canonical saves pin the current catalogue (v4 after
         // the verify loop, migration v30).
-        assert_eq!(out["catalogueVersion"], json!(6));
+        assert_eq!(out["catalogueVersion"], json!(7));
         assert_eq!(out["description"], json!("Phase 1 test definition"));
         assert_eq!(out["authoredBy"], json!("alice-admin"));
         assert_eq!(out["steps"][0]["actionVersion"], json!("1.0.0"));
@@ -15426,8 +15467,8 @@ mod tests {
         );
         // Current catalogue is v4 (verify loop); the v3 operator
         // set is carried forward unchanged.
-        assert_eq!(out["format"], json!("molecule-catalogue/6"));
-        assert_eq!(out["catalogueVersion"], json!(6));
+        assert_eq!(out["format"], json!("molecule-catalogue/7"));
+        assert_eq!(out["catalogueVersion"], json!(7));
         let ops = out["expressionOperators"].as_array().unwrap();
         assert_eq!(ops.len(), 18);
         for sym in [

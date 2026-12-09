@@ -31,13 +31,6 @@ export const CONTAINER_CREATE_TIMEOUT_MS = 180000;
 // never treated as failure when reality shows the target state.
 export const CONTAINER_LIFECYCLE_TIMEOUT_MS = 180000;
 
-// Generic API calls (inspect/list/tag/delete/prune/logs) stall the
-// same way under a busy daemon (#80 audit: every remaining 30s
-// budget in the update path was a live failure waiting to happen).
-// Polling callers cap each attempt by their remaining deadline so
-// a long generic budget can never overshoot a health deadline.
-export const DOCKER_API_TIMEOUT_MS = 180000;
-
 export const FORBIDDEN_ONEOFF_MOUNTS = [
   '/var/run/docker.sock', '/keys', '/journal', '/control', '/build', '/rpc',
 ];
@@ -117,7 +110,7 @@ export function demuxDockerLogs(buf) {
 }
 
 export class DockerClient {
-  constructor({ socketPath = '/var/run/docker.sock', timeoutMs = DOCKER_API_TIMEOUT_MS, transport = null,
+  constructor({ socketPath = '/var/run/docker.sock', timeoutMs = 30000, transport = null,
                 lifecycleVerifyMs = 60000, lifecyclePollMs = 2000,
                 sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
     this.socketPath = socketPath;
@@ -194,12 +187,12 @@ export class DockerClient {
   info() { return this.request('GET', '/info'); }
   systemDf() { return this.request('GET', '/system/df'); } // usage metadata only, never free space
 
-  async inspectImage(ref, { timeoutMs = this.timeoutMs } = {}) {
-    try { return await this.request('GET', `/images/${encodeURIComponent(ref)}/json`, null, { timeoutMs }); }
+  async inspectImage(ref) {
+    try { return await this.request('GET', `/images/${encodeURIComponent(ref)}/json`); }
     catch (e) { if (e.status === 404) return null; throw e; }
   }
-  async imageIdOf(ref, opts = {}) {
-    const img = await this.inspectImage(ref, opts);
+  async imageIdOf(ref) {
+    const img = await this.inspectImage(ref);
     return img ? img.Id : null;
   }
   // Tag -> exact ID verification (D5): a moved tag is drift.
@@ -210,29 +203,11 @@ export class DockerClient {
     }
     return id;
   }
-  // Tag/delete are idempotent: a timeout may mean the daemon
-  // applied it and the response was lost. Verify reality before
-  // failing (tag resolves to exact ID / image gone).
-  async tagImage(id, repo, tag) {
-    try {
-      return await this.request('POST', `/images/${encodeURIComponent(id)}/tag?repo=${encodeURIComponent(repo)}&tag=${encodeURIComponent(tag)}`);
-    } catch (e) {
-      if (!(e.timeout || /timed out/i.test(e.message || ''))) throw e;
-      const resolved = await this.imageIdOf(`${repo}:${tag}`).catch(() => null);
-      if (resolved === id) return null;
-      throw e;
-    }
+  tagImage(id, repo, tag) {
+    return this.request('POST', `/images/${encodeURIComponent(id)}/tag?repo=${encodeURIComponent(repo)}&tag=${encodeURIComponent(tag)}`);
   }
-  async deleteImage(id) { // exact ID only, never by tag/broad membership
-    try {
-      return await this.request('DELETE', `/images/${encodeURIComponent(id)}?force=false&noprune=false`);
-    } catch (e) {
-      if (e.status === 404) return null; // already gone: idempotent
-      if (!(e.timeout || /timed out/i.test(e.message || ''))) throw e;
-      const img = await this.inspectImage(id).catch(() => undefined);
-      if (img === null) return null;
-      throw e;
-    }
+  deleteImage(id) { // exact ID only, never by tag/broad membership
+    return this.request('DELETE', `/images/${encodeURIComponent(id)}?force=false&noprune=false`);
   }
   // Build-cache prune only (POST /build/prune, `docker builder
   // prune`): removes builder cache records, never tagged images,
@@ -241,13 +216,10 @@ export class DockerClient {
   // the candidate build just wrote cannot fail its own update
   // (live #35: build consumed ~4G cache, post-build free 1.08G).
   pruneBuildCache() {
-    // Cache prune on a busy daemon can run minutes; 5m budget.
-    return this.request('POST', '/build/prune?all=true', null, { timeoutMs: 300000 });
+    return this.request('POST', '/build/prune?all=true');
   }
 
-  inspectContainer(id, { timeoutMs = this.timeoutMs } = {}) {
-    return this.request('GET', `/containers/${encodeURIComponent(id)}/json`, null, { timeoutMs });
-  }
+  inspectContainer(id) { return this.request('GET', `/containers/${encodeURIComponent(id)}/json`); }
 
   // Lifecycle mutation with timeout reconciliation: run the call
   // with the lifecycle timeout; on timeout (or 409, e.g. removal
@@ -281,23 +253,22 @@ export class DockerClient {
   createContainer(name, spec, { timeoutMs = CONTAINER_CREATE_TIMEOUT_MS } = {}) {
     return this.request('POST', `/containers/create?name=${encodeURIComponent(name)}`, spec, { timeoutMs });
   }
-  listImages({ dangling = false, timeoutMs = this.timeoutMs } = {}) {
+  listImages({ dangling = false } = {}) {
     const q = dangling ? `?filters=${encodeURIComponent(JSON.stringify({ dangling: ['true'] }))}` : '';
-    return this.request('GET', `/images/json${q}`, null, { timeoutMs });
+    return this.request('GET', `/images/json${q}`);
   }
-  listContainers({ all = true, filters = null, timeoutMs = this.timeoutMs } = {}) {
+  listContainers({ all = true, filters = null } = {}) {
     const q = new URLSearchParams({ all: String(all) });
     if (filters) q.set('filters', JSON.stringify(filters));
-    return this.request('GET', `/containers/json?${q}`, null, { timeoutMs });
+    return this.request('GET', `/containers/json?${q}`);
   }
-  async findAppContainer(projectName, service = 'molecule-web', { timeoutMs = this.timeoutMs } = {}) {
+  async findAppContainer(projectName, service = 'molecule-web') {
     const list = await this.listContainers({
       filters: { label: [`com.docker.compose.project=${projectName}`, `com.docker.compose.service=${service}`] },
-      timeoutMs,
     });
     if (!list || list.length === 0) return null;
     if (list.length > 1) throw new DockerError(`multiple app containers for ${projectName}/${service}`);
-    return this.inspectContainer(list[0].Id, { timeoutMs });
+    return this.inspectContainer(list[0].Id);
   }
   // Assert no other running container mounts the data volume RW.
   // Inspect each container (list Mounts can be truncated); an
@@ -355,7 +326,7 @@ export class DockerClient {
           ? reject(new DockerError(`Docker API GET ${apiPath} -> ${res.statusCode}`, res.statusCode))
           : resolve(Buffer.concat(chunks))));
       });
-      req.on('timeout', () => req.destroy(new DockerError(`Docker API GET ${apiPath} timed out after ${this.timeoutMs}ms`, null, { timeout: true })));
+      req.on('timeout', () => req.destroy(new DockerError(`Docker API GET ${apiPath} timed out`)));
       req.on('error', reject);
       req.end();
     });

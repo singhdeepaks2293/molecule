@@ -37,7 +37,7 @@ function sqliteSchemaVersion(file) {
   const uri = `file:${file.split('/').map(encodeURIComponent).join('/')}?mode=ro`;
   const r = spawnSync('sqlite3', ['-readonly', uri,
     'SELECT COALESCE(MAX(version),0) FROM schema_migrations;'],
-    { encoding: 'utf8', timeout: 120000 });
+    { encoding: 'utf8', timeout: 30000 });
   if (r.status !== 0) throw new Error(`schema read failed on ${file}: ${r.stdout} ${r.stderr}`);
   return Number(r.stdout.trim());
 }

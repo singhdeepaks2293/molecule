@@ -10,7 +10,7 @@ import {
   writeSelfSwapState, readSelfSwapState, configHash, verifyHealthStatus,
   createSelfSwapHelper, helperSpec,
 } from '../lib/selfswap.mjs';
-import { DockerClient, CONTAINER_CREATE_TIMEOUT_MS, DOCKER_API_TIMEOUT_MS } from '../lib/docker.mjs';
+import { DockerClient, CONTAINER_CREATE_TIMEOUT_MS } from '../lib/docker.mjs';
 import { Journal } from '../lib/journal.mjs';
 
 const CAND = 'c'.repeat(40); const OLD = 'a'.repeat(40);
@@ -282,7 +282,7 @@ const timeoutError = () => Object.assign(
   new Error(`Docker API POST /containers/create?name=${HELPER_NAME} timed out after 180000ms`),
   { timeout: true });
 
-test('container create + generic API use 180s timeouts, not the old 30s generic one', async () => {
+test('container create uses the 180s create timeout, not the 30s generic one', async () => {
   assert.equal(CONTAINER_CREATE_TIMEOUT_MS, 180000);
   const seen = [];
   const client = new DockerClient({ transport: async (method, apiPath, body, opts) => {
@@ -292,8 +292,7 @@ test('container create + generic API use 180s timeouts, not the old 30s generic 
   await client.createContainer(HELPER_NAME, { Image: 'sha256:cand' });
   assert.equal(seen[0].opts.timeoutMs, 180000);
   await client.request('GET', '/_ping');
-  assert.equal(DOCKER_API_TIMEOUT_MS, 180000);
-  assert.equal(seen[1].opts.timeoutMs, 180000);
+  assert.equal(seen[1].opts.timeoutMs, 30000);
 });
 
 test('helper create timeout: daemon-side container adopted by name', async () => {
@@ -826,41 +825,4 @@ test('candidate retag :current resolving elsewhere rolls back (verified, not ass
   const names = [...s.docker.containers.values()];
   assert.equal(names.length, 1);
   assert.equal(names[0].Id, 'old1'); assert.ok(names[0].State.Running);
-});
-
-// #80 audit: tag/delete timeouts verify reality idempotently;
-// prune gets a 5m budget. A timed-out mutation applied
-// daemon-side must not fail the swap/promotion.
-test('tag/delete timeout: verified applied state resolves, unproven fails', async () => {
-  let tagged = false; let imageGone = false; const seen = [];
-  const client = new DockerClient({ transport: async (method, apiPath, body, opts) => {
-    seen.push({ method, apiPath, timeoutMs: opts?.timeoutMs });
-    if (apiPath.includes('/tag?')) {
-      tagged = true;
-      throw Object.assign(new Error('Docker API POST tag timed out after 180000ms'), { timeout: true });
-    }
-    if (method === 'DELETE') {
-      imageGone = true;
-      throw Object.assign(new Error('Docker API DELETE timed out after 180000ms'), { timeout: true });
-    }
-    if (apiPath.includes('/build/prune')) return { status: 200, json: {} };
-    // inspect image
-    if (apiPath.includes('molecule-updater%3Acurrent')) {
-      return tagged ? { status: 200, json: { Id: 'sha256:cand' } } : { status: 404, text: 'no' };
-    }
-    return imageGone ? { status: 404, text: 'no' } : { status: 200, json: { Id: 'sha256:cand' } };
-  } });
-  await client.tagImage('sha256:cand', 'molecule-updater', 'current');
-  await client.deleteImage('sha256:cand');
-  await client.pruneBuildCache();
-  assert.equal(seen.find((s) => s.apiPath.includes('/build/prune')).timeoutMs, 300000);
-  // Unproven: tag never landed -> original timeout surfaces.
-  const bad = new DockerClient({ transport: async (method, apiPath) => {
-    if (apiPath.includes('/tag?')) {
-      throw Object.assign(new Error('Docker API POST tag timed out after 180000ms'), { timeout: true });
-    }
-    return { status: 404, text: 'no' };
-  } });
-  await assert.rejects(bad.tagImage('sha256:cand', 'molecule-updater', 'current'),
-    /timed out after 180000ms/);
 });

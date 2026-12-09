@@ -588,7 +588,7 @@ mod tests {
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
-        assert_eq!(registry.len(), 439, "registry must hold 439 types");
+        assert_eq!(registry.len(), 440, "registry must hold 440 types");
 
         let by_event: std::collections::HashMap<&str, &serde_json::Value> = catalogue
             .iter()

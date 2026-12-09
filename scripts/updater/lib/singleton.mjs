@@ -41,7 +41,7 @@ export async function acquireSingletonLock(dir, { pythonBin = 'python3', spawnFn
   child.stdout.on('data', (c) => { out += c; });
   child.stderr.on('data', (c) => { err += c; });
   const verdict = await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('singleton lock holder timed out')), 60000);
+    const timer = setTimeout(() => reject(new Error('singleton lock holder timed out')), 10000);
     child.stdout.on('data', () => {
       if (out.includes('acquired')) { clearTimeout(timer); resolve('acquired'); }
       if (out.includes('locked')) { clearTimeout(timer); resolve('locked'); }

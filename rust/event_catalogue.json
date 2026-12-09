@@ -49276,5 +49276,21 @@
       "workflow-trigger"
     ],
     "emission_status": "emitted"
+  },
+  {
+    "event": "molecule.assurance.run_completed",
+    "owner": "Assurance",
+    "aggregate": "assurance",
+    "topic": "molecule.assurance.events.v1",
+    "partition_key": "definition_id",
+    "schema_id": "molecule.assurance.run_completed/v1",
+    "trigger": "An intent check run completed with a verdict.",
+    "payload_allowlist": ["definitionId", "version", "status", "runId", "errorCode", "origin"],
+    "classification": "internal",
+    "retention_class": "90-day approval/security (RECOMMENDATION — not approved policy)",
+    "local_only": false,
+    "exportable": true,
+    "consumer_use_cases": ["audit", "workflow-trigger"],
+    "emission_status": "emitted"
   }
 ]

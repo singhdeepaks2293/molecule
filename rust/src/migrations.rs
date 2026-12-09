@@ -6401,6 +6401,33 @@ INSERT INTO workflow_catalogue(version, catalogue_json, created_at) SELECT 6, js
 FROM workflow_catalogue WHERE version = (SELECT MAX(version) FROM workflow_catalogue);
 "#;
 
+/// #82 T2/T3 assurance: intent check definitions/versions/runs/
+/// schedules, assurance permissions/events, catalogue v7 check.run.
+pub const MIGRATION_V35_SQL: &str = r#"
+CREATE TABLE assurance_definitions(id TEXT PRIMARY KEY,slug TEXT NOT NULL UNIQUE,name TEXT NOT NULL,intent TEXT NOT NULL DEFAULT '',owner TEXT NOT NULL,lifecycle TEXT NOT NULL DEFAULT 'draft' CHECK(lifecycle IN ('draft','published','deprecated')),current_version INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+CREATE TABLE assurance_versions(definition_id TEXT NOT NULL REFERENCES assurance_definitions(id),version INTEGER NOT NULL,spec_json TEXT NOT NULL,author TEXT NOT NULL,published_at TEXT,created_at TEXT NOT NULL,PRIMARY KEY(definition_id,version));
+CREATE TABLE assurance_runs(id TEXT PRIMARY KEY,definition_id TEXT NOT NULL REFERENCES assurance_definitions(id),version INTEGER NOT NULL,verdict TEXT NOT NULL CHECK(verdict IN ('pass','fail','unknown')),origin TEXT NOT NULL,actor TEXT NOT NULL,results_json TEXT NOT NULL,dependencies_json TEXT NOT NULL DEFAULT '[]',started_at TEXT NOT NULL,finished_at TEXT NOT NULL,alert INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX idx_assurance_runs_definition ON assurance_runs(definition_id,started_at);
+CREATE TABLE assurance_schedules(id TEXT PRIMARY KEY,definition_id TEXT NOT NULL REFERENCES assurance_definitions(id),version INTEGER NOT NULL,interval_seconds INTEGER NOT NULL,next_due_at TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,maintenance_until TEXT,alert_on_fail INTEGER NOT NULL DEFAULT 1,last_run_id TEXT,created_by TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+CREATE INDEX idx_assurance_schedules_due ON assurance_schedules(enabled,next_due_at);
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Admin','assurance:read');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Admin','assurance:author');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Admin','assurance:run');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Admin','assurance:admin');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Network Engineer-Operator','assurance:read');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Network Engineer-Operator','assurance:author');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Network Engineer-Operator','assurance:run');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Read-Only','assurance:read');
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('molecule.assurance.run_completed',1,'molecule.assurance.run_completed/v1','assurance #82','2026-12-10T00:00:00Z',NULL);
+INSERT INTO workflow_catalogue(version,catalogue_json,created_at) SELECT 7, json_set(json_insert(catalogue_json,
+  '$.actions[#]', json('{"category":"assurance","description":"Run pinned published intent check as pre/post gate (#82). Verdict pass completes; fail/unknown fails step, unknown never passes.","displayName":"Run Intent Check","idempotencySupport":"none","inputSchema":{"type":"object","required":["checkId","version"],"additionalProperties":false,"properties":{"checkId":{"type":"string"},"version":{"type":"integer"},"target":{"type":"object"},"baseline":{},"phase":{"type":"string"}}},"outputSchema":{"type":"object","additionalProperties":true,"properties":{}},"reconciliationSupport":"none","requiredPermissions":["assurance:run"],"requiresDelegation":false,"simulation":{"note":"Simulation does not observe devices; check.run not simulated.","supported":false},"supportNote":null,"supported":true,"type":"check.run","version":"1.0.0","versions":["1.0.0"]}'),
+  '$.neverList[#]', json('{"type":"assurance.definition.create","reason":"Workflow must never author check definitions."}'),
+  '$.neverList[#]', json('{"type":"assurance.definition.publish","reason":"Workflow must never publish check definitions."}'),
+  '$.notes[#]', 'Assurance (#82): check.run intent gate, unknown blocks.'),
+  '$.catalogueVersion',7,'$.format','molecule-catalogue/7'),'2026-12-10T00:00:00Z'
+FROM workflow_catalogue WHERE version=(SELECT MAX(version) FROM workflow_catalogue);
+"#;
+
 pub static MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -6566,6 +6593,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 34,
         description: "Qapp v1 (#31): versioned definitions, immutable published versions, run records, qapp permissions/events, catalogue v6 qapp.run (propose-only, simulation never executes)",
         sql: MIGRATION_V34_SQL,
+    },
+    Migration {
+        version: 35,
+        description: "Assurance #82: intent check definitions/versions/runs/schedules, assurance permissions/events, catalogue v7 check.run gate",
+        sql: MIGRATION_V35_SQL,
     },
 ];
 
@@ -6977,13 +7009,13 @@ mod tests {
         // the 3 nullable envelope columns (no backfill, no NOT NULL).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&34));
-        assert_eq!(latest_version(), 34);
+        assert_eq!(applied.last(), Some(&35));
+        assert_eq!(latest_version(), 35);
         let registry: i64 = conn
             .query_row("SELECT COUNT(*) FROM event_schemas", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            registry, 439,
+            registry, 440,
             "168 baseline + 181 expansion + 58 relay (v18) + 16 checks (v19) + 1 rotation (v20) + 5 Phase 2 (v25) + 1 unblock registration (v26)"
         );
         for col in ["trace_id", "idempotency_key", "data_classification"] {
@@ -7074,8 +7106,8 @@ mod tests {
         // molecule.relay.credential_rotated is registered at v1.
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&34));
-        assert_eq!(latest_version(), 34);
+        assert_eq!(applied.last(), Some(&35));
+        assert_eq!(latest_version(), 35);
         for (table, col) in [
             ("device_credentials", "superseded_by"),
             ("device_credentials", "revoked_at"),
@@ -7247,7 +7279,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]
+            vec![16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
         );
         let status: String = conn
             .query_row("SELECT status FROM users WHERE username = 'op1'", [], |r| {
@@ -7259,7 +7291,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
     }
@@ -7286,7 +7318,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]
+            vec![15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
         );
         let (flag, status): (i64, String) = conn
             .query_row(
@@ -7310,7 +7342,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
     }
@@ -7323,17 +7355,17 @@ mod tests {
             applied,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
-        assert_eq!(latest_version(), 34);
+        assert_eq!(latest_version(), 35);
         for t in [
             "users",
             "roles",
@@ -7562,14 +7594,14 @@ mod tests {
         // (append-only by version).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&34));
-        assert_eq!(latest_version(), 34);
+        assert_eq!(applied.last(), Some(&35));
+        assert_eq!(latest_version(), 35);
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM workflow_catalogue", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            n, 6,
-            "catalogue v1-v6 seeded (v6 by migration v34, qapp #31)"
+            n, 7,
+            "catalogue v1-v7 seeded (v7 by migration v35, assurance #82)"
         );
         let (version, raw, created_at): (i64, String, String) = conn
             .query_row(
@@ -7654,7 +7686,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 applied on top"
         );
         // Data intact.
@@ -7710,14 +7742,14 @@ mod tests {
             applied,
             vec![
                 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25,
-                26, 27, 28, 29, 30, 31, 32, 33, 34
+                26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         let title: String = conn
@@ -7750,14 +7782,14 @@ mod tests {
             applied,
             vec![
                 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26,
-                27, 28, 29, 30, 31, 32, 33, 34
+                27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         let title: String = conn
@@ -7798,14 +7830,14 @@ mod tests {
             applied,
             vec![
                 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27,
-                28, 29, 30, 31, 32, 33, 34
+                28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
@@ -7861,14 +7893,14 @@ mod tests {
             applied,
             vec![
                 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28,
-                29, 30, 31, 32, 33, 34
+                29, 30, 31, 32, 33, 34, 35
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         let title: String = conn
@@ -7923,14 +7955,14 @@ mod tests {
             applied,
             vec![
                 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28,
-                29, 30, 31, 32, 33, 34
+                29, 30, 31, 32, 33, 34, 35
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         let (schema_id, source, workspace, seq, payload): (
@@ -7970,7 +8002,7 @@ mod tests {
         // + 58 Relay additions in v18 + 16 Checks additions in v19
         // + 1 rotation addition in v20 + 5 Phase 2 additions in v25
         // + 1 unblock registration in v26.
-        assert_eq!(registry, 439);
+        assert_eq!(registry, 440);
         let rules: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM eca_rules WHERE enabled = 1",
@@ -8020,14 +8052,14 @@ mod tests {
             applied,
             vec![
                 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29,
-                30, 31, 32, 33, 34
+                30, 31, 32, 33, 34, 35
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         for t in [
@@ -8146,13 +8178,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]
+            vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         for t in [
@@ -8252,13 +8284,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]
+            vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         for key in [
@@ -8353,13 +8385,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]
+            vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         // Seeded Step 8 data survives the upgrade untouched.
@@ -8503,7 +8535,7 @@ mod tests {
         assert_eq!(
             applied,
             (1..=22)
-                .chain([24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34])
+                .chain([24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35])
                 .collect::<Vec<u32>>()
         );
         let providers: i64 = conn
@@ -8584,7 +8616,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
     }
@@ -8595,8 +8627,8 @@ mod tests {
         // verified against the v24 rows (catalogue v1 pinned explicitly).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&34));
-        assert_eq!(latest_version(), 34);
+        assert_eq!(applied.last(), Some(&35));
+        assert_eq!(latest_version(), 35);
         // workflow_definitions gains schema_version (NOT NULL,
         // DEFAULT 0): historical rows keep 0 (legacy).
         let sv: i64 = conn
@@ -8644,7 +8676,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34],
+            vec![24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35],
             "only v24, v25, v26, v27 and v28 apply on top of v22"
         );
         let n: i64 = conn
@@ -8664,7 +8696,7 @@ mod tests {
         let cat: i64 = conn
             .query_row("SELECT COUNT(*) FROM workflow_catalogue", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(cat, 6, "catalogue v1-v6 seeded by the upgrade");
+        assert_eq!(cat, 7, "catalogue v1-v6 seeded by the upgrade");
     }
 
     #[test]
@@ -8717,12 +8749,12 @@ mod tests {
             "unexpected error: {msg}"
         );
         // Clean abort: no record for v23, no partial objects, v1-v22 and v24-v28 untouched.
-        // (The failed v23 is NOT recorded: applied stays [1..22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34].)
+        // (The failed v23 is NOT recorded: applied stays [1..22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35].)
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
@@ -8750,7 +8782,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
     }
@@ -8787,7 +8819,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
         // (c) Fix the SQL and re-run the FULL list: resumes from the probe version.
@@ -8842,6 +8874,7 @@ mod tests {
                 32,
                 33,
                 34,
+                35,
                 probe_version
             ]
         );
@@ -8941,7 +8974,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
             ]
         );
     }

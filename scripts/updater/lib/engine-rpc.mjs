@@ -86,11 +86,7 @@ export class EngineRpc {
     socketPath = '/rpc/engine.sock', expectedUid = ENGINE_UID, keys = null,
     sequenceStore = null, transport = null, pythonBin = 'python3',
     peercredHelper = PEERCRED_HELPER, allowUncheckedPeer = false,
-    // 90s default (#80 audit): a busy engine/daemon stalled single
-    // RPCs past 30s; still inside the 120s signed-envelope expiry.
-    // Polling callers (health) pass a shorter per-attempt budget
-    // and retry idempotently inside their 180s deadline.
-    env = process.env, timeoutMs = 90000, clock = () => new Date(),
+    env = process.env, timeoutMs = 30000, clock = () => new Date(),
   } = {}) {
     if (allowUncheckedPeer && env.MOLECULE_PRODUCTION === '1') {
       throw new Error('allowUncheckedPeer refused in production: SO_PEERCRED verification is mandatory');
@@ -107,15 +103,15 @@ export class EngineRpc {
     this.clock = clock;
   }
 
-  async rawCall(method, params, { timeoutMs = this.timeoutMs } = {}) {
+  async rawCall(method, params) {
     const request = { id: randomId(), method, params };
     let line;
     if (this.transport) {
       line = await this.transport(request);
     } else if (this.allowUncheckedPeer) {
-      line = await this.directSocketCall(request, timeoutMs);
+      line = await this.directSocketCall(request);
     } else {
-      line = await this.peercredCall(request, timeoutMs);
+      line = await this.peercredCall(request);
     }
     const response = typeof line === 'string' ? JSON.parse(line) : line;
     if (response.error) {
@@ -134,15 +130,15 @@ export class EngineRpc {
     return result;
   }
 
-  peercredCall(request, timeoutMs = this.timeoutMs) {
+  peercredCall(request) {
     return new Promise((resolve, reject) => {
       const child = spawn(this.pythonBin, [
         this.peercredHelper, '--socket', this.socketPath,
         '--expected-uid', String(this.expectedUid),
-        '--timeout', String(timeoutMs / 1000),
+        '--timeout', String(this.timeoutMs / 1000),
       ], { stdio: ['pipe', 'pipe', 'pipe'] });
       let out = '', err = '';
-      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new EngineRpcError(`engine RPC timed out after ${timeoutMs}ms`)); }, timeoutMs + 5000);
+      const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new EngineRpcError('engine RPC timed out')); }, this.timeoutMs + 5000);
       child.stdout.on('data', (d) => {
         out += d;
         if (out.length > 4 * 1024 * 1024) {
@@ -165,12 +161,12 @@ export class EngineRpc {
     });
   }
 
-  directSocketCall(request, timeoutMs = this.timeoutMs) {
+  directSocketCall(request) {
     // Test/dev only (guarded in constructor): no peer verification.
     return import('node:net').then(({ connect }) => new Promise((resolve, reject) => {
       const sock = connect(this.socketPath);
       let buf = '';
-      sock.setTimeout(timeoutMs, () => { sock.destroy(); reject(new EngineRpcError(`engine RPC timed out after ${timeoutMs}ms`)); });
+      sock.setTimeout(this.timeoutMs, () => { sock.destroy(); reject(new EngineRpcError('engine RPC timed out')); });
       sock.on('connect', () => sock.write(JSON.stringify(request) + '\n'));
       sock.on('data', (d) => {
         buf += d;
@@ -202,7 +198,7 @@ export class EngineRpc {
   }
   ping() { return this.rawCall('app.ping', {}); }
 
-  async signedCall(method, params, { operationId, expectedState = 'none', timeoutMs = this.timeoutMs } = {}) {
+  async signedCall(method, params, { operationId, expectedState = 'none' } = {}) {
     if (expectedState === null) expectedState = 'none';
     if (!this.keys) throw new EngineRpcError('no signing key loaded');
     if (!this.sequenceStore) throw new EngineRpcError('no sequence store configured');
@@ -214,7 +210,7 @@ export class EngineRpc {
       expectedState, expiresAt, payloadHash,
     };
     envelope.signature = this.keys.signHex(Buffer.from(maintenanceSigningString(envelope), 'utf8'));
-    return this.rawCall(method, { ...params, maintenanceAuth: envelope }, { timeoutMs });
+    return this.rawCall(method, { ...params, maintenanceAuth: envelope });
   }
 
   status(operationId, expectedState = null) {
@@ -230,10 +226,10 @@ export class EngineRpc {
       return this.status(operationId, mismatch.current);
     }
   }
-  setStage(operationId, stage, expectedState, result = null, { timeoutMs = this.timeoutMs } = {}) {
+  setStage(operationId, stage, expectedState, result = null) {
     const params = { operationId, stage };
     if (result !== null) params.result = result;
-    return this.signedCall('update.set_stage', params, { operationId, expectedState, timeoutMs });
+    return this.signedCall('update.set_stage', params, { operationId, expectedState });
   }
   beginMaintenance(operationId, expectedState = null) {
     return this.signedCall('update.begin_maintenance', { operationId }, { operationId, expectedState });
@@ -241,9 +237,8 @@ export class EngineRpc {
   handover(operationId) {
     return this.signedCall('update.handover', { operationId }, { operationId, expectedState: 'maintenance' });
   }
-  health(operationId, expectedCommit, expectedState = null, { timeoutMs = this.timeoutMs } = {}) {
-    return this.signedCall('update.health', { operationId, expectedCommit },
-      { operationId, expectedState, timeoutMs });
+  health(operationId, expectedCommit, expectedState = null) {
+    return this.signedCall('update.health', { operationId, expectedCommit }, { operationId, expectedState });
   }
   recordOutcome(operationId, outcome, expectedState = null, failureReason = null) {
     const params = { operationId, outcome };

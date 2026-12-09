@@ -194,16 +194,6 @@ export class UpdateOrchestrator {
     this.liveLog = new LiveLog();
   }
 
-  // Every health poll gets the full 180s deadline (#80: final
-  // health expired at 60s under a busy daemon/engine, stranding a
-  // healthy promotion in operator recovery). longStartup keeps at
-  // least its old 120s; the configured budget wins when larger.
-  healthDeadline(longStartup = false) {
-    const budget = Math.max(this.cfg.healthTimeoutMs ?? 180000,
-      longStartup ? 120000 : 0);
-    return new Date(this.clock().getTime() + budget);
-  }
-
   // Intent/outcome wrapper for every external action.
   async act(action, operationId, params, fn) {
     const intent = this.journal.intent(action, { operationId, ...params });
@@ -393,11 +383,10 @@ export class UpdateOrchestrator {
     }
   }
 
-  async setStage(operationId, stage, { tolerantOrder = false, timeoutMs = undefined } = {}) {
+  async setStage(operationId, stage, { tolerantOrder = false } = {}) {
     try {
       const r = await this.act('set-stage', operationId, { stage },
-        () => this.engine.setStage(operationId, stage, this.opState, null,
-          timeoutMs === undefined ? {} : { timeoutMs }));
+        () => this.engine.setStage(operationId, stage, this.opState));
       this.opState = stage;
       this.liveLog.setStage(stage);
       return r;
@@ -427,11 +416,7 @@ export class UpdateOrchestrator {
     for (;;) {
       attempt++;
       try {
-        const remainingMs = deadline ? deadline.getTime() - this.clock().getTime() : null;
-        const attemptTimeoutMs = remainingMs === null ? undefined
-          : Math.max(1000, Math.min(30000, remainingMs));
-        const r = await this.setStage(operationId, stage,
-          { tolerantOrder, timeoutMs: attemptTimeoutMs });
+        const r = await this.setStage(operationId, stage, { tolerantOrder });
         if (attempt > 1) {
           this.journal.observation('engine-socket-ready', {
             operationId, stage, attempts: attempt,
@@ -1013,7 +998,7 @@ export class UpdateOrchestrator {
           (startMaintenance === '0' || startMaintenance === '' || startMaintenance === undefined) &&
           gatedContainer.Config?.Env) {
         const health = await this.pollHealth(operationId, deployed.commit,
-          this.healthDeadline(),
+          new Date(this.clock().getTime() + 120000),
           { containerId: gatedContainer.Id, imageId: deployed.imageId,
             startedAt: gatedContainer.State?.StartedAt || null });
         this.journal.observation('rollback-ungated-already-ungated', {
@@ -1031,7 +1016,7 @@ export class UpdateOrchestrator {
         () => this.compose.upService());
       const container = await this.captureAppContainer(operationId, deployed.imageId,
         'previous-ungated', { notContainerId: gatedContainer?.Id || null, notBefore: upStartedAt });
-      const deadline = this.healthDeadline();
+      const deadline = new Date(this.clock().getTime() + 120000);
       const health = await this.pollHealth(operationId, deployed.commit, deadline,
         { containerId: container.Id, imageId: deployed.imageId,
           startedAt: container.State?.StartedAt || null });
@@ -1186,7 +1171,7 @@ export class UpdateOrchestrator {
     }
     const r = await this.runner(
       ['git', '-c', `safe.directory=${this.cfg.repoDir}`, 'status', '--porcelain'],
-      { cwd: this.cfg.repoDir, timeoutMs: 180000 });
+      { cwd: this.cfg.repoDir, timeoutMs: 60000 });
     if (r.code !== 0) {
       throw new Error(`/repo preflight: git status failed (${r.code}): ${(r.stderr || r.stdout || '').slice(0, 300)}; refusing before gate`);
     }
@@ -1466,7 +1451,7 @@ export class UpdateOrchestrator {
         // Health of the still-running previous release BEFORE
         // recording/clearing: never clear the gate on assumption.
         const oldHealth = await this.pollHealth(operationId, deployedCommit,
-          this.healthDeadline(),
+          new Date(this.clock().getTime() + 60000),
           { containerId: appContainer.Id, imageId: deployed.imageId });
         if (!oldHealth.passed) {
           const recoveryReason = `${reason}; previous release unhealthy: ${oldHealth.reason}`;
@@ -1567,7 +1552,8 @@ export class UpdateOrchestrator {
       // socket binds inside that window; set-stage migrating waits
       // for it (bounded by the same deadline) instead of treating
       // peercred ENOENT as candidate failure.
-      const healthDeadline = this.healthDeadline(manifest.longStartup);
+      const healthDeadline = new Date(this.clock().getTime() +
+        (manifest.longStartup ? 120000 : 60000));
       this.journal.observation('health-deadline', {
         operationId, deadline: healthDeadline.toISOString(), longStartup: !!manifest.longStartup,
       });
@@ -1605,7 +1591,8 @@ export class UpdateOrchestrator {
       const promotedContainer = await this.captureAppContainer(
         operationId, candidateImageId, 'promoted',
         { notContainerId: candidateContainer.Id, notBefore: promotedUpStartedAt });
-      const finalDeadline = this.healthDeadline(manifest.longStartup);
+      const finalDeadline = new Date(this.clock().getTime() +
+        (manifest.longStartup ? 120000 : 60000));
       const finalHealth = await this.pollHealth(operationId, candidateCommit, finalDeadline,
         { containerId: promotedContainer.Id, imageId: candidateImageId,
           startedAt: promotedContainer.State?.StartedAt || null, requireCommit: true });
@@ -1673,7 +1660,8 @@ export class UpdateOrchestrator {
         tailErrors.push({ step: 'advance-repo-group-writable', error: repoAdvance.groupWritableError || '.git not group-writable; next engine fetch may EACCES' });
       }
       const postUngate = await tail('post-ungate-health', async () => {
-        const deadline = this.healthDeadline(manifest.longStartup);
+        const deadline = new Date(this.clock().getTime() +
+          (manifest.longStartup ? 120000 : 60000));
         return this.pollHealth(operationId, candidateCommit, deadline,
           { containerId: promotedContainer.Id, imageId: candidateImageId,
             startedAt: promotedContainer.State?.StartedAt || null, requireCommit: true });
@@ -1779,7 +1767,7 @@ export class UpdateOrchestrator {
             operationId, deployed.imageId, 'previous-recovery');
           // Health of previous BEFORE recording/clearing the gate.
           const recoveryHealth = await this.pollHealth(operationId, deployed.commit,
-            this.healthDeadline(),
+            new Date(this.clock().getTime() + 120000),
             { containerId: recoveryContainer.Id, imageId: deployed.imageId });
           if (!recoveryHealth.passed) {
             const recoveryReason = `${e.message}; previous release unhealthy in recovery: ${recoveryHealth.reason}`;
@@ -1827,12 +1815,6 @@ export class UpdateOrchestrator {
     let containerMismatch = null;
     let identityMismatch = null;
     while (this.clock() <= deadline) {
-      // Per-attempt budget: health/container probes are idempotent
-      // reads, so cap each attempt (30s max, never past the
-      // deadline) and retry inside the 180s window instead of one
-      // stalled call eating the whole poll (#80 final health).
-      const attemptTimeoutMs = Math.max(1000,
-        Math.min(30000, deadline.getTime() - this.clock().getTime()));
       if (!this.gate.gatePresent()) gateObservedUnset = true;
       // Bind health to the exact container compose created: a
       // passing RPC/HTTP probe from a different (old/wrong)
@@ -1840,8 +1822,7 @@ export class UpdateOrchestrator {
       let containerOk = true;
       if (expectedContainer) {
         const c = await this.docker.findAppContainer(
-          this.cfg.projectName, this.cfg.service,
-          { timeoutMs: attemptTimeoutMs }).catch(() => null);
+          this.cfg.projectName, this.cfg.service).catch(() => null);
         containerOk = !!c && c.Id === expectedContainer.containerId &&
           (!expectedContainer.imageId || c.Image === expectedContainer.imageId) &&
           (!expectedContainer.startedAt ||
@@ -1855,8 +1836,7 @@ export class UpdateOrchestrator {
         }
       }
       try {
-        report = await this.engine.health(operationId, candidateCommit, this.opState,
-          { timeoutMs: attemptTimeoutMs });
+        report = await this.engine.health(operationId, candidateCommit, this.opState);
         if (this.opState === 'migrating') this.opState = 'validating';
         // Build identity baked into the image (MOLECULE_COMMIT,
         // reported by the engine itself): a passing report from a
@@ -1892,15 +1872,13 @@ export class UpdateOrchestrator {
           continue;
         }
       }
-      const container = await this.docker.findAppContainer(this.cfg.projectName, this.cfg.service,
-        { timeoutMs: attemptTimeoutMs }).catch(() => null);
+      const container = await this.docker.findAppContainer(this.cfg.projectName, this.cfg.service).catch(() => null);
       if (container && container.State && container.State.Running === false &&
           container.State.Status === 'exited') {
         return { passed: false, report, gateObservedUnset,
           reason: `container exited before health passed; last health: ${healthFailureReason(report, httpOk)}` };
       }
-      await this.sleep(Math.min(this.cfg.pollMs ?? 2000,
-        Math.max(0, deadline.getTime() - this.clock().getTime())));
+      await this.sleep(this.cfg.pollMs);
     }
     return { passed: false, report, gateObservedUnset,
       reason: `health deadline expired; last health: ${healthFailureReason(report, httpOk)}${containerMismatch ? `; container: ${containerMismatch}` : ''}${identityMismatch ? `; identity: ${identityMismatch}` : ''}` };
@@ -2123,7 +2101,7 @@ export class UpdateOrchestrator {
         operationId, deployed.imageId, 'previous',
         { notContainerId: candidateContainerBeforeStop?.Id || null,
           notBefore: previousUpStartedAt });
-      const deadline = this.healthDeadline();
+      const deadline = new Date(this.clock().getTime() + 120000);
       const health = await this.pollHealth(operationId, deployed.commit, deadline,
         { containerId: previousContainer.Id, imageId: deployed.imageId,
           startedAt: previousContainer.State?.StartedAt || null });
@@ -2217,7 +2195,7 @@ export class UpdateOrchestrator {
   }
 
   async confirmAppExited(operationId) {
-    const deadline = Date.now() + (this.cfg.healthTimeoutMs ?? 180000);
+    const deadline = Date.now() + 60000;
     while (Date.now() < deadline) {
       const c = await this.docker.findAppContainer(this.cfg.projectName, this.cfg.service);
       // Require an explicit exited status (Running=false also covers
@@ -2381,7 +2359,7 @@ export class UpdateOrchestrator {
       const postUngate = await tail('post-ungate-health', async () => {
         const container = await this.docker.findAppContainer(this.cfg.projectName, this.cfg.service);
         if (!container) throw new Error('promoted app container absent');
-        const deadline = this.healthDeadline();
+        const deadline = new Date(this.clock().getTime() + 60000);
         return this.pollHealth(operationId, candidateCommit, deadline,
           { containerId: container.Id, imageId: candidateImageId,
             startedAt: container.State?.StartedAt || null, requireCommit: true });
@@ -2459,11 +2437,11 @@ export class UpdateOrchestrator {
         if (fetched.code !== 0) {
           throw new Error(`repo fetch failed (${fetched.code}): ${(fetched.stderr || fetched.stdout || '').slice(0, 500)}`);
         }
-        const r = await git(['checkout', '--detach', candidateCommit], 180000);
+        const r = await git(['checkout', '--detach', candidateCommit], 60000);
         if (r.code !== 0) {
           throw new Error(`repo checkout ${candidateCommit} failed (${r.code}): ${(r.stderr || r.stdout || '').slice(0, 500)}`);
         }
-        const head = await git(['rev-parse', 'HEAD'], 180000);
+        const head = await git(['rev-parse', 'HEAD'], 60000);
         const headCommit = (head.stdout || '').trim();
         if (head.code !== 0 || headCommit !== candidateCommit) {
           throw new Error(`repo HEAD ${headCommit || '(unreadable)'} != advanced commit ${candidateCommit}`);
@@ -2472,7 +2450,7 @@ export class UpdateOrchestrator {
         // sidecar owns the seeded tree; failure is reported in the
         // result, not hidden, but does not undo a verified HEAD).
         const chmod = await this.runner(['chmod', '-R', 'g+rwX', path.join(this.cfg.repoDir, '.git')],
-          { cwd: this.cfg.repoDir, timeoutMs: 180000 }).catch((e) => ({ code: 1, stderr: e.message }));
+          { cwd: this.cfg.repoDir, timeoutMs: 120000 }).catch((e) => ({ code: 1, stderr: e.message }));
         // Truthful groupWritable: on adopted repos .git is
         // 10002-owned and the sidecar (10003, no FOWNER) cannot
         // chmod it — but adoption seeds it group-writable, so
