@@ -33,7 +33,7 @@ import { readAdoption, readMarker, createAdoption, rotateKeys, recoverFromBundle
 import { reconcileDecision, recoveryByStage } from './lib/reconcile.mjs';
 import { nowISO, sha256hex } from './lib/canonical.mjs';
 import { acquireSingletonLock } from './lib/singleton.mjs';
-import { SelfSwapStarter, selfswapStatus, reconcileSelfSwapJournal, boundedPrune, terminalizeSelfSwapFailure } from './lib/selfswap.mjs';
+import { SelfSwapStarter, selfswapStatus, reconcileSelfSwapJournal, boundedPrune, terminalizeSelfSwapFailure, clearOperatorRecoveryState } from './lib/selfswap.mjs';
 
 export function buildSidecar(cfg, overrides = {}) {
   const journal = overrides.journal || new Journal(journalFile(cfg));
@@ -82,6 +82,25 @@ export function buildSidecar(cfg, overrides = {}) {
     docker, compose, engine, gate, approvals, retention, orchestrator, selfswap,
     reconciled: false, needsOperator: false, reconcileReport: null, helperError: null,
   };
+}
+
+// Self-identification for the self-swap health gate: a sidecar
+// created by Compose/manual bootstrap has no MOLECULE_UPDATER_
+// IMAGE_ID/COMMIT env (only the self-swap replacement spec injects
+// them), so /status reported null and rollback health could never
+// match the previous image. Resolve the exact own container via
+// Compose labels before serving HTTP; env identity wins when set.
+// Failure keeps null (rollback health accepts unidentified previous
+// only; candidate gate stays exact).
+export async function resolveOwnIdentity(sc) {
+  if (sc.cfg.updaterImageId && sc.cfg.updaterCommit) return sc.cfg;
+  try {
+    const own = await sc.selfswap.ownContainer();
+    if (!sc.cfg.updaterImageId && own?.Image) sc.cfg.updaterImageId = own.Image;
+    const revision = own?.Config?.Labels?.['org.opencontainers.image.revision'];
+    if (!sc.cfg.updaterCommit && revision) sc.cfg.updaterCommit = revision;
+  } catch { /* keep null identity; health gates decide */ }
+  return sc.cfg;
 }
 
 // Startup reconciliation (D6): verify journal chain, compare
@@ -1443,7 +1462,9 @@ export function statusReport(sc) {
     adopted: !!sc.adoption,
     reconciled: sc.reconciled,
     needsOperator: !!(sc.needsOperator || sc.orchestrator?.needsOperator || sc.helperError || selfswap?.needsOperator),
-    needsOperatorCause: (sc.needsOperator || sc.orchestrator?.needsOperator || sc.helperError)
+    needsOperatorCause: selfswap?.needsOperator && !(sc.needsOperator || sc.orchestrator?.needsOperator || sc.helperError)
+      ? `self-swap operator-recovery: ${selfswap.error || 'see updater journal'}`
+      : (sc.needsOperator || sc.orchestrator?.needsOperator || sc.helperError)
       ? (sc.helperError ? `helper: ${sc.helperError}`
         : sc.needsOperatorCause || sc.orchestrator?.needsOperatorCause ||
           (sc.gate?.gatePresent?.()
@@ -1560,24 +1581,48 @@ export function createHttpServer(sc) {
           }
           const st = await sc.engine.statusLive(body.operationId, 'verifying');
           const current = st?.operation?.state ?? st?.state ?? null;
+          // Operator-recovery clear: after manual bootstrap the
+          // running sidecar is healthy again, but the state file
+          // still demands an operator and blocks Check/Update.
+          // Clearing is explicit (this endpoint, update:admin,
+          // nothing executing) and only once the operation is
+          // terminal — including the already-terminal case, where
+          // startup terminalize already failed the row.
+          const clearSwap = () => {
+            if (!sc.cfg?.journalDir || swap?.operationId !== body.operationId) {
+              return { cleared: false };
+            }
+            const out = clearOperatorRecoveryState(sc.cfg.journalDir,
+              { operationId: body.operationId, clearedBy: me.username });
+            if (out.cleared) {
+              sc.journal.observation('selfswap-operator-cleared',
+                { operationId: body.operationId, clearedBy: me.username });
+            }
+            return out;
+          };
           if (['promoted','rolled_back','recovery','failed','cancelled'].includes(current)) {
-            return send(res, 200, { cancelled: false, alreadyTerminal: true, operationState: current });
+            const cleared = clearSwap();
+            return send(res, 200, { cancelled: false, alreadyTerminal: true,
+              operationState: current, selfswapCleared: cleared.cleared,
+              gatePresent: sc.gate ? sc.gate.gatePresent() : null });
           }
           const failedSwap = swap?.operationId === body.operationId &&
-            ['failed','rolled-back'].includes(swap.phase);
+            ['failed','rolled-back','operator-recovery'].includes(swap.phase);
           const outcome = failedSwap ? 'failed' : 'cancelled';
           const reason = failedSwap
             ? `updater self-swap ${swap.phase}: ${swap.error || 'see updater journal'}`
             : `cancelled by ${me.username} (stuck operation recovery)`;
           await sc.engine.recordOutcome(body.operationId, outcome, current || 'verifying', reason);
           sc.journal.append('terminal', { operationId: body.operationId, outcome, reason });
+          const cleared = clearSwap();
           let gate = null;
           if (sc.gate?.gatePresent()) {
             gate = await reconcileTerminalGate(sc, { operationId: body.operationId })
               .catch((e) => ({ cleared: false, error: e.message }));
           }
           return send(res, 200, { cancelled: true, operationId: body.operationId,
-            operationState: outcome, gatePresent: sc.gate ? sc.gate.gatePresent() : null, gate });
+            operationState: outcome, selfswapCleared: cleared.cleared,
+            gatePresent: sc.gate ? sc.gate.gatePresent() : null, gate });
         }
         case '/run': {
           if (!sc.orchestrator) return send(res, 503, { error: 'not adopted' });
@@ -1782,6 +1827,7 @@ export async function main(env = process.env) {
     console.error(JSON.stringify({ msg: 'updater reconciliation failed; serving operator endpoints', error: e.message }));
   }
   console.log(JSON.stringify({ msg: 'updater reconciliation', needsOperator: sc.needsOperator, report }));
+  await resolveOwnIdentity(sc);
   const server = createHttpServer(sc);
   await new Promise((resolve) => server.listen(cfg.httpPort, cfg.httpHost, resolve));
   console.log(JSON.stringify({ msg: 'updater listening (internal only)', host: cfg.httpHost, port: cfg.httpPort }));

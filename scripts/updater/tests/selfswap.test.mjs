@@ -371,3 +371,141 @@ test('helper create timeout: same-operation wrong-image helper cleaned and recre
   assert.deepEqual(docker.deleted, ['stale-h']);
   assert.equal(docker.containers.get(out.Id).Image, 'sha256:cand');
 });
+
+// Live #80: rollback restored the previous updater, but its health
+// gate compared the restored sidecar's null identity (Compose-created
+// container, no identity env) against the expected image and entered
+// operator-recovery with the operation stuck verifying.
+test('rollback health: previous null identity accepted, candidate answering rejected', async () => {
+  const previousStatus = { updaterImageId: null, updaterCommit: null,
+    journal: { records: 9 }, adopted: true, needsOperator: false };
+  // Previous gate: unidentified (null) restored updater is healthy.
+  assert.ok(verifyHealthStatus(previousStatus,
+    { expectedImageId: 'sha256:old', expectedCommit: OLD, journalSeqAtIntent: 5,
+      allowUnidentifiedIdentity: true, identityLabel: 'previous' }).ok);
+  // Candidate still answering during rollback: non-null mismatch fails.
+  const candAnswering = verifyHealthStatus(
+    { ...previousStatus, updaterImageId: 'sha256:cand', updaterCommit: CAND },
+    { expectedImageId: 'sha256:old', expectedCommit: OLD, journalSeqAtIntent: 5,
+      allowUnidentifiedIdentity: true, identityLabel: 'previous' });
+  assert.ok(!candAnswering.ok);
+  assert.match(candAnswering.problems.join('; '), /!= previous sha256:old/);
+  // Candidate gate stays exact: null identity never passes it.
+  assert.ok(!verifyHealthStatus(previousStatus,
+    { expectedImageId: 'sha256:cand', expectedCommit: CAND, journalSeqAtIntent: 5 }).ok);
+
+  // Machine level: candidate health fails, restored previous reports
+  // null identity through the real verifyHealthStatus -> rolled-back,
+  // and the rollback probe expects the previous image/commit.
+  const s = setup(false);
+  const probes = [];
+  s.healthProbe = async (opts) => {
+    probes.push(opts);
+    if (opts.identityLabel === 'previous') {
+      return verifyHealthStatus(previousStatus, opts);
+    }
+    return { ok: false, problems: ['candidate identity mismatch'] };
+  };
+  const end = await machine(s).run();
+  assert.equal(end.phase, 'rolled-back', end.error);
+  assert.equal(end.needsOperator, false);
+  const rollbackProbe = probes.find((p) => p.identityLabel === 'previous');
+  assert.equal(rollbackProbe.expectedImageId, 'sha256:old');
+  assert.equal(rollbackProbe.expectedCommit, OLD);
+  assert.equal(rollbackProbe.allowUnidentifiedIdentity, true);
+});
+
+test('operator-recovery: op terminalizes, cancel-stuck clears flag after bootstrap', async () => {
+  const { terminalizeSelfSwapFailure } = await import('../lib/selfswap.mjs');
+  const { createHttpServer, resolveOwnIdentity } = await import('../sidecar.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'op-recovery-'));
+  const state = { operationId: 'op-rec', phase: 'operator-recovery', needsOperator: true,
+    error: 'previous updater restored but health failed: updater image null != previous sha256:old',
+    logTail: [] };
+  writeSelfSwapState(dir, state);
+  const journal = new Journal(path.join(dir, 'j.jsonl')); journal.load();
+  const outcomes = [];
+  let opState = 'verifying';
+  const engine = {
+    authMe: async () => ({ username: 'admin', permissions: ['update:admin'] }),
+    statusLive: async () => ({ operation: { state: opState } }),
+    recordOutcome: async (...a) => { outcomes.push(a); opState = a[1]; },
+  };
+  // Startup terminalize (manual bootstrap sidecar): verifying -> failed,
+  // but needsOperator is NOT auto-cleared.
+  const term = await terminalizeSelfSwapFailure({ engine, journal, state });
+  assert.ok(term.terminalized);
+  assert.deepEqual(outcomes[0].slice(0, 3), ['op-rec', 'failed', 'verifying']);
+  assert.equal(readSelfSwapState(dir).needsOperator, true);
+  // Explicit cancel/recover clears the flag even though the op is
+  // already terminal; error preserved, phase settles failed.
+  const sc = {
+    cfg: { journalDir: dir, updaterImageId: null, updaterCommit: null },
+    journal, journalError: null,
+    orchestrator: { runningOperationId: null },
+    gate: { gatePresent: () => false },
+    engine,
+    selfswap: { ownContainer: async () => ({ Image: 'sha256:old',
+      Config: { Labels: { 'org.opencontainers.image.revision': OLD } } }) },
+  };
+  const server = createHttpServer(sc);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const res = await fetch(base + '/operator/cancel-stuck', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ operationId: 'op-rec', sessionToken: 't' }) });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.ok(body.alreadyTerminal);
+    assert.equal(body.selfswapCleared, true);
+    assert.equal(body.gatePresent, false);
+    const cleared = readSelfSwapState(dir);
+    assert.equal(cleared.phase, 'failed');
+    assert.equal(cleared.needsOperator, false);
+    assert.match(cleared.error, /health failed/);
+    assert.equal(cleared.operatorClearedBy, 'admin');
+    assert.ok(journal.records.some((r) => r.action === 'selfswap-operator-cleared'));
+    // /status no longer demands an operator for the self-swap.
+    const status = await (await fetch(base + '/status')).json();
+    assert.equal(status.selfswap.needsOperator, false);
+    assert.equal(status.needsOperator, false);
+  } finally { server.close(); }
+  // Self-identification: Compose-created sidecar resolves exact
+  // image/commit from its own container instead of reporting null.
+  await resolveOwnIdentity(sc);
+  assert.equal(sc.cfg.updaterImageId, 'sha256:old');
+  assert.equal(sc.cfg.updaterCommit, OLD);
+});
+
+test('cancel-stuck on verifying operator-recovery op: fails op and clears in one call', async () => {
+  const { createHttpServer } = await import('../sidecar.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'op-recovery2-'));
+  writeSelfSwapState(dir, { operationId: 'op-rec2', phase: 'operator-recovery',
+    needsOperator: true, error: 'ambiguous', logTail: [] });
+  const journal = new Journal(path.join(dir, 'j.jsonl')); journal.load();
+  const outcomes = [];
+  const sc = {
+    cfg: { journalDir: dir }, journal, journalError: null,
+    orchestrator: { runningOperationId: null },
+    gate: { gatePresent: () => false },
+    engine: {
+      authMe: async () => ({ username: 'admin', permissions: ['update:admin'] }),
+      statusLive: async () => ({ operation: { state: 'verifying' } }),
+      recordOutcome: async (...a) => { outcomes.push(a); },
+    },
+  };
+  const server = createHttpServer(sc);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/operator/cancel-stuck`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operationId: 'op-rec2', sessionToken: 't' }) });
+    const body = await res.json();
+    assert.equal(body.cancelled, true);
+    assert.equal(body.operationState, 'failed');
+    assert.equal(body.selfswapCleared, true);
+    assert.deepEqual(outcomes[0].slice(0, 3), ['op-rec2', 'failed', 'verifying']);
+    assert.equal(readSelfSwapState(dir).needsOperator, false);
+  } finally { server.close(); }
+});

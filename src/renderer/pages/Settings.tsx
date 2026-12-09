@@ -373,7 +373,8 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
     !!lastOp && !TERMINAL_STATES.has(lastOp.state) && !runningOperationId &&
     !selfswapActive &&
     ((selfswap?.operationId === lastOp.operationId &&
-      (selfswapPhase === "failed" || selfswapPhase === "rolled-back")) ||
+      (selfswapPhase === "failed" || selfswapPhase === "rolled-back" ||
+        selfswapPhase === "operator-recovery")) ||
       (!!trackedOp && trackedOp.operationId === lastOp.operationId && !!selfswapError));
   const liveStage =
     (selfswapPhase === "failed" || selfswapPhase === "rolled-back") &&

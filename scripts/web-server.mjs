@@ -422,12 +422,13 @@ async function handleOperatorRecover(params) {
       reason: `Update operation ${statusRes.body.runningOperationId} is still running; recovery refuses while a run executes.`,
     });
   }
-  // Stuck operation first: self-swap failed/rolled-back (or caller
+  // Stuck operation first: self-swap failed/rolled-back/
+  // operator-recovery (or caller
   // names a stuck row) with nothing executing -> cancel-stuck
   // terminalizes it and reconciles the gate if present.
   const stuckId = typeof params.operationId === "string" && params.operationId
     ? params.operationId
-    : (["failed", "rolled-back"].includes(statusRes.body.selfswap?.phase)
+    : (["failed", "rolled-back", "operator-recovery"].includes(statusRes.body.selfswap?.phase)
         ? statusRes.body.selfswap.operationId : null);
   if (stuckId) {
     const cancel = await sidecarCall("POST", "/operator/cancel-stuck",

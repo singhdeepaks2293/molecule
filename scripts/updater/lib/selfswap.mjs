@@ -168,7 +168,8 @@ export function helperSpec({ candidateImageId, operationId, journalVolume, proje
   };
 }
 
-async function defaultHealthProbe({ expectedImageId, expectedCommit, journalSeqAtIntent }) {
+async function defaultHealthProbe({ expectedImageId, expectedCommit, journalSeqAtIntent,
+                                    allowUnidentifiedIdentity = false, identityLabel = 'candidate' }) {
   const body = await new Promise((resolve, reject) => {
     const req = http.get('http://molecule-updater:8791/status', { timeout: 5000 }, (res) => {
       let data = ''; res.on('data', (c) => { data += c; });
@@ -177,18 +178,37 @@ async function defaultHealthProbe({ expectedImageId, expectedCommit, journalSeqA
     req.on('timeout', () => req.destroy(new Error('status probe timed out')));
     req.on('error', reject);
   });
-  return verifyHealthStatus(body, { expectedImageId, expectedCommit, journalSeqAtIntent });
+  return verifyHealthStatus(body, { expectedImageId, expectedCommit, journalSeqAtIntent,
+    allowUnidentifiedIdentity, identityLabel });
 }
 
-// Health gate identity: the answering sidecar must be the candidate
-// (exact image ID + commit), journal verified and at/after the swap
-// intent, adopted, and not already demanding an operator.
-export function verifyHealthStatus(status, { expectedImageId, expectedCommit, journalSeqAtIntent = 0 }) {
+// Health gate identity: the answering sidecar must be the expected
+// updater (exact image ID + commit), journal verified and at/after
+// the swap intent, adopted, and not already demanding an operator.
+// Rollback exception (live #80): the restored previous updater was
+// created by Compose/manual bootstrap, so it carries no
+// MOLECULE_UPDATER_IMAGE_ID/COMMIT identity env and reports null —
+// comparing that against the expected previous image sent every
+// rollback to operator-recovery. The helper has already proved the
+// restored container's exact image + config via Docker inspect
+// before starting it, so for the previous updater only, a null
+// identity is accepted; any non-null identity must still match the
+// previous image/commit exactly (a candidate still answering fails).
+// The candidate gate never allows unidentified identity: the
+// replacement spec injects it.
+export function verifyHealthStatus(status, { expectedImageId, expectedCommit, journalSeqAtIntent = 0,
+                                              allowUnidentifiedIdentity = false, identityLabel = 'candidate' }) {
   const problems = [];
   if (!status || typeof status !== 'object') problems.push('status unavailable');
   else {
-    if (status.updaterImageId !== expectedImageId) problems.push(`updater image ${status.updaterImageId} != candidate ${expectedImageId}`);
-    if (expectedCommit && status.updaterCommit !== expectedCommit) problems.push(`updater commit ${status.updaterCommit} != ${expectedCommit}`);
+    const imageUnidentified = status.updaterImageId == null && allowUnidentifiedIdentity;
+    if (!imageUnidentified && status.updaterImageId !== expectedImageId) {
+      problems.push(`updater image ${status.updaterImageId} != ${identityLabel} ${expectedImageId}`);
+    }
+    const commitUnidentified = status.updaterCommit == null && allowUnidentifiedIdentity;
+    if (expectedCommit && !commitUnidentified && status.updaterCommit !== expectedCommit) {
+      problems.push(`updater commit ${status.updaterCommit} != ${identityLabel} ${expectedCommit}`);
+    }
     if (status.journal?.error) problems.push(`journal error: ${status.journal.error}`);
     if ((status.journal?.records ?? 0) < journalSeqAtIntent) problems.push('journal behind swap intent');
     if (!status.adopted) problems.push('sidecar not adopted');
@@ -304,13 +324,13 @@ export class SelfSwapMachine {
       (c.Names || []).some((n) => n.replace(/^\//, '') === name));
     return hit ? this.docker.inspectContainer(hit.Id) : null;
   }
-  async waitHealth(state, imageId, commit) {
+  async waitHealth(state, imageId, commit, opts = {}) {
     const deadline = Date.now() + this.healthTimeoutMs;
     let last = null;
     while (Date.now() <= deadline) {
       try {
         last = await this.healthProbe({ expectedImageId: imageId, expectedCommit: commit,
-          journalSeqAtIntent: state.journalSeqAtIntent || 0 });
+          journalSeqAtIntent: state.journalSeqAtIntent || 0, ...opts });
         if (last.ok) return last;
       } catch (e) { last = { ok: false, problems: [e.message] }; }
       if (this.pollMs) await sleep(this.pollMs);
@@ -434,7 +454,11 @@ export class SelfSwapMachine {
       return this.ambiguous(state, 'restored updater config differs from the snapshot');
     }
     if (!restored.State?.Running) await d.startContainer(restored.Id);
-    const health = await this.waitHealth(state, state.oldImageId, state.oldCommit || null);
+    // Previous image/commit, never the candidate; null identity
+    // allowed (Compose-created previous has no identity env — the
+    // inspect checks above already proved image + config exactly).
+    const health = await this.waitHealth(state, state.oldImageId, state.oldCommit || null,
+      { allowUnidentifiedIdentity: true, identityLabel: 'previous' });
     if (!health.ok) {
       return this.ambiguous(state, `previous updater restored but health failed: ${health.problems.join('; ')}`);
     }
@@ -475,12 +499,16 @@ export async function boundedPrune({ docker, journal, operationId = null, maxIma
 }
 
 const TERMINAL_OP_STATES = ['promoted','rolled_back','recovery','failed','cancelled'];
-// A failed/rolled-back self-swap must terminal-fail its engine
-// operation: otherwise the row stays verifying/migrating forever,
-// the GUI derives "running" from it, and Update stays disabled
-// with no retry (live #80 checksum failure). Idempotent.
+// A failed/rolled-back/operator-recovery self-swap must
+// terminal-fail its engine operation: otherwise the row stays
+// verifying/migrating forever, the GUI derives "running" from it,
+// and Update stays disabled with no retry (live #80 checksum
+// failure; operator-recovery after a rollback health mismatch).
+// Idempotent. Clearing the operator-recovery flag itself stays an
+// explicit operator action (clearOperatorRecoveryState via
+// cancel-stuck after manual bootstrap), never automatic here.
 export async function terminalizeSelfSwapFailure({ engine, journal = null, state }) {
-  if (!state?.operationId || !['failed','rolled-back'].includes(state.phase)) {
+  if (!state?.operationId || !['failed','rolled-back','operator-recovery'].includes(state.phase)) {
     return { terminalized: false, reason: 'not a failed self-swap' };
   }
   if (!engine?.recordOutcome) return { terminalized: false, reason: 'no engine' };
@@ -498,6 +526,29 @@ export async function terminalizeSelfSwapFailure({ engine, journal = null, state
   await engine.recordOutcome(state.operationId, 'failed', expected, reason);
   journal?.append?.('terminal', { operationId: state.operationId, outcome: 'failed', reason });
   return { terminalized: true, operationState: 'failed' };
+}
+
+// Explicit operator clear of a terminal operator-recovery state
+// (after manual bootstrap has restored a healthy updater): the
+// operation must already be terminalized by the caller; this only
+// drops needsOperator so Check/Update unblock. Error and log tail
+// are preserved for audit; phase settles at 'failed' (the swap did
+// not complete). Refuses (no write) for any other phase/operation.
+export function clearOperatorRecoveryState(journalDir, { operationId, clearedBy = null } = {}) {
+  const state = readSelfSwapState(journalDir);
+  if (!state || state.operationId !== operationId ||
+      (state.phase !== 'operator-recovery' && !state.needsOperator) ||
+      SELFSWAP_ACTIVE_PHASES.includes(state.phase)) {
+    return { cleared: false, state: state || null };
+  }
+  state.phase = 'failed';
+  state.needsOperator = false;
+  state.operatorClearedAt = nowISO();
+  state.operatorClearedBy = clearedBy;
+  state.logTail = [...(state.logTail || []),
+    scrubLogLine(`— failed: operator-recovery cleared by ${clearedBy || 'operator'} after manual bootstrap; operation terminalized`)].slice(-200);
+  writeSelfSwapState(journalDir, state);
+  return { cleared: true, state };
 }
 
 // Old-sidecar entry: auth + single-flight + pull + build + intent +
