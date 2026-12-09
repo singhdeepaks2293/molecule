@@ -996,7 +996,7 @@ async function terminalizeExecuteFailedOperation(sc, { op, att, records, running
     refuse('previous-release health proof unavailable');
   sc.orchestrator.opState = op.state;
   const health = await sc.orchestrator.pollHealth(operationId, deployedCommit,
-    new Date(Date.now() + 60000),
+    new Date(Date.now() + (sc.cfg.healthTimeoutMs ?? 180000)),
     { containerId: container.Id, imageId: container.Image,
       startedAt: container.State?.StartedAt || null });
   if (!health?.passed)
@@ -1105,7 +1105,7 @@ async function finalizeHealthyCandidate(sc, { op, att, records, runningCommit, d
     refuse('candidate health proof unavailable');
   sc.orchestrator.opState = op.state;
   const health = await sc.orchestrator.pollHealth(operationId, candidateCommit,
-    new Date(Date.now() + 60000),
+    new Date(Date.now() + (sc.cfg.healthTimeoutMs ?? 180000)),
     { containerId: container.Id, imageId: container.Image,
       startedAt: container.State?.StartedAt || null, requireCommit: true });
   if (!health?.passed)

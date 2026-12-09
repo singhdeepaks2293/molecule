@@ -86,6 +86,11 @@ const RPC_TIMEOUT_MS = 20_000;
 const HEALTH_TIMEOUT_MS = 5_000;
 const CONNECT_TIMEOUT_MS = 3_000;
 const SIDECAR_TIMEOUT_MS = 15_000;
+// Operator recovery runs evidence proofs incl. a 180s health poll
+// in the sidecar (#80: bootstrap-promoted applied but the proxy
+// timed out first and reported failure). Recovery calls get a
+// budget that covers the proof, never the 15s status budget.
+const SIDECAR_OPERATOR_TIMEOUT_MS = 600_000;
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 
 const UPDATER_UNAVAILABLE_REASON =
@@ -279,7 +284,7 @@ async function verifyUpdateAdmin(sessionId) {
  * sidecar is unreachable (not running / profile disabled / network
  * error / timeout) — the caller renders structured unavailable.
  */
-async function sidecarCall(method, path, payload) {
+async function sidecarCall(method, path, payload, timeoutMs = SIDECAR_TIMEOUT_MS) {
   if (!UPDATER_URL) return null;
   let res;
   try {
@@ -287,7 +292,7 @@ async function sidecarCall(method, path, payload) {
       method,
       headers: payload ? { "content-type": "application/json" } : undefined,
       body: payload ? JSON.stringify(payload) : undefined,
-      signal: AbortSignal.timeout(SIDECAR_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
     return null;
@@ -432,7 +437,7 @@ async function handleOperatorRecover(params) {
         ? statusRes.body.selfswap.operationId : null);
   if (stuckId) {
     const cancel = await sidecarCall("POST", "/operator/cancel-stuck",
-      { operationId: stuckId, sessionToken: sessionId });
+      { operationId: stuckId, sessionToken: sessionId }, SIDECAR_OPERATOR_TIMEOUT_MS);
     if (cancel && cancel.status < 400 && (cancel.body?.cancelled || cancel.body?.alreadyTerminal)) {
       if (!cancel.body.gatePresent) {
         return apiOk({ recovered: true, ...cancel.body });
@@ -445,15 +450,15 @@ async function handleOperatorRecover(params) {
   const gatePresent = statusRes.body.gatePresent === true || statusRes.body.gated === true;
   const payload = { acknowledge: true, sessionToken: sessionId };
   let res = gatePresent
-    ? await sidecarCall("POST", "/operator/reconcile-terminal-gate", payload)
-    : await sidecarCall("POST", "/operator/bootstrap-promoted", payload);
+    ? await sidecarCall("POST", "/operator/reconcile-terminal-gate", payload, SIDECAR_OPERATOR_TIMEOUT_MS)
+    : await sidecarCall("POST", "/operator/bootstrap-promoted", payload, SIDECAR_OPERATOR_TIMEOUT_MS);
   // Gate-absent stale duplicate prepare needs the reattestOnly
   // supersede path; retry once with it when the first refusal
   // names that state. Any other refusal stands.
   if (!gatePresent && res && res.status >= 400 &&
       /reattestOnly|stale|supersede/i.test(sidecarReason(res.body, ""))) {
     res = await sidecarCall("POST", "/operator/bootstrap-promoted",
-      { ...payload, reattestOnly: true });
+      { ...payload, reattestOnly: true }, SIDECAR_OPERATOR_TIMEOUT_MS);
   }
   if (!res) return apiOk({ recovered: false, ...unavailableData() });
   if (res.status >= 400) {

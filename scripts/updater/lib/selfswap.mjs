@@ -229,12 +229,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // retry (a late-landing first create then surfaces as 409 and is
 // adopted by the same check).
 export async function createSelfSwapHelper({ docker, name, spec, operationId, candidateImageId,
-    timeoutMs = 180000, lookupAttempts = 15, lookupPollMs = 2000, sleepFn = sleep }) {
+    timeoutMs = 180000, lookupAttempts = 45, lookupPollMs = 2000, sleepFn = sleep }) {
   const findByName = async () => {
-    const list = await docker.listContainers({ all: true });
+    // Per-attempt cap: poll by name for ~90s, never let one stalled
+    // list/inspect (generic budget now 180s) eat the whole lookup.
+    const list = await docker.listContainers({ all: true, timeoutMs: 30000 });
     const hit = (list || []).find((c) => containerName(c) === name ||
       (c.Names || []).some((n) => n.replace(/^\//, '') === name));
-    return hit ? docker.inspectContainer(hit.Id) : null;
+    return hit ? docker.inspectContainer(hit.Id, { timeoutMs: 30000 }) : null;
   };
   const problemsOf = (c) => {
     const problems = [];
