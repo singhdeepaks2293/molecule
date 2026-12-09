@@ -2193,3 +2193,33 @@ test("session permissions refresh live so new grants reach nav (qapp:read)", () 
   assert.match(read("rust/src/migrations.rs"), /VALUES \('Admin', 'qapp:read'\)/);
   assert.match(read("rust/src/handlers.rs"), /"permissions": ctx\.permissions/);
 });
+
+test("updater self-swap (#80): poll, phase labels, log visibility, operator error", () => {
+  const page = read("src/renderer/pages/Settings.tsx");
+  const bridge = read("src/renderer/lib/webBridge.ts");
+  // Contract type: selfswap inside updaterStatus, merged logTail.
+  assert.match(bridge, /export interface UpdaterSelfswap \{/);
+  for (const field of ["active", "phase", "operationId", "candidateCommit", "logTail", "error", "needsOperator"]) {
+    assert.match(bridge, new RegExp(`\\b${field}\\?:`));
+  }
+  assert.match(bridge, /selfswap\?: UpdaterSelfswap \| null;/);
+  // Every self-swap phase has a human stageLabel.
+  for (const phase of ["pull", "build-updater", "handover", "health", "prune", "promote", "rolled-back", "operator-recovery"]) {
+    assert.match(page, new RegExp(`"?${phase}"?: "`));
+  }
+  // Polling/running do not depend on a runningOperationId.
+  assert.match(page, /const selfswapActive = selfswap\?\.active === true;/);
+  assert.match(page, /const running =\n    !!runningOperationId \|\|\n    selfswapActive \|\|/);
+  assert.match(page, /if \(!running && !selfswapActive\) return;/);
+  // Phase logs stay visible during the swap and after a refresh
+  // when only a logTail remains (nothing running).
+  assert.match(page, /const showLiveCard =[\s\S]*?logLines\.length > 0 \|\|/);
+  assert.match(page, /className="mono update-log-pane"/);
+  assert.match(page, /selfswap\?\.logTail \?\? \[\]/);
+  // Operator recovery is an honest, blocking error, not a stage
+  // that silently clears: alert + cause + check/update disabled.
+  assert.match(page, /selfswapPhase === "operator-recovery"/);
+  assert.match(page, /<strong>Operator recovery required\.<\/strong> The updater/);
+  assert.match(page, /Self-swap error: \{selfswapError\}/);
+  assert.match(page, /running \|\| selfswapNeedsOperator\} onClick=\{\(\) => void handleCheck\(\)\}/);
+});

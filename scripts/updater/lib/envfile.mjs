@@ -15,7 +15,7 @@ import { randomBytes } from 'node:crypto';
 // MOLECULE_HELPER_IMAGE_ID: written at adoption, advanced by the
 // sidecar when its bundled trusted-helper image changes (the helper
 // runs baked-in scripts; a frozen pin freezes them — live op 0d2bbee1).
-export const MANAGED_KEYS = ['MOLECULE_IMAGE', 'MOLECULE_START_MAINTENANCE', 'MOLECULE_HELPER_IMAGE_ID'];
+export const MANAGED_KEYS = ['MOLECULE_IMAGE', 'MOLECULE_START_MAINTENANCE', 'MOLECULE_HELPER_IMAGE_ID', 'DOCKER_CLI_SHA256', 'COMPOSE_CLI_SHA256'];
 export const ENV_LOCK_FILE = '.molecule-updater.lock';
 // Ownership contract: the project .env belongs to the exact host
 // operator uid recorded at adoption (MOLECULE_OPERATOR_UID), group

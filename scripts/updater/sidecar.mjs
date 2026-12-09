@@ -33,6 +33,7 @@ import { readAdoption, readMarker, createAdoption, rotateKeys, recoverFromBundle
 import { reconcileDecision, recoveryByStage } from './lib/reconcile.mjs';
 import { nowISO, sha256hex } from './lib/canonical.mjs';
 import { acquireSingletonLock } from './lib/singleton.mjs';
+import { SelfSwapStarter, selfswapStatus, reconcileSelfSwapJournal, boundedPrune } from './lib/selfswap.mjs';
 
 export function buildSidecar(cfg, overrides = {}) {
   const journal = overrides.journal || new Journal(journalFile(cfg));
@@ -75,9 +76,10 @@ export function buildSidecar(cfg, overrides = {}) {
     cfg, journal, keys, docker, compose, engine, gate, approvals, retention,
     identity, adoption,
   }) : null;
+  const selfswap = new SelfSwapStarter({ cfg, journal, docker, engine });
   return {
     cfg, journal, journalError, adoption, marker, keys, identity,
-    docker, compose, engine, gate, approvals, retention, orchestrator,
+    docker, compose, engine, gate, approvals, retention, orchestrator, selfswap,
     reconciled: false, needsOperator: false, reconcileReport: null, helperError: null,
   };
 }
@@ -1387,6 +1389,7 @@ export async function bootstrapPromoted(sc, body = {}) {
 }
 
 export function statusReport(sc) {
+  const selfswap = sc.cfg?.journalDir ? selfswapStatus(sc.cfg.journalDir) : null;
   const records = sc.journal?.records || [];
   const lastOf = (pred) => [...records].reverse().find(pred) || null;
   // Scope lastExecuteFailure to the latest operation outcome by
@@ -1439,7 +1442,7 @@ export function statusReport(sc) {
   return {
     adopted: !!sc.adoption,
     reconciled: sc.reconciled,
-    needsOperator: !!(sc.needsOperator || sc.orchestrator?.needsOperator || sc.helperError),
+    needsOperator: !!(sc.needsOperator || sc.orchestrator?.needsOperator || sc.helperError || selfswap?.needsOperator),
     needsOperatorCause: (sc.needsOperator || sc.orchestrator?.needsOperator || sc.helperError)
       ? (sc.helperError ? `helper: ${sc.helperError}`
         : sc.needsOperatorCause || sc.orchestrator?.needsOperatorCause ||
@@ -1468,11 +1471,16 @@ export function statusReport(sc) {
           candidateCommit: repoAdvanceFailed.candidateCommit ?? null,
           error: repoAdvanceFailed.error ?? null }
       : null,
-    stage: sc.orchestrator?.liveLog?.stage ?? sc.orchestrator?.opState ?? sc.orchestrator?.stage ?? null,
-    // Live progress for the Updates panel: bounded scrubbed log
-    // tail + stage, polled while a run executes (#35).
-    logTail: sc.orchestrator?.liveLog ? sc.orchestrator.liveLog.snapshot().lines : [],
-    logOperationId: sc.orchestrator?.liveLog?.operationId ?? null,
+    stage: selfswap?.active ? selfswap.phase
+      : sc.orchestrator?.liveLog?.stage ?? sc.orchestrator?.opState ?? sc.orchestrator?.stage ?? null,
+    updaterImageId: sc.cfg.updaterImageId ?? null,
+    updaterCommit: sc.cfg.updaterCommit ?? null,
+    selfswap,
+    // Live progress for the Updates panel: journal/state phase log
+    // (survives refresh + sidecar swap) merged with the live run log.
+    logTail: [...(selfswap?.logTail || []),
+      ...(sc.orchestrator?.liveLog ? sc.orchestrator.liveLog.snapshot().lines : [])].slice(-200),
+    logOperationId: sc.orchestrator?.liveLog?.operationId ?? selfswap?.operationId ?? null,
     approval,
     helperError: sc.helperError ?? null,
     journal: sc.journalError ? { error: sc.journalError.message } : sc.journal.stats(),
@@ -1517,6 +1525,17 @@ export function createHttpServer(sc) {
           // Never echo the session token; approval record only.
           return send(res, 200, { approved: true, approvalId: rec.approvalId,
             operationId, candidateCommit, approver: rec.approver, expiresAt: rec.expiresAt });
+        }
+        case '/selfswap': {
+          if (!sc.selfswap || sc.journalError) return send(res, 503, { error: 'not adopted / journal unavailable' });
+          if (sc.orchestrator?.runningOperationId) {
+            return send(res, 409, { accepted: false, error: `operation ${sc.orchestrator.runningOperationId} already running` });
+          }
+          if (sc.gate?.gatePresent()) return send(res, 409, { accepted: false, error: 'update gate present; refusing self-swap' });
+          try {
+            const result = await sc.selfswap.start(body);
+            return send(res, 202, result);
+          } catch (e) { return send(res, 400, { accepted: false, error: e.message }); }
         }
         case '/run': {
           if (!sc.orchestrator) return send(res, 503, { error: 'not adopted' });
@@ -1620,6 +1639,7 @@ export async function cleanupOrphanContainers(sc) {
       all: true, filters: { label: ['molecule.update.helper=true'] },
     });
     for (const c of helpers || []) {
+      if (c.Labels?.['molecule.update.selfswap-helper'] === 'true') continue;
       try {
         if (c.State === 'running' && sc.docker.stopContainer) {
           await sc.docker.stopContainer(c.Id, 5).catch(() => {});
@@ -1658,6 +1678,19 @@ export async function cleanupOrphanContainers(sc) {
   return { removed, problems };
 }
 
+export async function pruneAfterPromotion(sc) {
+  const records = sc.journal?.records || [];
+  const terminal = [...records].reverse().find((r) => r.kind === 'terminal' && r.outcome === 'promoted');
+  if (!terminal) return { pruned: false, reason: 'no promoted operation' };
+  const done = records.some((r) => r.kind === 'outcome' && r.action === 'bounded-prune' &&
+    r.operationId === terminal.operationId);
+  if (done) return { pruned: false, reason: 'already pruned for operation' };
+  const state = selfswapStatus(sc.cfg.journalDir);
+  if (state?.active || state?.needsOperator) return { pruned: false, reason: 'selfswap active/ambiguous; prune refused' };
+  const result = await boundedPrune({ docker: sc.docker, journal: sc.journal, operationId: terminal.operationId });
+  return { pruned: true, ...result };
+}
+
 export async function main(env = process.env) {
   const cfg = loadConfig(env);
   for (const dir of [cfg.keysDir, cfg.journalDir, cfg.backupsDir, cfg.controlDir, cfg.buildDir]) {
@@ -1680,6 +1713,18 @@ export async function main(env = process.env) {
   // exactly when they are needed). Serve HTTP with needsOperator
   // set: acceptRun refuses (reconciled stays false), operator
   // endpoints remain reachable for recovery.
+  // #80: fold any terminal self-swap state into the journal (this
+  // sidecar is the sole journal writer after the swap), then run
+  // the bounded exact-ID prune once per promoted operation.
+  try {
+    if (!sc.journalError) {
+      reconcileSelfSwapJournal(sc.journal, cfg.journalDir);
+      await pruneAfterPromotion(sc).catch((e) =>
+        console.error(JSON.stringify({ msg: 'bounded prune failed', error: e.message })));
+    }
+  } catch (e) {
+    console.error(JSON.stringify({ msg: 'selfswap reconcile failed', error: e.message }));
+  }
   let report;
   try {
     report = await reconcileOnStartup(sc);
@@ -1695,7 +1740,13 @@ export async function main(env = process.env) {
   const server = createHttpServer(sc);
   await new Promise((resolve) => server.listen(cfg.httpPort, cfg.httpHost, resolve));
   console.log(JSON.stringify({ msg: 'updater listening (internal only)', host: cfg.httpHost, port: cfg.httpPort }));
-  server.on('close', () => singleton.release());
+  const pruneTimer = setInterval(() => {
+    if (!sc.journalError && !sc.orchestrator?.runningOperationId) {
+      pruneAfterPromotion(sc).catch(() => {});
+    }
+  }, 60000);
+  pruneTimer.unref?.();
+  server.on('close', () => { clearInterval(pruneTimer); singleton.release(); });
   return { sc, server, singleton };
 }
 

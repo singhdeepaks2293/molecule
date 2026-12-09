@@ -446,6 +446,28 @@ async function handleOperatorRecover(params) {
   return apiOk({ recovered: true, ...res.body });
 }
 
+const selfSwapContinuations = new Map();
+function continueAfterSelfSwap({ operationId, candidateCommit, sessionId }) {
+  if (selfSwapContinuations.has(operationId)) return;
+  const task = (async () => {
+    const deadline = Date.now() + 45 * 60 * 1000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 5000));
+      const st = await sidecarCall("GET", "/status");
+      const swap = st?.body?.selfswap;
+      if (!swap || swap.operationId !== operationId) continue;
+      if (swap.active) continue;
+      if (swap.phase !== "complete" && swap.phase !== "skipped") return; // rolled-back/failed: GUI shows it
+      const approvalRes = await sidecarCall("POST", "/approval", {
+        operationId, candidateCommit, sessionToken: sessionId });
+      if (!approvalRes || approvalRes.status >= 400) return;
+      await sidecarCall("POST", "/run", { operationId });
+      return;
+    }
+  })().catch(() => {}).finally(() => selfSwapContinuations.delete(operationId));
+  selfSwapContinuations.set(operationId, task);
+}
+
 /**
  * app.updateRun — witnessed approval + run request (plan D2).
  * Approval is forwarded first with the Admin's session token (the
@@ -539,6 +561,31 @@ async function handleUpdateRun(params) {
         `Update operation ${runningOperationId} is already running; ` +
         "this candidate was not approved or run. Wait for the running update to finish.",
       ...(stage ? { stage, state: stage } : {}),
+    });
+  }
+
+  // #80: one GUI Update also pulls, rebuilds and recreates the
+  // updater itself. Ask the sidecar to self-swap first; when a swap
+  // starts, acceptance returns immediately with the phase and a
+  // background continuation (single-flight per operation) polls the
+  // (new) sidecar and then witnesses approval + run. Skipped (already
+  // at candidate) falls through to approval/run in this request.
+  const swapRes = await sidecarCall("POST", "/selfswap", {
+    operationId, candidateCommit, sessionToken: sessionId,
+  });
+  if (swapRes && swapRes.status < 400 && swapRes.body?.accepted && !swapRes.body?.skipped) {
+    continueAfterSelfSwap({ operationId, candidateCommit, sessionId });
+    return apiOk({
+      accepted: true, operationId, candidateCommit,
+      stage: swapRes.body.selfswap?.phase || "pull",
+      selfswap: swapRes.body.selfswap || null,
+    });
+  }
+  if (swapRes && swapRes.status >= 400) {
+    return apiOk({
+      accepted: false, code: "SELFSWAP_REFUSED",
+      reason: sidecarReason(swapRes.body, "Updater self-swap was refused; see updater journal."),
+      operationId, candidateCommit,
     });
   }
 

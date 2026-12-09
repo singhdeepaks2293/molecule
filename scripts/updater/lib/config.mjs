@@ -50,6 +50,9 @@ export function loadConfig(env = process.env) {
     dataDir: env.MOLECULE_UPDATER_DATA_DIR || '/data', // RO mount in sidecar (D1)
     dataVolumeName: volumeName(env.MOLECULE_DATA_VOLUME, projectName, 'molecule-data'),
     backupsVolumeName: volumeName(env.MOLECULE_BACKUPS_VOLUME, projectName, 'molecule-updater-backups'),
+    journalVolumeName: volumeName(env.MOLECULE_JOURNAL_VOLUME, projectName, 'molecule-updater-journal'),
+    updaterImageId: env.MOLECULE_UPDATER_IMAGE_ID || null,
+    updaterCommit: env.MOLECULE_UPDATER_COMMIT || null,
     // Deployment identity (adoption record mirrors these)
     projectName,
     composeFiles: discoverComposeFiles(env),

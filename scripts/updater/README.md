@@ -70,6 +70,15 @@ contains `/usr/local/bin/molecule-engine` with CLI modes
 **Internal HTTP** (internal network only, no published port):
 `POST /approval {operationId, candidateCommit, sessionToken}`,
 `POST /run {operationId}` (202, idempotent; 409 terminal),
+`POST /selfswap {operationId, candidateCommit, sessionToken}` (#80:
+one GUI Update pulls ff-only, rebuilds the updater with fail-closed
+CLI checksums persisted to `.env`, journals intent with exact
+image/container IDs, and spawns a detached helper that swaps the
+updater container idempotently — health-gated on candidate image
+identity + journal, rollback to the previous container/config on
+failure, ambiguous state stops at operator-recovery with nothing
+deleted and no prune; phase log in `/status` survives refresh;
+bounded exact-ID dangling-image prune after promotion),
 `GET /status`, `POST /operator/reconcile-terminal-gate
 {acknowledge, operationId?, sessionToken?}` (evidence-bound:
 terminalize crash-interrupted/execute-failed, finalize healthy

@@ -574,6 +574,27 @@ export interface UpdaterApproval {
   [key: string]: unknown;
 }
 
+/**
+ * Updater self-swap (#80): one GUI update pulls, rebuilds the
+ * updater itself, hands over to it, health-checks it, prunes and
+ * promotes. Reported inside `app.updaterStatus`; it can be active
+ * while no engine operation is running (`runningOperationId`
+ * null), so the panel must poll on `active` alone. Its `logTail`
+ * is already merged into the top-level `logTail` server-side.
+ */
+export interface UpdaterSelfswap {
+  active?: boolean;
+  /** pull | build-updater | handover | health | prune | promote |
+   *  rolled-back | operator-recovery */
+  phase?: string | null;
+  operationId?: string | null;
+  candidateCommit?: string | null;
+  logTail?: string[];
+  error?: string | null;
+  needsOperator?: boolean;
+  [key: string]: unknown;
+}
+
 /** `app.updaterStatus` result (web-server interception of sidecar /status). */
 export interface UpdaterStatus {
   available: boolean;
@@ -605,7 +626,10 @@ export interface UpdaterStatus {
   /** Operator recovery required (gated/crash/tail) + recorded cause. */
   needsOperator?: boolean;
   needsOperatorCause?: string | null;
-  /** Bounded scrubbed live log tail while a run executes (#35). */
+  /** Updater self-swap state (#80), when reported. */
+  selfswap?: UpdaterSelfswap | null;
+  /** Bounded scrubbed live log tail while a run executes (#35);
+   *  self-swap phase logs are merged in here server-side (#80). */
   logTail?: string[];
   logOperationId?: string | null;
   [key: string]: unknown;

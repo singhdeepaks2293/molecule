@@ -214,6 +214,12 @@ const isRecord = <T,>(d: any): d is T =>
  * sidecar down, check/prepare still work and "Update now" is
  * disabled with the specific reason. Electron mode keeps the
  * blocking supervisor run and its terminal outcome.
+ *
+ * Self-swap (#80): `updaterStatus.selfswap` (pull → build-updater
+ * → handover → health → prune → promote, or rolled-back /
+ * operator-recovery) can be active with no running operation;
+ * the panel polls on it alone, shows its phase + merged logTail,
+ * and keeps that log visible after a refresh / once finished.
  */
 
 const TERMINAL_STATES = new Set(["promoted", "rolled_back", "recovery", "failed", "cancelled"]);
@@ -233,6 +239,16 @@ const STAGE_LABELS: Record<string, string> = {
   recovery: "Recovery — manual intervention required",
   failed: "Failed",
   cancelled: "Cancelled",
+  // Updater self-swap phases (#80), reported as
+  // `updaterStatus.selfswap.phase`.
+  pull: "Pulling latest code",
+  "build-updater": "Building new updater",
+  handover: "Handing over to new updater",
+  health: "Verifying new updater health",
+  prune: "Pruning old images",
+  promote: "Promoting update",
+  "rolled-back": "Rolled back to the previous updater",
+  "operator-recovery": "Operator recovery required",
 };
 
 function stageLabel(state: string | null | undefined): string {
@@ -290,7 +306,20 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
   const notifiedTerminalRef = useRef<Set<string>>(new Set());
   const hasCheckedRef = useRef(false);
   const logPaneRef = useRef<HTMLPreElement | null>(null);
-  const logLines = updater?.logTail ?? [];
+  // Updater self-swap (#80): may be active with no engine
+  // operation running, so it drives polling/running on its own.
+  const selfswap = updater?.selfswap ?? null;
+  const selfswapActive = selfswap?.active === true;
+  const selfswapPhase = selfswap?.phase ?? null;
+  const selfswapNeedsOperator =
+    selfswap?.needsOperator === true || selfswapPhase === "operator-recovery";
+  const selfswapError = selfswap?.error ?? null;
+  // Phase logs arrive merged into the top-level logTail
+  // server-side; fall back to the selfswap tail if that merge
+  // is absent, so the log pane never hides a reported phase log.
+  const logLines = updater?.logTail?.length
+    ? updater.logTail
+    : (selfswap?.logTail ?? []);
 
   /** Backend-driven permission: the engine enforces `update:admin`
    *  for every `update.*` method and for `app.updateRun`. */
@@ -327,6 +356,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
     lastOp && trackedOpId && lastOp.operationId === trackedOpId ? lastOp : null;
   const running =
     !!runningOperationId ||
+    selfswapActive ||
     verifyingConsumed ||
     (!!trackedOp && !TERMINAL_STATES.has(trackedOp.state)) ||
     (!!lastOp && !TERMINAL_STATES.has(lastOp.state) && lastOp.state !== "verifying");
@@ -335,16 +365,26 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
   preparedRef.current = preparedOpId;
   // Terminal engine state wins over a stale sidecar stage (the
   // live stage must settle on promoted/failed/…, not stick at
-  // "Verifying provenance").
+  // "Verifying provenance") — but an active (or operator-blocked)
+  // self-swap phase wins over both: the swap can still be
+  // pruning/promoting after the engine row is terminal, and its
+  // phase is the honest live stage then.
   const liveStage =
-    lastOp && TERMINAL_STATES.has(lastOp.state) && !runningOperationId
-      ? lastOp.state
-      : (updater?.stage ?? updater?.state ?? lastOp?.state ?? null);
+    (selfswapActive || selfswapNeedsOperator) && selfswapPhase
+      ? selfswapPhase
+      : lastOp && TERMINAL_STATES.has(lastOp.state) && !runningOperationId
+        ? lastOp.state
+        : (updater?.stage ?? updater?.state ?? selfswapPhase ?? lastOp?.state ?? null);
   const provisional =
     liveStage === "provisional" || updater?.provisional === true;
+  // A reported log tail keeps the card (and its phase logs)
+  // visible after a refresh even when nothing is running any
+  // more — the log must not vanish with the running state.
   const showLiveCard =
     running ||
     reconnecting ||
+    selfswapNeedsOperator ||
+    logLines.length > 0 ||
     (!!trackedOp && TERMINAL_STATES.has(trackedOp.state));
   const approvalRelevant =
     !!approval &&
@@ -465,10 +505,13 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
   }, [loadStatus]);
 
   useEffect(() => {
-    if (!running) return;
+    // Poll while anything runs — including a self-swap with no
+    // runningOperationId (pull/build/handover happen outside an
+    // engine operation), or its phases/logs would freeze.
+    if (!running && !selfswapActive) return;
     const timer = setInterval(() => void loadStatus(), 2000);
     return () => clearInterval(timer);
-  }, [running, loadStatus]);
+  }, [running, selfswapActive, loadStatus]);
 
   const onOperatorRecover = useCallback(async () => {
     if (recovering) return;
@@ -591,6 +634,30 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
     if (freshRunningId) {
       checkingRef.current = false;
       await adoptRunning(freshRunningId, freshRunningId === preparedRef.current);
+      return;
+    }
+    if (fresh.updater?.selfswap?.active) {
+      // A self-swap started in another tab (no operation id to
+      // adopt): preparing beside it would race the handover.
+      // loadStatus already stored it, so polling + the live
+      // phase/log card take over from here.
+      checkingRef.current = false;
+      setNotice(
+        "An updater self-swap is already running — showing its live phase. " +
+          "Nothing was checked or prepared beside it.",
+      );
+      return;
+    }
+    if (
+      fresh.updater?.selfswap?.needsOperator ||
+      fresh.updater?.selfswap?.phase === "operator-recovery"
+    ) {
+      checkingRef.current = false;
+      setError(
+        "The updater self-swap needs operator recovery before another " +
+          "update can be checked or run" +
+          (fresh.updater.selfswap.error ? `: ${fresh.updater.selfswap.error}` : "."),
+      );
       return;
     }
     hasCheckedRef.current = true;
@@ -901,7 +968,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
         )}
       </dl>
       <div className="login-actions" style={{ marginTop: 12 }}>
-        <Button variant="primary" type="button" loading={checking} disabled={!canUpdate || !statusLoaded || checking || updating || running} onClick={() => void handleCheck()}>
+        <Button variant="primary" type="button" loading={checking} disabled={!canUpdate || !statusLoaded || checking || updating || running || selfswapNeedsOperator} onClick={() => void handleCheck()}>
           Check for updates
         </Button>
         <Button variant="ghost" type="button" disabled={checking || updating} onClick={() => void loadStatus({ force: true })}>
@@ -925,22 +992,57 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
         </p>
       )}
       {showLiveCard && (
-        <Card title={running || reconnecting ? "Update running" : "Update finished"}>
+        <Card
+          title={
+            running || reconnecting
+              ? "Update running"
+              : selfswapNeedsOperator
+                ? "Operator recovery required"
+                : "Update finished"
+          }
+        >
           <dl className="kv-list">
             <dt>Stage</dt>
             <dd>
-              {reconnecting && running
-                ? "Restarting — reconnecting…"
-                : provisional && running
-                  ? "Candidate healthy — restarting to finish"
-                  : stageLabel(liveStage)}
+              {selfswapActive && selfswapPhase
+                ? `${stageLabel(selfswapPhase)}${reconnecting ? " — reconnecting…" : ""}`
+                : reconnecting && running
+                  ? "Restarting — reconnecting…"
+                  : provisional && running
+                    ? "Candidate healthy — restarting to finish"
+                    : stageLabel(liveStage)}
             </dd>
             <dt>Operation</dt>
-            <dd className="mono">{runningOperationId ?? trackedOpId ?? lastOp?.operationId ?? dockerRun?.operationId ?? "—"}</dd>
+            <dd className="mono">{runningOperationId ?? selfswap?.operationId ?? trackedOpId ?? lastOp?.operationId ?? dockerRun?.operationId ?? "—"}</dd>
+            {selfswap?.candidateCommit && (
+              <>
+                <dt>Candidate commit</dt>
+                <dd className="mono" style={{ wordBreak: "break-all" }}>{selfswap.candidateCommit}</dd>
+              </>
+            )}
           </dl>
+          {selfswapNeedsOperator && (
+            <p className="form-note" role="alert">
+              <strong>Operator recovery required.</strong> The updater
+              self-swap did not finish cleanly
+              {selfswapError ? <>: {selfswapError}</> : "."} Checking or
+              running another update is blocked until an operator reconciles
+              it — do not delete the gate or control volume, and use
+              the phase log below plus the documented recovery
+              procedure.
+            </p>
+          )}
+          {!selfswapNeedsOperator && selfswapError && !selfswapActive && (
+            <p className="form-note" role="alert">
+              {selfswapPhase === "rolled-back"
+                ? "The updater self-swap was rolled back"
+                : "The updater self-swap reported an error"}
+              : {selfswapError}
+            </p>
+          )}
           <pre
             ref={logPaneRef}
-            className="mono"
+            className="mono update-log-pane"
             aria-live="polite"
             aria-label="Live update log"
           >
@@ -952,6 +1054,11 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
           </pre>
           {running && (
             <p className="form-note">
+              {selfswapActive &&
+                "The updater is replacing itself first (pull, build, " +
+                  "handover, health check, prune, promote); its phase " +
+                  "log streams above and this page keeps polling even " +
+                  "while no update operation is running. "}
               The container restarts twice during an update (candidate
               start, then final promotion), so this page will briefly
               lose contact each time and reconnect on its own. Ordinary
@@ -1023,7 +1130,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
               variant="primary"
               type="button"
               loading={updating}
-              disabled={!canUpdate || !statusLoaded || updating || checking || running || updaterUnavailable || previousMismatch}
+              disabled={!canUpdate || !statusLoaded || updating || checking || running || selfswapNeedsOperator || updaterUnavailable || previousMismatch}
               onClick={() => void handleUpdateNow()}
             >
               {running
@@ -1097,13 +1204,16 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
           )}
         </Card>
       )}
-      {(updater?.gated || updater?.needsOperator) && !running && canUpdate && (
+      {(updater?.gated || updater?.needsOperator || selfswapNeedsOperator) && !running && canUpdate && (
         <Card title="Operator recovery required">
           <p className="form-note" role="alert">
             {updater?.gated
               ? "The deployment is gated but no update operation is running. Ordinary writes stay refused until the gate is reconciled — never by deleting the gate file."
-              : "The updater needs operator reconciliation before new updates can run."}
+              : selfswapNeedsOperator
+                ? "The updater self-swap needs operator reconciliation before new updates can run."
+                : "The updater needs operator reconciliation before new updates can run."}
             {updater?.needsOperatorCause ? <> Cause: {updater.needsOperatorCause}</> : null}
+            {selfswapError ? <> Self-swap error: {selfswapError}</> : null}
           </p>
           <p className="form-note">
             Recovery is evidence-bound: it terminalizes a crash-interrupted

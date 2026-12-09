@@ -1,0 +1,559 @@
+// #80 GUI updater self-swap: pull -> rebuild updater -> recreate
+// updater -> (promotion by orchestrator) -> bounded prune, all from
+// Settings -> Updates. A container cannot recreate itself, so the
+// old sidecar builds the candidate updater image, journals intent
+// with exact image/container IDs, and spawns a detached helper
+// (candidate image, docker.sock + journal volume only) that performs
+// the swap. Every Docker mutation is preceded by an fsynced state
+// record (intent) in the journal volume and followed by an outcome
+// record; the surviving sidecar folds the state file into the
+// hash-chained journal on startup. Ambiguous state (Docker reality
+// matches neither old nor candidate) stops at operator-recovery:
+// nothing is deleted and prune never runs.
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import { canonicalJSON, sha256hex, nowISO, fsyncDir } from './canonical.mjs';
+import { scrubLogLine } from './livelog.mjs';
+import { updateEnvCas } from './envfile.mjs';
+import { runArgvChecked } from './compose.mjs';
+
+export const SELFSWAP_STATE_FILE = 'selfswap-state.json';
+export const SELFSWAP_ACTIVE_PHASES = ['pull', 'build-updater', 'intent-prepared',
+  'helper-started', 'stop-old', 'rename-old', 'create-new', 'start-new',
+  'health', 'retag', 'remove-old', 'rollback'];
+export const SELFSWAP_TERMINAL_PHASES = ['complete', 'rolled-back', 'failed', 'operator-recovery', 'skipped'];
+export const CHECKSUM_KEYS = ['DOCKER_CLI_SHA256', 'COMPOSE_CLI_SHA256'];
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const COMMIT_RE = /^[0-9a-f]{40}$/;
+
+export const selfswapStatePath = (journalDir) => path.join(journalDir, SELFSWAP_STATE_FILE);
+
+export function readSelfSwapState(journalDir) {
+  const file = selfswapStatePath(journalDir);
+  if (!fs.existsSync(file)) return null;
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (e) { return { phase: 'operator-recovery', error: `selfswap state unreadable: ${e.message}`, logTail: [] }; }
+}
+
+// Atomic fsynced state write: temp + fsync + rename + fsync dir, so a
+// kill at any boundary leaves either the previous or the new record.
+export function writeSelfSwapState(journalDir, state) {
+  fs.mkdirSync(journalDir, { recursive: true });
+  const file = selfswapStatePath(journalDir);
+  const tmp = `${file}.tmp-${process.pid}`;
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try { fs.writeSync(fd, canonicalJSON(state) + '\n'); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
+  fs.renameSync(tmp, file);
+  fsyncDir(journalDir);
+  return state;
+}
+
+export function parseEnvFile(content) {
+  const out = {};
+  for (const line of String(content || '').split('\n')) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/);
+    if (m) out[m[1]] = m[2].trim().replace(/^["']|["']$/g, '');
+  }
+  return out;
+}
+
+// Checksums fail closed: both must be exact sha256 hex from .env or
+// the sidecar environment; values sourced only from the environment
+// are persisted into .env atomically (CAS, exact ownership) before
+// any build, so the next GUI rebuild does not depend on a shell
+// export. Never invented, never skipped.
+export function resolveChecksums({ envPath, env = {}, operatorUid = null, journal = null, operationId = null }) {
+  const fromFile = fs.existsSync(envPath) ? parseEnvFile(fs.readFileSync(envPath, 'utf8')) : {};
+  const values = {}; const persist = {};
+  for (const k of CHECKSUM_KEYS) {
+    const v = (fromFile[k] || env[k] || '').toLowerCase();
+    if (!SHA256_RE.test(v)) {
+      throw new Error(`${k} is missing or not a sha256 hex digest in .env/environment; refusing GUI updater rebuild (checksums fail closed)`);
+    }
+    values[k] = v;
+    if (fromFile[k]?.toLowerCase() !== v) persist[k] = v;
+  }
+  if (Object.keys(persist).length) {
+    updateEnvCas(envPath, persist, { operatorUid, journal, operationId });
+  }
+  return values;
+}
+
+function containerName(c) { return (c?.Name || c?.Names?.[0] || '').replace(/^\//, ''); }
+
+// Normalized config identity: the fields that must survive a swap /
+// rollback exactly (image excluded — that is what changes).
+export function configIdentity(inspect) {
+  const cfg = inspect?.Config || {}; const host = inspect?.HostConfig || {};
+  const env = (cfg.Env || []).filter((e) => !/^MOLECULE_UPDATER_(IMAGE_ID|COMMIT)=/.test(e)).sort();
+  return {
+    env, labels: Object.fromEntries(Object.entries(cfg.Labels || {})
+      .filter(([k]) => k !== 'molecule.update.selfswap')),
+    entrypoint: cfg.Entrypoint || null,
+    cmd: cfg.Cmd || null, user: cfg.User || '',
+    binds: [...(host.Binds || [])].sort(),
+    mounts: (host.Mounts || []).map((m) => `${m.Type}:${m.Source || m.Name || ''}:${m.Target}:${m.ReadOnly ? 'ro' : 'rw'}`).sort(),
+    capAdd: [...(host.CapAdd || [])].sort(), capDrop: [...(host.CapDrop || [])].sort(),
+    groupAdd: [...(host.GroupAdd || [])].sort(),
+    securityOpt: [...(host.SecurityOpt || [])].sort(),
+    restart: host.RestartPolicy?.Name || '', readOnly: !!host.ReadonlyRootfs,
+    networks: Object.keys(inspect?.NetworkSettings?.Networks || {}).sort(),
+  };
+}
+export const configHash = (inspect) => sha256hex(canonicalJSON(configIdentity(inspect)));
+
+// Create-spec for the replacement updater: old container's exact
+// config, candidate image, identity env for the health gate, network
+// aliases preserved (molecule-updater DNS on the internal network).
+export function replacementSpec(oldInspect, { candidateImageId, candidateCommit }) {
+  const cfg = oldInspect.Config || {}; const host = oldInspect.HostConfig || {};
+  const env = (cfg.Env || []).filter((e) => !/^MOLECULE_UPDATER_(IMAGE_ID|COMMIT)=/.test(e));
+  env.push(`MOLECULE_UPDATER_IMAGE_ID=${candidateImageId}`);
+  env.push(`MOLECULE_UPDATER_COMMIT=${candidateCommit}`);
+  const endpoints = {};
+  for (const [net, ep] of Object.entries(oldInspect.NetworkSettings?.Networks || {})) {
+    endpoints[net] = { Aliases: [...new Set([...(ep.Aliases || []), 'molecule-updater'])] };
+  }
+  return {
+    Image: candidateImageId,
+    Env: env,
+    Labels: { ...(cfg.Labels || {}), 'molecule.update.selfswap': 'true' },
+    Entrypoint: cfg.Entrypoint || undefined,
+    Cmd: cfg.Cmd || undefined,
+    User: cfg.User || undefined,
+    HostConfig: {
+      Binds: host.Binds || undefined, Mounts: host.Mounts || undefined,
+      CapAdd: host.CapAdd || undefined, CapDrop: host.CapDrop || undefined,
+      GroupAdd: host.GroupAdd || undefined, SecurityOpt: host.SecurityOpt || undefined,
+      RestartPolicy: host.RestartPolicy || { Name: 'unless-stopped' },
+      ReadonlyRootfs: !!host.ReadonlyRootfs, Tmpfs: host.Tmpfs || undefined,
+      PidsLimit: host.PidsLimit || undefined, Memory: host.Memory || undefined,
+      NanoCpus: host.NanoCpus || undefined,
+      NetworkMode: host.NetworkMode && host.NetworkMode !== 'default' ? host.NetworkMode : undefined,
+    },
+    NetworkingConfig: Object.keys(endpoints).length ? { EndpointsConfig: endpoints } : undefined,
+  };
+}
+
+export function helperSpec({ candidateImageId, operationId, journalVolume, projectDirectory,
+                             socketGid = null, internalNetwork = null }) {
+  const mounts = [
+    { Type: 'bind', Source: '/var/run/docker.sock', Target: '/var/run/docker.sock' },
+    { Type: 'volume', Source: journalVolume, Target: '/journal' },
+  ];
+  if (projectDirectory) mounts.push({ Type: 'bind', Source: projectDirectory, Target: projectDirectory });
+  return {
+    Image: candidateImageId,
+    User: '10003:10003',
+    Entrypoint: ['node', '/opt/updater/selfswap-helper.mjs'],
+    Env: ['MOLECULE_UPDATER_JOURNAL_DIR=/journal'],
+    Labels: {
+      'molecule.update.selfswap-helper': 'true',
+      'molecule.update.selfswap-operation': operationId,
+      // Deliberately NOT molecule.update.helper=true: orphan cleanup
+      // must never kill the swap helper mid-handover.
+    },
+    HostConfig: {
+      Mounts: mounts,
+      CapDrop: ['ALL'],
+      GroupAdd: socketGid ? [String(socketGid)] : undefined,
+      SecurityOpt: ['no-new-privileges:true'],
+      ReadonlyRootfs: true,
+      Tmpfs: { '/tmp': 'rw,noexec,nosuid,size=64m' },
+      RestartPolicy: { Name: 'no' },
+      NetworkMode: internalNetwork || undefined,
+    },
+  };
+}
+
+async function defaultHealthProbe({ expectedImageId, expectedCommit, journalSeqAtIntent }) {
+  const body = await new Promise((resolve, reject) => {
+    const req = http.get('http://molecule-updater:8791/status', { timeout: 5000 }, (res) => {
+      let data = ''; res.on('data', (c) => { data += c; });
+      res.on('end', () => { try { resolve(JSON.parse(data)); } catch (e) { reject(e); } });
+    });
+    req.on('timeout', () => req.destroy(new Error('status probe timed out')));
+    req.on('error', reject);
+  });
+  return verifyHealthStatus(body, { expectedImageId, expectedCommit, journalSeqAtIntent });
+}
+
+// Health gate identity: the answering sidecar must be the candidate
+// (exact image ID + commit), journal verified and at/after the swap
+// intent, adopted, and not already demanding an operator.
+export function verifyHealthStatus(status, { expectedImageId, expectedCommit, journalSeqAtIntent = 0 }) {
+  const problems = [];
+  if (!status || typeof status !== 'object') problems.push('status unavailable');
+  else {
+    if (status.updaterImageId !== expectedImageId) problems.push(`updater image ${status.updaterImageId} != candidate ${expectedImageId}`);
+    if (expectedCommit && status.updaterCommit !== expectedCommit) problems.push(`updater commit ${status.updaterCommit} != ${expectedCommit}`);
+    if (status.journal?.error) problems.push(`journal error: ${status.journal.error}`);
+    if ((status.journal?.records ?? 0) < journalSeqAtIntent) problems.push('journal behind swap intent');
+    if (!status.adopted) problems.push('sidecar not adopted');
+    if (status.needsOperator) problems.push(`needsOperator: ${status.needsOperatorCause || 'unknown'}`);
+  }
+  return { ok: problems.length === 0, problems, status: status || null };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// The helper-side state machine. Pure over injected docker/health so
+// kill-boundary tests can crash between every transition and resume.
+export class SelfSwapMachine {
+  constructor({ docker, journalDir, healthProbe = defaultHealthProbe,
+                healthTimeoutMs = 180000, pollMs = 2000, clock = () => new Date(),
+                crashAfter = null }) {
+    this.docker = docker; this.journalDir = journalDir;
+    this.healthProbe = healthProbe; this.healthTimeoutMs = healthTimeoutMs;
+    this.pollMs = pollMs; this.clock = clock; this.crashAfter = crashAfter;
+  }
+  load() { return readSelfSwapState(this.journalDir); }
+  save(state, phase, message) {
+    state.phase = phase; state.updatedAt = nowISO(this.clock());
+    if (message) {
+      state.logTail = [...(state.logTail || []), scrubLogLine(`— ${phase}: ${message}`)].slice(-200);
+    }
+    writeSelfSwapState(this.journalDir, state);
+    if (this.crashAfter === phase) throw new Error(`simulated crash after ${phase}`);
+    return state;
+  }
+  async byName(name) {
+    const list = await this.docker.listContainers({ all: true });
+    const hit = (list || []).find((c) => containerName(c) === name ||
+      (c.Names || []).some((n) => n.replace(/^\//, '') === name));
+    return hit ? this.docker.inspectContainer(hit.Id) : null;
+  }
+  async waitHealth(state, imageId, commit) {
+    const deadline = Date.now() + this.healthTimeoutMs;
+    let last = null;
+    while (Date.now() <= deadline) {
+      try {
+        last = await this.healthProbe({ expectedImageId: imageId, expectedCommit: commit,
+          journalSeqAtIntent: state.journalSeqAtIntent || 0 });
+        if (last.ok) return last;
+      } catch (e) { last = { ok: false, problems: [e.message] }; }
+      if (this.pollMs) await sleep(this.pollMs);
+    }
+    return last || { ok: false, problems: ['health probe never answered'] };
+  }
+  ambiguous(state, why) {
+    state.error = why; state.needsOperator = true;
+    return this.save(state, 'operator-recovery',
+      `${why}; nothing deleted, prune refused — operator recovery required`);
+  }
+  // Reconcile Docker reality against the journaled intent. Returns
+  // 'proceed' | 'rollback' | terminal state. Any reality matching
+  // neither old nor candidate is ambiguous.
+  async reconcile(state) {
+    const canonical = await this.byName(state.containerName);
+    const previous = await this.byName(state.previousName);
+    const known = new Set([state.oldContainerId, state.newContainerId].filter(Boolean));
+    for (const c of [canonical, previous]) {
+      if (c && !known.has(c.Id) && c.Image !== state.oldImageId && c.Image !== state.candidateImageId) {
+        return this.ambiguous(state, `container ${containerName(c)} (${c.Id}) image ${c.Image} matches neither old ${state.oldImageId} nor candidate ${state.candidateImageId}`);
+      }
+    }
+    if (canonical?.State?.Running && previous?.State?.Running) {
+      return this.ambiguous(state, 'both canonical and previous updater containers are running');
+    }
+    if (!canonical && !previous && state.phase !== 'intent-prepared') {
+      return this.ambiguous(state, 'neither canonical nor previous updater container exists');
+    }
+    return null;
+  }
+  async run() {
+    let state = this.load();
+    if (!state) throw new Error('no selfswap state; helper refusing');
+    if (SELFSWAP_TERMINAL_PHASES.includes(state.phase)) return state;
+    const amb = await this.reconcile(state);
+    if (amb) return amb;
+    try {
+      return await this.swap(state);
+    } catch (e) {
+      if (/simulated crash/.test(e.message)) throw e;
+      state = this.load() || state;
+      if (SELFSWAP_TERMINAL_PHASES.includes(state.phase)) return state;
+      return this.rollback(state, e.message);
+    }
+  }
+  async swap(state) {
+    const d = this.docker;
+    // stop-old (intent recorded before mutation)
+    let canonical = await this.byName(state.containerName);
+    if (canonical && canonical.Id === state.oldContainerId && canonical.State?.Running) {
+      this.save(state, 'stop-old', `stopping ${state.containerName} (${state.oldContainerId})`);
+      await d.stopContainer(state.oldContainerId, 30);
+    }
+    // rename-old frees the canonical name deterministically
+    canonical = await this.byName(state.containerName);
+    let previous = await this.byName(state.previousName);
+    if (canonical && canonical.Id === state.oldContainerId && !previous) {
+      this.save(state, 'rename-old', `${state.containerName} -> ${state.previousName}`);
+      await d.renameContainer(state.oldContainerId, state.previousName);
+      previous = await this.byName(state.previousName);
+    }
+    // create-new from the exact old config snapshot
+    canonical = await this.byName(state.containerName);
+    if (!canonical) {
+      this.save(state, 'create-new', `creating ${state.containerName} from candidate ${state.candidateImageId}`);
+      const created = await d.createContainer(state.containerName,
+        replacementSpec(state.oldInspect, state));
+      state.newContainerId = created.Id || created.id;
+      this.save(state, 'create-new', `created ${state.newContainerId}`);
+      canonical = await this.byName(state.containerName);
+    } else if (canonical.Image !== state.candidateImageId) {
+      return this.ambiguous(state, `canonical container image ${canonical.Image} is not the candidate`);
+    }
+    state.newContainerId = canonical.Id;
+    if (configHash(canonical) !== state.configHash) {
+      throw new Error('new updater config does not match the old config snapshot');
+    }
+    if (!canonical.State?.Running) {
+      this.save(state, 'start-new', `starting candidate updater ${canonical.Id}`);
+      await d.startContainer(canonical.Id);
+    }
+    this.save(state, 'health', 'waiting for candidate sidecar identity/journal health');
+    const health = await this.waitHealth(state, state.candidateImageId, state.candidateCommit);
+    if (!health.ok) throw new Error(`candidate health failed: ${health.problems.join('; ')}`);
+    state.health = { ok: true, at: nowISO(this.clock()) };
+    this.save(state, 'retag', 'candidate -> molecule-updater:current, old -> :previous');
+    await d.tagImage(state.candidateImageId, 'molecule-updater', 'current');
+    await d.tagImage(state.oldImageId, 'molecule-updater', 'previous');
+    previous = await this.byName(state.previousName);
+    if (previous) {
+      this.save(state, 'remove-old', `removing previous container ${previous.Id} (image retained as :previous)`);
+      await d.removeContainer(previous.Id);
+    }
+    state.needsOperator = false; state.error = null;
+    return this.save(state, 'complete',
+      `updater now ${state.candidateCommit.slice(0, 12)} (${state.candidateImageId})`);
+  }
+  async rollback(state, reason) {
+    const d = this.docker;
+    state.error = reason;
+    this.save(state, 'rollback', `rolling back: ${reason}`);
+    const amb = await this.reconcile(state).catch(() => null);
+    if (amb) return amb;
+    const canonical = await this.byName(state.containerName);
+    const previous = await this.byName(state.previousName);
+    if (canonical && canonical.Id !== state.oldContainerId) {
+      if (canonical.State?.Running) await d.stopContainer(canonical.Id, 10).catch(() => {});
+      await d.removeContainer(canonical.Id);
+    }
+    let restored = await this.byName(state.containerName);
+    if (!restored && previous) {
+      await d.renameContainer(previous.Id, state.containerName);
+      restored = await this.byName(state.containerName);
+    }
+    if (!restored) return this.ambiguous(state, 'rollback found no previous updater to restore');
+    if (restored.Image !== state.oldImageId) {
+      return this.ambiguous(state, `restored container image ${restored.Image} != old ${state.oldImageId}`);
+    }
+    if (configHash(restored) !== state.configHash) {
+      return this.ambiguous(state, 'restored updater config differs from the snapshot');
+    }
+    if (!restored.State?.Running) await d.startContainer(restored.Id);
+    const health = await this.waitHealth(state, state.oldImageId, state.oldCommit || null);
+    if (!health.ok) {
+      return this.ambiguous(state, `previous updater restored but health failed: ${health.problems.join('; ')}`);
+    }
+    await d.tagImage(state.oldImageId, 'molecule-updater', 'current');
+    state.needsOperator = false;
+    return this.save(state, 'rolled-back', `previous updater restored and healthy (${reason})`);
+  }
+}
+
+// Bounded prune by exact image IDs only: dangling (untagged) images
+// not used by any container, never current/previous/candidate/helper,
+// capped count. Intent (exact IDs) journaled before any deletion.
+export async function boundedPrune({ docker, journal, operationId = null, maxImages = 20 }) {
+  const images = await docker.listImages({ dangling: true });
+  const containers = await docker.listContainers({ all: true });
+  const inUse = new Set((containers || []).map((c) => c.ImageID || c.Image));
+  const protectedIds = new Set();
+  for (const ref of ['molecule-updater:current', 'molecule-updater:previous',
+                     'molecule-web:current', 'molecule-web:previous']) {
+    const id = await docker.imageIdOf(ref).catch(() => null);
+    if (id) protectedIds.add(id);
+  }
+  const eligible = (images || [])
+    .filter((i) => i.Id && !inUse.has(i.Id) && !protectedIds.has(i.Id) &&
+      !(i.RepoTags || []).some((t) => t && t !== '<none>:<none>') &&
+      !(i.Labels && i.Labels['molecule.update.selfswap-helper'] === 'true'))
+    .slice(0, maxImages);
+  const ids = eligible.map((i) => i.Id);
+  const intent = journal ? journal.intent('bounded-prune', { operationId, imageIds: ids }) : null;
+  const removed = []; const failures = [];
+  for (const id of ids) {
+    try { await docker.deleteImage(id); removed.push(id); }
+    catch (e) { failures.push({ id, error: e.message }); }
+  }
+  if (journal) journal.outcome('bounded-prune', {
+    operationId, intentSeq: intent?.seq ?? null, removed, failures });
+  return { removed, failures, considered: (images || []).length };
+}
+
+// Old-sidecar entry: auth + single-flight + pull + build + intent +
+// helper spawn. Returns immediately after helper start; the GUI
+// polls /status (served by whichever sidecar is canonical).
+export class SelfSwapStarter {
+  constructor({ cfg, journal, docker, engine, runner = runArgvChecked, clock = () => new Date() }) {
+    this.cfg = cfg; this.journal = journal; this.docker = docker;
+    this.engine = engine; this.runner = runner; this.clock = clock;
+    this.inFlight = null;
+  }
+  state() { return readSelfSwapState(this.cfg.journalDir); }
+  async start({ operationId, candidateCommit, sessionToken }) {
+    if (!operationId || !COMMIT_RE.test(candidateCommit || '')) {
+      throw new Error('operationId and exact candidateCommit required');
+    }
+    const me = await this.engine.authMe(sessionToken);
+    if (!(me.permissions || []).includes('update:admin')) {
+      throw new Error(`approver ${me.username} lacks update:admin`);
+    }
+    const existing = this.state();
+    if (this.inFlight || (existing && SELFSWAP_ACTIVE_PHASES.includes(existing.phase))) {
+      if (existing?.operationId === operationId) return { accepted: true, alreadyRunning: true, selfswap: existing };
+      throw new Error(`updater self-swap already in flight (${existing?.phase || 'starting'})`);
+    }
+    // Pull+build runs in the background (minutes); phases/log are
+    // in the state file for GUI polling. Single-flight held until
+    // the helper is spawned or the attempt fails terminally.
+    this.inFlight = operationId;
+    const started = await this.prepare({ operationId, candidateCommit, approver: me.username })
+      .catch((e) => { this.inFlight = null; throw e; });
+    if (started.skipped) { this.inFlight = null; return started; }
+    this.background = this.startInner(started.base)
+      .catch((e) => {
+        const st = this.state() || started.base;
+        st.phase = 'failed'; st.error = e.message;
+        st.logTail = [...(st.logTail || []), scrubLogLine(`— failed: ${e.message}`)].slice(-200);
+        writeSelfSwapState(this.cfg.journalDir, st);
+        this.journal.observation('selfswap-failed', { operationId, error: e.message });
+      })
+      .finally(() => { this.inFlight = null; });
+    return { accepted: true, selfswap: started.base };
+  }
+  async ownContainer() {
+    const list = await this.docker.listContainers({ all: true, filters: {
+      label: [`com.docker.compose.project=${this.cfg.projectName}`,
+              'com.docker.compose.service=molecule-updater'] } });
+    if (!list?.length) throw new Error('updater container not found by compose labels; refusing self-swap');
+    if (list.length > 1) throw new Error('multiple updater containers; refusing self-swap');
+    return this.docker.inspectContainer(list[0].Id);
+  }
+  async prepare({ operationId, candidateCommit, approver }) {
+    const cfg = this.cfg;
+    const old = await this.ownContainer();
+    const oldRevision = old.Config?.Labels?.['org.opencontainers.image.revision'] || null;
+    const base = {
+      operationId, candidateCommit, approver, phase: 'pull',
+      containerName: containerName(old),
+      previousName: `${containerName(old)}-previous-${operationId.slice(0, 8)}`,
+      oldContainerId: old.Id, oldImageId: old.Image, oldCommit: oldRevision,
+      newContainerId: null, candidateImageId: null, configHash: configHash(old),
+      oldInspect: old, journalSeqAtIntent: null, logTail: [], error: null,
+      needsOperator: false, startedAt: nowISO(this.clock()),
+    };
+    if (oldRevision === candidateCommit) {
+      base.phase = 'skipped';
+      writeSelfSwapState(cfg.journalDir, base);
+      this.journal.observation('selfswap-skipped', { operationId, candidateCommit,
+        reason: 'updater already at candidate commit' });
+      return { accepted: true, skipped: true, selfswap: base };
+    }
+    writeSelfSwapState(cfg.journalDir, base);
+    return { base };
+  }
+  async startInner(base) {
+    const cfg = this.cfg;
+    const { operationId, candidateCommit, approver } = base;
+    const old = base.oldInspect;
+    const save = (phase, msg) => {
+      base.phase = phase; base.updatedAt = nowISO(this.clock());
+      if (msg) base.logTail = [...base.logTail, scrubLogLine(`— ${phase}: ${msg}`)].slice(-200);
+      writeSelfSwapState(cfg.journalDir, base);
+    };
+    save('pull', `pulling ${cfg.projectDirectory} (ff-only)`);
+    const git = (args, opts = {}) => this.runner(
+      ['git', '-c', `safe.directory=${cfg.projectDirectory}`, '-C', cfg.projectDirectory, ...args],
+      { timeoutMs: 300000, ...opts });
+    const dirty = (await git(['status', '--porcelain', '--untracked-files=no'])).stdout.trim();
+    if (dirty) throw new Error(`project checkout is dirty; refusing GUI pull:\n${dirty.slice(0, 500)}`);
+    await git(['pull', '--ff-only']);
+    const head = (await git(['rev-parse', 'HEAD'])).stdout.trim();
+    if (head !== candidateCommit) {
+      throw new Error(`project HEAD ${head} != candidate ${candidateCommit} after ff-only pull; refusing`);
+    }
+    const checksums = resolveChecksums({
+      envPath: path.join(cfg.projectDirectory, '.env'), env: cfg.env || {},
+      operatorUid: cfg.operatorUid, journal: this.journal, operationId });
+    const tag = `molecule-updater:candidate-${candidateCommit.slice(0, 12)}`;
+    save('build-updater', `building ${tag} from Dockerfile.updater`);
+    let lines = 0;
+    await this.runner([cfg.dockerBin || 'docker', 'build', '-f', 'Dockerfile.updater',
+      '--build-arg', `DOCKER_CLI_SHA256=${checksums.DOCKER_CLI_SHA256}`,
+      '--build-arg', `COMPOSE_CLI_SHA256=${checksums.COMPOSE_CLI_SHA256}`,
+      '--build-arg', `MOLECULE_COMMIT=${candidateCommit}`,
+      '-t', tag, '.'],
+      { cwd: cfg.projectDirectory, timeoutMs: cfg.buildTimeoutMs || 1800000,
+        env: { PATH: process.env.PATH, HOME: '/tmp', BUILDKIT_PROGRESS: 'plain' },
+        onLine: (line) => {
+          base.logTail = [...base.logTail, scrubLogLine(line)].slice(-200);
+          if (++lines % 25 === 0) writeSelfSwapState(cfg.journalDir, base);
+        } });
+    const img = await this.docker.inspectImage(tag);
+    if (!img?.Id) throw new Error(`candidate updater image ${tag} not found after build`);
+    if (img.Config?.Labels?.['org.opencontainers.image.revision'] !== candidateCommit) {
+      throw new Error('candidate updater image revision label mismatch; refusing swap');
+    }
+    base.candidateImageId = img.Id;
+    const intent = this.journal.intent('selfswap', {
+      operationId, candidateCommit, candidateImageId: img.Id,
+      oldContainerId: old.Id, oldImageId: old.Image,
+      containerName: base.containerName, previousName: base.previousName,
+      configHash: base.configHash, approver });
+    base.journalSeqAtIntent = intent.seq;
+    save('intent-prepared', `intent journaled seq ${intent.seq}; spawning helper`);
+    const journalVolume = cfg.journalVolumeName ||
+      `${cfg.projectName}_molecule-updater-journal`;
+    const internalNetwork = Object.keys(old.NetworkSettings?.Networks || {})
+      .find((n) => n.includes('molecule-internal')) || null;
+    const helperName = `molecule-updater-selfswap-${operationId.slice(0, 8)}`;
+    const created = await this.docker.createContainer(helperName, helperSpec({
+      candidateImageId: img.Id, operationId, journalVolume,
+      projectDirectory: cfg.projectDirectory,
+      socketGid: (old.HostConfig?.GroupAdd || [])[0] || null,
+      internalNetwork }));
+    base.helperContainerId = created.Id || created.id;
+    save('helper-started', `helper ${base.helperContainerId} starting`);
+    await this.docker.startContainer(base.helperContainerId);
+    return { accepted: true, selfswap: base };
+  }
+}
+
+// Fold a terminal state file into the journal exactly once (the
+// surviving sidecar is the only journal writer after the swap).
+export function reconcileSelfSwapJournal(journal, journalDir) {
+  const state = readSelfSwapState(journalDir);
+  if (!state || !SELFSWAP_TERMINAL_PHASES.includes(state.phase)) return state;
+  const already = (journal.records || []).some((r) =>
+    r.kind === 'outcome' && r.action === 'selfswap' && r.operationId === state.operationId);
+  if (!already && state.phase !== 'skipped') {
+    journal.outcome('selfswap', {
+      operationId: state.operationId, phase: state.phase,
+      candidateCommit: state.candidateCommit, candidateImageId: state.candidateImageId,
+      oldImageId: state.oldImageId, newContainerId: state.newContainerId,
+      error: state.error || null, logTail: state.logTail || [] });
+  }
+  return state;
+}
+
+export function selfswapStatus(journalDir) {
+  const s = readSelfSwapState(journalDir);
+  if (!s) return null;
+  const { oldInspect, ...rest } = s;
+  return { ...rest, active: SELFSWAP_ACTIVE_PHASES.includes(s.phase) };
+}

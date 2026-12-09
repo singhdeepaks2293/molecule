@@ -191,6 +191,16 @@ export class DockerClient {
   }
 
   inspectContainer(id) { return this.request('GET', `/containers/${encodeURIComponent(id)}/json`); }
+  renameContainer(id, name) {
+    return this.request('POST', `/containers/${encodeURIComponent(id)}/rename?name=${encodeURIComponent(name)}`);
+  }
+  createContainer(name, spec) {
+    return this.request('POST', `/containers/create?name=${encodeURIComponent(name)}`, spec);
+  }
+  listImages({ dangling = false } = {}) {
+    const q = dangling ? `?filters=${encodeURIComponent(JSON.stringify({ dangling: ['true'] }))}` : '';
+    return this.request('GET', `/images/json${q}`);
+  }
   listContainers({ all = true, filters = null } = {}) {
     const q = new URLSearchParams({ all: String(all) });
     if (filters) q.set('filters', JSON.stringify(filters));

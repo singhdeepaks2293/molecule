@@ -1,0 +1,198 @@
+// #80 self-swap: journaled idempotent state machine, kill-boundary
+// resume, rollback, ambiguous=operator-recovery, bounded exact prune.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  SelfSwapMachine, SelfSwapStarter, boundedPrune, resolveChecksums,
+  writeSelfSwapState, readSelfSwapState, configHash, verifyHealthStatus,
+} from '../lib/selfswap.mjs';
+import { Journal } from '../lib/journal.mjs';
+
+const CAND = 'c'.repeat(40); const OLD = 'a'.repeat(40);
+function inspect(id, name, image, running = true) {
+  return {
+    Id: id, Name: `/${name}`, Image: image,
+    Config: { Env: ['MOLECULE_PROJECT_DIR=/srv/molecule', 'MOLECULE_OPERATOR_UID=1000'],
+      Labels: { 'com.docker.compose.project': 'molecule',
+        'com.docker.compose.service': 'molecule-updater',
+        'org.opencontainers.image.revision': OLD },
+      Entrypoint: ['/opt/updater/entrypoint.sh'], Cmd: ['node', '/opt/updater/sidecar.mjs'], User: '' },
+    HostConfig: { Binds: ['/var/run/docker.sock:/var/run/docker.sock'],
+      Mounts: [{ Type: 'volume', Source: 'molecule_molecule-updater-journal', Target: '/journal' }],
+      CapAdd: ['CHOWN', 'SETGID', 'SETUID'], CapDrop: ['ALL'], GroupAdd: ['992'],
+      SecurityOpt: ['no-new-privileges:true'], RestartPolicy: { Name: 'unless-stopped' },
+      ReadonlyRootfs: true },
+    NetworkSettings: { Networks: { 'molecule_molecule-internal': { Aliases: ['molecule-updater'] } } },
+    State: { Running: running },
+  };
+}
+class FakeDocker {
+  constructor() {
+    this.containers = new Map();
+    this.images = new Map([['sha256:old', { Id: 'sha256:old', RepoTags: ['molecule-updater:current'] }],
+      ['sha256:cand', { Id: 'sha256:cand', RepoTags: [] }]]);
+    this.tags = new Map([['molecule-updater:current', 'sha256:old']]);
+    this.deleted = []; this.seq = 0;
+    const old = inspect('old1', 'molecule-molecule-updater-1', 'sha256:old');
+    this.containers.set('old1', old);
+  }
+  async listContainers({ filters } = {}) {
+    let all = [...this.containers.values()];
+    if (filters?.label) all = all.filter((c) => filters.label.every((l) => {
+      const [k, v] = l.split('='); return c.Config.Labels[k] === v;
+    }));
+    return all.map((c) => ({ Id: c.Id, Names: [c.Name], Image: c.Image,
+      ImageID: c.Image, Labels: c.Config.Labels, State: c.State.Running ? 'running' : 'exited' }));
+  }
+  async inspectContainer(id) {
+    const c = this.containers.get(id);
+    if (!c) { const e = new Error('no such container'); e.status = 404; throw e; }
+    return structuredClone(c);
+  }
+  async inspectImage(ref) {
+    const id = this.tags.get(ref) || ref;
+    const img = this.images.get(id);
+    return img ? { ...img, Config: { Labels: { 'org.opencontainers.image.revision': CAND } } } : null;
+  }
+  async imageIdOf(ref) { return this.tags.get(ref) || null; }
+  async tagImage(id, repo, tag) { this.tags.set(`${repo}:${tag}`, id); }
+  async stopContainer(id) { this.containers.get(id).State.Running = false; }
+  async startContainer(id) { this.containers.get(id).State.Running = true; }
+  async renameContainer(id, name) { this.containers.get(id).Name = `/${name}`; }
+  async removeContainer(id) { this.deleted.push(id); this.containers.delete(id); }
+  async createContainer(name, spec) {
+    const id = `new${++this.seq}`;
+    const c = inspect(id, name, spec.Image, false);
+    c.Config.Env = spec.Env; c.Config.Labels = spec.Labels;
+    c.Config.Entrypoint = spec.Entrypoint; c.Config.Cmd = spec.Cmd; c.Config.User = spec.User || '';
+    this.containers.set(id, c);
+    return { Id: id };
+  }
+  async listImages() { return [...this.images.values()].filter((i) => !(i.RepoTags || []).some((t) => t && t !== '<none>:<none>')); }
+  async deleteImage(id) { this.deleted.push(id); this.images.delete(id); }
+}
+function setup(healthOk = true) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'selfswap-'));
+  const docker = new FakeDocker();
+  const old = docker.containers.get('old1');
+  const state = {
+    operationId: 'op-12345678', candidateCommit: CAND, phase: 'intent-prepared',
+    containerName: 'molecule-molecule-updater-1',
+    previousName: 'molecule-molecule-updater-1-previous-op-12345',
+    oldContainerId: 'old1', oldImageId: 'sha256:old', oldCommit: OLD,
+    newContainerId: null, candidateImageId: 'sha256:cand',
+    configHash: configHash(old), oldInspect: structuredClone(old),
+    journalSeqAtIntent: 5, logTail: [], error: null, needsOperator: false,
+  };
+  writeSelfSwapState(dir, state);
+  const healthProbe = async ({ expectedImageId, expectedCommit }) => ({
+    ok: healthOk || expectedImageId === 'sha256:old',
+    problems: healthOk || expectedImageId === 'sha256:old' ? [] : ['identity mismatch'],
+    expectedImageId, expectedCommit });
+  return { dir, docker, healthProbe };
+}
+const machine = (s, extra = {}) => new SelfSwapMachine({
+  docker: s.docker, journalDir: s.dir, healthProbe: s.healthProbe, pollMs: 1, healthTimeoutMs: 50, ...extra });
+
+test('swap completes: canonical=candidate running, retagged, old container removed', async () => {
+  const s = setup();
+  const end = await machine(s).run();
+  assert.equal(end.phase, 'complete');
+  const names = [...s.docker.containers.values()];
+  assert.equal(names.length, 1);
+  assert.equal(names[0].Image, 'sha256:cand'); assert.ok(names[0].State.Running);
+  assert.equal(s.docker.tags.get('molecule-updater:current'), 'sha256:cand');
+  assert.equal(s.docker.tags.get('molecule-updater:previous'), 'sha256:old');
+  assert.ok(end.logTail.some((l) => l.includes('complete')));
+});
+
+for (const crash of ['stop-old', 'rename-old', 'create-new', 'start-new', 'health', 'retag', 'remove-old']) {
+  test(`kill after ${crash}: resume converges idempotently`, async () => {
+    const s = setup();
+    await assert.rejects(machine(s, { crashAfter: crash }).run(), /simulated crash/, JSON.stringify(readSelfSwapState(s.dir)));
+    const end = await machine(s).run();
+    assert.equal(end.phase, 'complete', `after ${crash}: ${end.error}`);
+    const running = [...s.docker.containers.values()].filter((c) => c.State.Running);
+    assert.equal(running.length, 1); assert.equal(running[0].Image, 'sha256:cand');
+  });
+}
+
+test('candidate health failure rolls back to previous + config verified', async () => {
+  const s = setup(false);
+  const end = await machine(s).run();
+  assert.equal(end.phase, 'rolled-back');
+  const names = [...s.docker.containers.values()];
+  assert.equal(names.length, 1);
+  assert.equal(names[0].Id, 'old1'); assert.ok(names[0].State.Running);
+  assert.equal(configHash(names[0]), end.configHash);
+  assert.equal(s.docker.tags.get('molecule-updater:current'), 'sha256:old');
+});
+
+test('ambiguous reality -> operator-recovery, nothing deleted', async () => {
+  const s = setup();
+  const alien = inspect('alien1', 'molecule-molecule-updater-1', 'sha256:alien');
+  s.docker.containers.set('alien1', alien);
+  s.docker.containers.get('old1').Name = '/other';
+  const end = await machine(s).run();
+  assert.equal(end.phase, 'operator-recovery');
+  assert.ok(end.needsOperator);
+  assert.deepEqual(s.docker.deleted, []);
+});
+
+test('health gate verifies identity, journal, operator state', () => {
+  const good = { updaterImageId: 'sha256:cand', updaterCommit: CAND,
+    journal: { records: 9 }, adopted: true, needsOperator: false };
+  assert.ok(verifyHealthStatus(good, { expectedImageId: 'sha256:cand', expectedCommit: CAND, journalSeqAtIntent: 5 }).ok);
+  assert.ok(!verifyHealthStatus({ ...good, updaterImageId: 'sha256:old' },
+    { expectedImageId: 'sha256:cand', expectedCommit: CAND }).ok);
+  assert.ok(!verifyHealthStatus({ ...good, journal: { records: 2 } },
+    { expectedImageId: 'sha256:cand', expectedCommit: CAND, journalSeqAtIntent: 5 }).ok);
+});
+
+test('checksums fail closed; env-sourced values persisted atomically', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'env-'));
+  const envPath = path.join(dir, '.env');
+  fs.writeFileSync(envPath, 'FOO=bar\n');
+  assert.throws(() => resolveChecksums({ envPath, env: {}, operatorUid: 1000 }), /fail closed/);
+  const a = 'a'.repeat(64); const b = 'b'.repeat(64);
+  // Running as the test uid: chown to self is the only portable case.
+  const uid = process.getuid();
+  const out = resolveChecksums({ envPath, env: { DOCKER_CLI_SHA256: a, COMPOSE_CLI_SHA256: b }, operatorUid: uid });
+  assert.equal(out.DOCKER_CLI_SHA256, a);
+  const content = fs.readFileSync(envPath, 'utf8');
+  assert.ok(content.includes(`DOCKER_CLI_SHA256=${a}`) && content.includes('FOO=bar'));
+});
+
+test('bounded prune: exact dangling IDs only, protected/in-use excluded, intent journaled', async () => {
+  const s = setup();
+  s.docker.images.set('sha256:dangle', { Id: 'sha256:dangle', RepoTags: ['<none>:<none>'] });
+  s.docker.images.set('sha256:inuse', { Id: 'sha256:inuse', RepoTags: [] });
+  const c = inspect('x1', 'other', 'sha256:inuse'); s.docker.containers.set('x1', c);
+  const journal = new Journal(path.join(s.dir, 'journal.jsonl')); journal.load();
+  const out = await boundedPrune({ docker: s.docker, journal, operationId: 'op-1' });
+  assert.deepEqual(out.removed.sort(), ['sha256:cand', 'sha256:dangle'].sort());
+  assert.ok(s.docker.images.has('sha256:inuse') && s.docker.images.has('sha256:old'));
+  const intent = journal.records.find((r) => r.kind === 'intent' && r.action === 'bounded-prune');
+  assert.deepEqual(intent.imageIds.sort(), out.removed.sort());
+});
+
+test('starter: auth required, single-flight, skipped when already candidate', async () => {
+  const s = setup();
+  const cfg = { journalDir: s.dir, projectName: 'molecule', projectDirectory: s.dir,
+    operatorUid: 1000, env: {}, dockerBin: 'docker' };
+  const journal = new Journal(path.join(s.dir, 'j.jsonl')); journal.load();
+  const noAuth = new SelfSwapStarter({ cfg, journal, docker: s.docker,
+    engine: { authMe: async () => ({ username: 'op', permissions: [] }) } });
+  await assert.rejects(noAuth.start({ operationId: 'op-1', candidateCommit: CAND, sessionToken: 't' }),
+    /lacks update:admin/);
+  fs.unlinkSync(path.join(s.dir, 'selfswap-state.json'));
+  s.docker.containers.get('old1').Config.Labels['org.opencontainers.image.revision'] = CAND;
+  const starter = new SelfSwapStarter({ cfg, journal, docker: s.docker,
+    engine: { authMe: async () => ({ username: 'admin', permissions: ['update:admin'] }) } });
+  const out = await starter.start({ operationId: 'op-2', candidateCommit: CAND, sessionToken: 't' });
+  assert.ok(out.skipped);
+  assert.equal(readSelfSwapState(s.dir).phase, 'skipped');
+});
