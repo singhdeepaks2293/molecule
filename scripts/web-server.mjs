@@ -422,6 +422,25 @@ async function handleOperatorRecover(params) {
       reason: `Update operation ${statusRes.body.runningOperationId} is still running; recovery refuses while a run executes.`,
     });
   }
+  // Stuck operation first: self-swap failed/rolled-back (or caller
+  // names a stuck row) with nothing executing -> cancel-stuck
+  // terminalizes it and reconciles the gate if present.
+  const stuckId = typeof params.operationId === "string" && params.operationId
+    ? params.operationId
+    : (["failed", "rolled-back"].includes(statusRes.body.selfswap?.phase)
+        ? statusRes.body.selfswap.operationId : null);
+  if (stuckId) {
+    const cancel = await sidecarCall("POST", "/operator/cancel-stuck",
+      { operationId: stuckId, sessionToken: sessionId });
+    if (cancel && cancel.status < 400 && (cancel.body?.cancelled || cancel.body?.alreadyTerminal)) {
+      if (!cancel.body.gatePresent) {
+        return apiOk({ recovered: true, ...cancel.body });
+      }
+    } else if (cancel && cancel.status >= 400 && params.operationId) {
+      return apiOk({ recovered: false, code: "RECOVERY_REFUSED",
+        reason: sidecarReason(cancel.body, "Cancel of stuck operation was refused.") });
+    }
+  }
   const gatePresent = statusRes.body.gatePresent === true || statusRes.body.gated === true;
   const payload = { acknowledge: true, sessionToken: sessionId };
   let res = gatePresent
@@ -457,7 +476,12 @@ function continueAfterSelfSwap({ operationId, candidateCommit, sessionId }) {
       const swap = st?.body?.selfswap;
       if (!swap || swap.operationId !== operationId) continue;
       if (swap.active) continue;
-      if (swap.phase !== "complete" && swap.phase !== "skipped") return; // rolled-back/failed: GUI shows it
+      if (swap.phase !== "complete" && swap.phase !== "skipped") {
+        // Terminal-fail the operation so it cannot stick verifying.
+        await sidecarCall("POST", "/operator/cancel-stuck",
+          { operationId, sessionToken: sessionId }).catch(() => {});
+        return;
+      }
       const approvalRes = await sidecarCall("POST", "/approval", {
         operationId, candidateCommit, sessionToken: sessionId });
       if (!approvalRes || approvalRes.status >= 400) return;

@@ -33,7 +33,7 @@ import { readAdoption, readMarker, createAdoption, rotateKeys, recoverFromBundle
 import { reconcileDecision, recoveryByStage } from './lib/reconcile.mjs';
 import { nowISO, sha256hex } from './lib/canonical.mjs';
 import { acquireSingletonLock } from './lib/singleton.mjs';
-import { SelfSwapStarter, selfswapStatus, reconcileSelfSwapJournal, boundedPrune } from './lib/selfswap.mjs';
+import { SelfSwapStarter, selfswapStatus, reconcileSelfSwapJournal, boundedPrune, terminalizeSelfSwapFailure } from './lib/selfswap.mjs';
 
 export function buildSidecar(cfg, overrides = {}) {
   const journal = overrides.journal || new Journal(journalFile(cfg));
@@ -1472,6 +1472,7 @@ export function statusReport(sc) {
           error: repoAdvanceFailed.error ?? null }
       : null,
     stage: selfswap?.active ? selfswap.phase
+      : ['failed','rolled-back'].includes(selfswap?.phase) ? 'failed'
       : sc.orchestrator?.liveLog?.stage ?? sc.orchestrator?.opState ?? sc.orchestrator?.stage ?? null,
     updaterImageId: sc.cfg.updaterImageId ?? null,
     updaterCommit: sc.cfg.updaterCommit ?? null,
@@ -1536,6 +1537,47 @@ export function createHttpServer(sc) {
             const result = await sc.selfswap.start(body);
             return send(res, 202, result);
           } catch (e) { return send(res, 400, { accepted: false, error: e.message }); }
+        }
+        case '/operator/cancel-stuck': {
+          // Cancel/recover a stuck non-terminal operation (e.g.
+          // self-swap checksum failure left it verifying forever).
+          // Refuses while anything actually executes; terminalizes
+          // the row, then evidence-bound gate reconcile if gated.
+          if (!body.operationId || !body.sessionToken) {
+            return send(res, 400, { error: 'operationId, sessionToken required' });
+          }
+          const me = await sc.engine.authMe(body.sessionToken);
+          if (!(me.permissions || []).includes('update:admin')) {
+            return send(res, 403, { error: 'update:admin required' });
+          }
+          if (sc.orchestrator?.runningOperationId) {
+            return send(res, 409, { cancelled: false,
+              error: `operation ${sc.orchestrator.runningOperationId} is running; cancel refused` });
+          }
+          const swap = sc.cfg?.journalDir ? selfswapStatus(sc.cfg.journalDir) : null;
+          if (swap?.active) {
+            return send(res, 409, { cancelled: false, error: 'self-swap active; cancel refused' });
+          }
+          const st = await sc.engine.statusLive(body.operationId, 'verifying');
+          const current = st?.operation?.state ?? st?.state ?? null;
+          if (['promoted','rolled_back','recovery','failed','cancelled'].includes(current)) {
+            return send(res, 200, { cancelled: false, alreadyTerminal: true, operationState: current });
+          }
+          const failedSwap = swap?.operationId === body.operationId &&
+            ['failed','rolled-back'].includes(swap.phase);
+          const outcome = failedSwap ? 'failed' : 'cancelled';
+          const reason = failedSwap
+            ? `updater self-swap ${swap.phase}: ${swap.error || 'see updater journal'}`
+            : `cancelled by ${me.username} (stuck operation recovery)`;
+          await sc.engine.recordOutcome(body.operationId, outcome, current || 'verifying', reason);
+          sc.journal.append('terminal', { operationId: body.operationId, outcome, reason });
+          let gate = null;
+          if (sc.gate?.gatePresent()) {
+            gate = await reconcileTerminalGate(sc, { operationId: body.operationId })
+              .catch((e) => ({ cleared: false, error: e.message }));
+          }
+          return send(res, 200, { cancelled: true, operationId: body.operationId,
+            operationState: outcome, gatePresent: sc.gate ? sc.gate.gatePresent() : null, gate });
         }
         case '/run': {
           if (!sc.orchestrator) return send(res, 503, { error: 'not adopted' });
@@ -1718,7 +1760,10 @@ export async function main(env = process.env) {
   // the bounded exact-ID prune once per promoted operation.
   try {
     if (!sc.journalError) {
-      reconcileSelfSwapJournal(sc.journal, cfg.journalDir);
+      const swapState = reconcileSelfSwapJournal(sc.journal, cfg.journalDir);
+      await terminalizeSelfSwapFailure({ engine: sc.engine, journal: sc.journal, state: swapState })
+        .catch((e) => console.error(JSON.stringify(
+          { msg: 'selfswap terminalize failed', error: e.message })));
       await pruneAfterPromotion(sc).catch((e) =>
         console.error(JSON.stringify({ msg: 'bounded prune failed', error: e.message })));
     }

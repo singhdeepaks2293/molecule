@@ -369,8 +369,17 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
   // self-swap phase wins over both: the swap can still be
   // pruning/promoting after the engine row is terminal, and its
   // phase is the honest live stage then.
+  const stuckOp =
+    !!lastOp && !TERMINAL_STATES.has(lastOp.state) && !runningOperationId &&
+    !selfswapActive &&
+    ((selfswap?.operationId === lastOp.operationId &&
+      (selfswapPhase === "failed" || selfswapPhase === "rolled-back")) ||
+      (!!trackedOp && trackedOp.operationId === lastOp.operationId && !!selfswapError));
   const liveStage =
-    (selfswapActive || selfswapNeedsOperator) && selfswapPhase
+    (selfswapPhase === "failed" || selfswapPhase === "rolled-back") &&
+      selfswap?.operationId === lastOp?.operationId
+      ? "failed"
+      : (selfswapActive || selfswapNeedsOperator) && selfswapPhase
       ? selfswapPhase
       : lastOp && TERMINAL_STATES.has(lastOp.state) && !runningOperationId
         ? lastOp.state
@@ -518,7 +527,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
     setRecovering(true);
     setError(null);
     try {
-      const res = await getApi().operatorRecover();
+      const res = await getApi().operatorRecover(lastOp?.operationId);
       if (res.ok && res.data.recovered) {
         notify("success", "Operator recovery complete — deployment ungated.");
         setNotice(
@@ -539,7 +548,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
       setRecovering(false);
       await loadStatus({ force: true });
     }
-  }, [recovering, loadStatus, notify]);
+  }, [recovering, loadStatus, notify, lastOp?.operationId]);
 
   const adoptRunning = useCallback(
     async (runningId: string | null, sameOperation: boolean) => {
@@ -1204,7 +1213,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
           )}
         </Card>
       )}
-      {(updater?.gated || updater?.needsOperator || selfswapNeedsOperator) && !running && canUpdate && (
+      {((updater?.gated || updater?.needsOperator || selfswapNeedsOperator) && !running || stuckOp) && canUpdate && (
         <Card title="Operator recovery required">
           <p className="form-note" role="alert">
             {updater?.gated
@@ -1227,7 +1236,7 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
             disabled={recovering}
             onClick={() => void onOperatorRecover()}
           >
-            {recovering ? "Recovering…" : "Recover deployment"}
+            {recovering ? "Recovering…" : stuckOp ? "Cancel stuck operation" : "Recover deployment"}
           </button>
         </Card>
       )}

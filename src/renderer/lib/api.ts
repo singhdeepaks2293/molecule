@@ -410,7 +410,7 @@ export interface RendererApi {
   updaterStatus(): Promise<ApiResult<UpdaterStatus>>;
   /** Evidence-bound operator recovery for a gated/needsOperator
    *  deployment (Docker/web only; update:admin verified server-side). */
-  operatorRecover(): Promise<ApiResult<OperatorRecoverResult>>;
+  operatorRecover(operationId?: string): Promise<ApiResult<OperatorRecoverResult>>;
   login(req: { username: string; password: string }): Promise<ApiResult<LoginResponse>>;
   mfaChallenge(req: Omit<MfaChallengeRequest, "sessionId"> & { sessionId?: string }): Promise<ApiResult<LoginResponse>>;
   setupFirstAdmin(req: FirstAdminRequest): Promise<ApiResult<FirstAdminResponse>>;
@@ -1633,12 +1633,12 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
                 }),
               ),
       ),
-    operatorRecover: () =>
+    operatorRecover: (operationId?: string) =>
       authed<OperatorRecoverResult>(
         { recovered: false, unavailable: true, code: "UPDATER_UNAVAILABLE", reason: "No session." },
         (s) =>
           isWebBridge
-            ? invokeOperatorRecover(s)
+            ? invokeOperatorRecover(s, operationId)
             : Promise.resolve(
                 ok<OperatorRecoverResult>({
                   recovered: false,

@@ -196,3 +196,72 @@ test('starter: auth required, single-flight, skipped when already candidate', as
   assert.ok(out.skipped);
   assert.equal(readSelfSwapState(s.dir).phase, 'skipped');
 });
+
+test('checksum failure terminal-fails operation (not stuck verifying)', async () => {
+  const s = setup();
+  const cfg = { journalDir: s.dir, projectName: 'molecule', projectDirectory: s.dir,
+    operatorUid: 1000, env: {}, dockerBin: 'docker' };
+  const journal = new Journal(path.join(s.dir, 'j2.jsonl')); journal.load();
+  const outcomes = [];
+  const engine = {
+    authMe: async () => ({ username: 'admin', permissions: ['update:admin'] }),
+    statusLive: async () => ({ operation: { state: 'verifying' } }),
+    recordOutcome: async (...a) => { outcomes.push(a); },
+  };
+  // runner: git clean + HEAD=candidate, then checksums throw (no .env values)
+  const runner = async (argv) => ({ stdout: argv.includes('rev-parse') ? CAND + '\n' : '' });
+  fs.rmSync(path.join(s.dir, 'selfswap-state.json'), { force: true });
+  const starter = new SelfSwapStarter({ cfg, journal, docker: s.docker, engine, runner });
+  const out = await starter.start({ operationId: 'op-stuck', candidateCommit: CAND, sessionToken: 't' });
+  assert.ok(out.accepted);
+  await starter.background;
+  assert.equal(readSelfSwapState(s.dir).phase, 'failed');
+  assert.match(readSelfSwapState(s.dir).error, /checksums fail closed/);
+  assert.equal(outcomes.length, 1);
+  assert.deepEqual(outcomes[0].slice(0, 3), ['op-stuck', 'failed', 'verifying']);
+  assert.match(outcomes[0][3], /checksums fail closed/);
+  // idempotent: already-terminal operation is not re-recorded
+  const { terminalizeSelfSwapFailure } = await import('../lib/selfswap.mjs');
+  const again = await terminalizeSelfSwapFailure({ engine: {
+    ...engine, statusLive: async () => ({ operation: { state: 'failed' } }) },
+    journal, state: readSelfSwapState(s.dir) });
+  assert.ok(again.alreadyTerminal);
+  assert.equal(outcomes.length, 1);
+});
+
+test('cancel-stuck terminalizes stuck op, refuses while running', async () => {
+  const { createHttpServer } = await import('../sidecar.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cancel-stuck-'));
+  writeSelfSwapState(dir, { operationId: 'op-stuck', phase: 'failed',
+    error: 'checksums fail closed', logTail: [] });
+  const journal = new Journal(path.join(dir, 'j.jsonl')); journal.load();
+  const outcomes = [];
+  const sc = {
+    cfg: { journalDir: dir }, journal, journalError: null,
+    orchestrator: { runningOperationId: null },
+    gate: { gatePresent: () => false },
+    engine: {
+      authMe: async () => ({ username: 'admin', permissions: ['update:admin'] }),
+      statusLive: async () => ({ operation: { state: 'migrating' } }),
+      recordOutcome: async (...a) => { outcomes.push(a); },
+    },
+  };
+  const server = createHttpServer(sc);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    let res = await fetch(base + '/operator/cancel-stuck', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ operationId: 'op-stuck', sessionToken: 't' }) });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.operationState, 'failed');
+    assert.equal(body.gatePresent, false);
+    assert.deepEqual(outcomes[0].slice(0, 3), ['op-stuck', 'failed', 'migrating']);
+    sc.orchestrator.runningOperationId = 'op-live';
+    res = await fetch(base + '/operator/cancel-stuck', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ operationId: 'op-stuck', sessionToken: 't' }) });
+    assert.equal(res.status, 409);
+  } finally { server.close(); }
+});

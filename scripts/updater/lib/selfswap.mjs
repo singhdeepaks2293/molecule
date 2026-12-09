@@ -395,6 +395,32 @@ export async function boundedPrune({ docker, journal, operationId = null, maxIma
   return { removed, failures, considered: (images || []).length };
 }
 
+const TERMINAL_OP_STATES = ['promoted','rolled_back','recovery','failed','cancelled'];
+// A failed/rolled-back self-swap must terminal-fail its engine
+// operation: otherwise the row stays verifying/migrating forever,
+// the GUI derives "running" from it, and Update stays disabled
+// with no retry (live #80 checksum failure). Idempotent.
+export async function terminalizeSelfSwapFailure({ engine, journal = null, state }) {
+  if (!state?.operationId || !['failed','rolled-back'].includes(state.phase)) {
+    return { terminalized: false, reason: 'not a failed self-swap' };
+  }
+  if (!engine?.recordOutcome) return { terminalized: false, reason: 'no engine' };
+  let current = null;
+  try {
+    const st = engine.statusLive ? await engine.statusLive(state.operationId, 'verifying')
+      : await engine.status?.(state.operationId);
+    current = st?.operation?.state ?? st?.state ?? null;
+  } catch { /* fall through: try verifying, the pre-swap state */ }
+  if (current && TERMINAL_OP_STATES.includes(current)) {
+    return { terminalized: false, alreadyTerminal: true, operationState: current };
+  }
+  const reason = `updater self-swap ${state.phase}: ${state.error || 'see updater journal'}`;
+  const expected = current || 'verifying';
+  await engine.recordOutcome(state.operationId, 'failed', expected, reason);
+  journal?.append?.('terminal', { operationId: state.operationId, outcome: 'failed', reason });
+  return { terminalized: true, operationState: 'failed' };
+}
+
 // Old-sidecar entry: auth + single-flight + pull + build + intent +
 // helper spawn. Returns immediately after helper start; the GUI
 // polls /status (served by whichever sidecar is canonical).
@@ -423,15 +449,23 @@ export class SelfSwapStarter {
     // the helper is spawned or the attempt fails terminally.
     this.inFlight = operationId;
     const started = await this.prepare({ operationId, candidateCommit, approver: me.username })
-      .catch((e) => { this.inFlight = null; throw e; });
+      .catch(async (e) => {
+        this.inFlight = null;
+        await terminalizeSelfSwapFailure({ engine: this.engine, journal: this.journal,
+          state: { operationId, phase: 'failed', error: e.message } }).catch(() => {});
+        throw e;
+      });
     if (started.skipped) { this.inFlight = null; return started; }
     this.background = this.startInner(started.base)
-      .catch((e) => {
+      .catch(async (e) => {
         const st = this.state() || started.base;
         st.phase = 'failed'; st.error = e.message;
         st.logTail = [...(st.logTail || []), scrubLogLine(`— failed: ${e.message}`)].slice(-200);
         writeSelfSwapState(this.cfg.journalDir, st);
         this.journal.observation('selfswap-failed', { operationId, error: e.message });
+        await terminalizeSelfSwapFailure({ engine: this.engine, journal: this.journal, state: st })
+          .catch((err) => this.journal.observation('selfswap-terminalize-failed',
+            { operationId, error: err.message }));
       })
       .finally(() => { this.inFlight = null; });
     return { accepted: true, selfswap: started.base };

@@ -687,9 +687,10 @@ export interface OperatorRecoverResult {
 
 export function invokeOperatorRecover(
   sessionId: string,
+  operationId?: string,
 ): Promise<ApiResult<OperatorRecoverResult>> {
   return invokeWeb<OperatorRecoverResult>(
     "app.operatorRecover" as MoleculeMethod,
-    { sessionId, acknowledge: true },
+    { sessionId, acknowledge: true, ...(operationId ? { operationId } : {}) },
   );
 }
