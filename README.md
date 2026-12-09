@@ -19,7 +19,7 @@ no broker is required to run it.
 > (#35) GUI promotion **proven live 2026-12-08** (`7b384d2` →
 > `d182c25`, final-steady-state ok, gate cleared); new GUI live.
 > #37 closed; #35 stays open for drills.** Schema v33 deployed
-> (v34 Qapp #31 in source, awaiting GUI promotion), 479 JSON-RPC methods,
+> (v34 Script #31 in source, awaiting GUI promotion), 479 JSON-RPC methods,
 > 439 registered event types, 21 Kafka topics, 564-entry catalogue,
 > 60 permissions. Current-state detail: `docs/STATUS.md`.
 
@@ -42,8 +42,8 @@ the Molecule Architecture page (artifact `molecule-architecture`).
    transactional outbox + DLQ, in-engine ECA rules), FTS5 search, and
    the Relay supervisor. stdio JSON-RPC 2.0 (NDJSON), `apiVersion: "1"`.
    Schema migrations through v33 deployed (inventory v31, SLA v32, approvals v33;
-   v34 Qapp in source), applied in place on startup.
-   Also in-engine: Automation Studio (catalogue v6), inventory (#30), Qapps (#31,
+   v34 Script in source), applied in place on startup.
+   Also in-engine: Automation Studio (catalogue v6), inventory (#30), Scripts (#31,
    sandboxed propose-only Python analysis), lightweight vault
    module (Phase 1), checks + verification loop.
 3. **Persistence** — one SQLite file: domain tables, outbox, hash-chained

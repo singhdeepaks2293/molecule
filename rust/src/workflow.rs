@@ -1197,7 +1197,7 @@ fn validate_step(
     if action_type == "qapp.run" {
         if crate::qapp::contains_secret_ref(&params) {
             return Err(ApiError::denied(format!(
-                "Workflow step '{key}' (qapp.run) contains $secretRef, which is refused: Qapps never receive secrets"
+                "Workflow step '{key}' (qapp.run) contains $secretRef, which is refused: Scripts never receive secrets"
             )));
         }
         for k in params.as_object().map(|o| o.keys().collect::<Vec<_>>()).unwrap_or_default() {
@@ -2281,7 +2281,7 @@ fn validate_action_versions(
                             s.key
                         ))),
                         Some(None) => return Err(ApiError::validation(format!(
-                            "Workflow step '{}' (qapp.run) pins qapp '{qapp_id}' v{version}, which is not published; workflows may only pin published Qapp versions",
+                            "Workflow step '{}' (qapp.run) pins qapp '{qapp_id}' v{version}, which is not published; workflows may only pin published Script versions",
                             s.key
                         ))),
                         Some(Some(_)) => {}
@@ -3888,7 +3888,7 @@ fn execute_step_action(
     if step.action_type == "qapp.run" && crate::qapp::contains_secret_ref(&params) {
         return StepOutcome::Failed {
             error_code: "QAPP_SECRET_REF_REFUSED".to_string(),
-            message: "$secretRef is refused in qapp.run params: Qapps never receive secrets".to_string(),
+            message: "$secretRef is refused in qapp.run params: Scripts never receive secrets".to_string(),
             retryable: false,
         };
     }
@@ -3929,7 +3929,7 @@ fn execute_step_action(
                 },
                 Ok(run) => StepOutcome::Failed {
                     error_code: run["errorCode"].as_str().unwrap_or("QAPP_RUNTIME_ERROR").to_string(),
-                    message: run["errorMessage"].as_str().unwrap_or("Qapp run failed").to_string(),
+                    message: run["errorMessage"].as_str().unwrap_or("Script run failed").to_string(),
                     retryable: false,
                 },
                 Err(e) => failed_from_api(e),

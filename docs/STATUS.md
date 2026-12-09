@@ -41,15 +41,15 @@ Living snapshot. Honest labels: *done* = built + parent-verified;
   (final P0s fixed), promoted live `32d71e1`, schema v33, gate
   cleared, tailErrors empty, Admin verified 2026-12-09; issues closed.
   Inventory #30 included (migration v31); SLA v32; approvals v33.
-- **Counts:** schema v33 deployed (v34 Qapp #31 in source, awaiting
+- **Counts:** schema v33 deployed (v34 Script #31 in source, awaiting
   GUI promotion) · 479 methods · 439 event types ·
   564 catalogue entries · 21 topics · 60 permissions.
-- **Qapp (#31):** versioned definitions, immutable published
+- **Script (#31):** versioned definitions, immutable published
   versions, frozen deny-by-default inventory projection, Python
   only inside a Linux namespace sandbox (fail-closed, never
   unsandboxed), `$secretRef` refused, propose-only validated
   output, workflow `qapp.run` (catalogue v6; simulation never
-  executes), Qapps tab. Contract: `docs/schema/07-qapp.md`.
+  executes), Scripts tab. Contract: `docs/schema/07-scripts.md`.
 
 ## #35 Docker self-update — GUI promotion proven, drills owed
 
@@ -68,7 +68,7 @@ vault + shred adoption log, log-pane persistence fix.
 ## Backlog plans (drafted, not agreed/built)
 
 - #30 inventory: built and live (schema v31, in `32d71e1`).
-  #31 Qapp v1, #32 custom fields, #34 public API: plans drafted
+  #31 Script v1, #32 custom fields, #34 public API: plans drafted
   outside the repo; three-reviewer rounds in order #31 → #32 → #34.
 - #33 CMDB adapter: spec v0.10 signed off; implementation gated on
   Stages 1–3 + C-4 allowlist. NetBox has no ETag/If-Match

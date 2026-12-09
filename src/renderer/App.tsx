@@ -132,7 +132,9 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/catalog": () => <CatalogPage />,
   "/app/cmdb": () => <CmdbPage />,
   "/app/inventory": () => <InventoryPage />,
-  "/app/qapps": () => <QappsPage />,
+  "/app/scripts": () => <QappsPage />,
+  // Legacy route (pre-rename): redirect to Scripts.
+  "/app/qapps": () => <LegacyQappsRedirect />,
   "/app/knowledge": () => <KnowledgePage />,
   "/app/sla": () => <SlaPage />,
   "/app/changes": () => <ChangesPage />,
@@ -163,6 +165,14 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/profile": (session) => <ProfilePage session={session} />,
   "/app/help": () => <HelpPage />,
 };
+
+/** Legacy /app/qapps bookmarks land on the renamed Scripts page. */
+function LegacyQappsRedirect() {
+  useEffect(() => {
+    navigateForce("/app/scripts");
+  }, []);
+  return <p role="status">Redirecting to Scripts…</p>;
+}
 
 /** Honest state for an unknown shell route: never silently render
  *  Overview for a path that does not exist (Phase B §29.1). */

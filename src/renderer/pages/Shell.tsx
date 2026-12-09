@@ -84,7 +84,7 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/app/studio/catalogue", label: "Action Catalogue", icon: "list", permission: "workflow:read" },
       { path: "/app/studio/approvals", label: "Approvals", icon: "checkCircle", permission: "workflow:read" },
       { path: "/app/studio/runs", label: "Runs", icon: "play", permission: "workflow:read" },
-      { path: "/app/qapps", label: "Qapps", icon: "bolt", permission: "qapp:read" },
+      { path: "/app/scripts", label: "Scripts", icon: "bolt", permission: "qapp:read" },
     ],
   },
   {

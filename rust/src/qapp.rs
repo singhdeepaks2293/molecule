@@ -499,9 +499,9 @@ pub fn schema_describe(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         "inventoryBaseFields": INVENTORY_BASE_FIELDS,
         "inventoryObservedFields": crate::inventory::OBSERVED_ALLOWLIST,
         "caps": {"sourceBytes": MAX_SOURCE_BYTES, "inputBytes": MAX_INPUT_BYTES, "outputBytes": MAX_OUTPUT_BYTES, "timeoutSecondsDefault": DEFAULT_TIMEOUT_SECS, "timeoutSecondsMax": MAX_TIMEOUT_SECS},
-        "sandbox": "Linux user+mount+network+IPC+UTS namespaces, private mounts, top-level directories masked with tmpfs except the system runtime, /usr read-only, rlimits, scrubbed environment, fresh tmpfs cwd, process-group kill on timeout/overflow. Fail-closed: if the sandbox cannot be established the run is refused (QAPP_SANDBOX_UNAVAILABLE); a Qapp never runs unsandboxed.",
-        "proposeOnly": "Output is data only. A proposed change set is validated and stored as run output; nothing is applied, approved, or written by a Qapp.",
-        "secretRef": "Refused in Qapp input at save, dispatch and run.",
+        "sandbox": "Linux user+mount+network+IPC+UTS namespaces, private mounts, top-level directories masked with tmpfs except the system runtime, /usr read-only, rlimits, scrubbed environment, fresh tmpfs cwd, process-group kill on timeout/overflow. Fail-closed: if the sandbox cannot be established the run is refused (QAPP_SANDBOX_UNAVAILABLE); a Script never runs unsandboxed.",
+        "proposeOnly": "Output is data only. A proposed change set is validated and stored as run output; nothing is applied, approved, or written by a Script.",
+        "secretRef": "Refused in Script input at save, dispatch and run.",
         "simulation": "Studio simulation never executes Python; qapp.run simulation is unsupported and labelled as such.",
     }))
 }
@@ -610,7 +610,7 @@ fn resolve_python() -> Result<std::path::PathBuf, (String, String)> {
     let canonical = path.canonicalize().map_err(|_| {
         (
             "QAPP_SANDBOX_UNAVAILABLE".to_string(),
-            format!("python interpreter '{candidate}' not found; Qapp refused (never runs unsandboxed)"),
+            format!("python interpreter '{candidate}' not found; Script refused (never runs unsandboxed)"),
         )
     })?;
     // The sandbox masks everything except the system runtime, so
@@ -618,7 +618,7 @@ fn resolve_python() -> Result<std::path::PathBuf, (String, String)> {
     if !canonical.starts_with("/usr/") {
         return Err((
             "QAPP_SANDBOX_UNAVAILABLE".to_string(),
-            "python interpreter is outside /usr and would be masked by the sandbox; Qapp refused (never runs unsandboxed)".to_string(),
+            "python interpreter is outside /usr and would be masked by the sandbox; Script refused (never runs unsandboxed)".to_string(),
         ));
     }
     Ok(canonical)
@@ -750,7 +750,7 @@ fn execute_sandboxed(
         let _ = (source, ctx, input, timeout_secs);
         return Err((
             "QAPP_SANDBOX_UNAVAILABLE".to_string(),
-            "Qapp sandbox requires Linux namespaces; refused on this platform".to_string(),
+            "Script sandbox requires Linux namespaces; refused on this platform".to_string(),
         ));
     }
     #[cfg(unix)]
@@ -781,7 +781,7 @@ fn execute_sandboxed(
         let mut child = cmd.spawn().map_err(|err| {
             (
                 "QAPP_SANDBOX_UNAVAILABLE".to_string(),
-                format!("Qapp sandbox could not be established ({err}); run refused, never unsandboxed"),
+                format!("Script sandbox could not be established ({err}); run refused, never unsandboxed"),
             )
         })?;
         let pid = child.id() as i32;
@@ -834,7 +834,7 @@ fn execute_sandboxed(
                         let _ = err_reader.join();
                         return Err((
                             "QAPP_TIMEOUT".to_string(),
-                            format!("Qapp exceeded its {timeout_secs}s timeout and was killed"),
+                            format!("Script exceeded its {timeout_secs}s timeout and was killed"),
                         ));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -842,7 +842,7 @@ fn execute_sandboxed(
                 Err(err) => {
                     return Err((
                         "QAPP_RUNTIME_ERROR".to_string(),
-                        format!("Qapp process wait failed: {err}"),
+                        format!("Script process wait failed: {err}"),
                     ));
                 }
             }
@@ -853,7 +853,7 @@ fn execute_sandboxed(
         if out_overflow {
             return Err((
                 "QAPP_OUTPUT_TOO_LARGE".to_string(),
-                format!("Qapp output exceeded the {MAX_OUTPUT_BYTES}-byte cap"),
+                format!("Script output exceeded the {MAX_OUTPUT_BYTES}-byte cap"),
             ));
         }
         let stderr_tail = String::from_utf8_lossy(&stderr);
@@ -872,13 +872,13 @@ fn execute_sandboxed(
             (
                 "QAPP_RUNTIME_ERROR".to_string(),
                 format!(
-                    "Qapp produced no valid output envelope (exit {status}){stderr_note}"
+                    "Script produced no valid output envelope (exit {status}){stderr_note}"
                 ),
             )
         })?;
         if parsed["ok"] != json!(true) {
             let code = parsed["error"].as_str().unwrap_or("QAPP_RUNTIME_ERROR").to_string();
-            return Err((code, format!("Qapp failed{stderr_note}")));
+            return Err((code, format!("Script failed{stderr_note}")));
         }
         Ok(parsed["output"].clone())
     }
@@ -1007,7 +1007,7 @@ pub fn run_qapp(
         if contains_secret_ref(input) {
             return Err((
                 "QAPP_SECRET_REF_REFUSED".into(),
-                "$secretRef is refused in Qapp input: Qapps never receive secrets".into(),
+                "$secretRef is refused in Script input: Scripts never receive secrets".into(),
             ));
         }
         crate::secret_scan::scan_json(input, "qapp.input")
@@ -1033,7 +1033,7 @@ pub fn run_qapp(
         if frozen.to_string().len() > MAX_INPUT_BYTES {
             return Err((
                 "QAPP_INPUT_TOO_LARGE".into(),
-                format!("frozen Qapp input exceeds the {MAX_INPUT_BYTES}-byte cap"),
+                format!("frozen Script input exceeds the {MAX_INPUT_BYTES}-byte cap"),
             ));
         }
         let ctx = json!({
@@ -1049,13 +1049,13 @@ pub fn run_qapp(
         if output.to_string().len() > MAX_OUTPUT_BYTES {
             return Err((
                 "QAPP_OUTPUT_TOO_LARGE".into(),
-                format!("Qapp output exceeds the {MAX_OUTPUT_BYTES}-byte cap"),
+                format!("Script output exceeds the {MAX_OUTPUT_BYTES}-byte cap"),
             ));
         }
         if contains_secret_ref(&output) {
             return Err((
                 "QAPP_OUTPUT_INVALID".into(),
-                "Qapp output contains $secretRef, which is refused".into(),
+                "Script output contains $secretRef, which is refused".into(),
             ));
         }
         crate::secret_scan::scan_json(&output, "qapp.output")

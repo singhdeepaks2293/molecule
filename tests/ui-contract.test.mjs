@@ -2141,7 +2141,7 @@ test("final P0 approvals version, delegation step, custom fields contract", () =
   assert.match(rustChange, /"stepIndex": current_step/);
 });
 
-test("qapps #31 workspace: collapsible focus scoped honest sandbox propose-only", () => {
+test("scripts #31 workspace (display rename, internal qapp ids): collapsible focus scoped honest sandbox propose-only", () => {
   const shell = read("src/renderer/pages/QappsWorkspace.tsx");
   const page = read("src/renderer/pages/Qapps.tsx");
   const css = read("src/renderer/styles/components.css");
@@ -2161,15 +2161,22 @@ test("qapps #31 workspace: collapsible focus scoped honest sandbox propose-only"
   assert.match(page, /hasPermission\("qapp:author"\)/);
   assert.match(page, /hasPermission\("qapp:run"\)/);
   // Failed load is unavailable/stale, never empty/zero.
-  assert.match(page, /Qapp definitions unavailable/);
+  assert.match(page, /Script definitions unavailable/);
   assert.match(page, /may be stale/);
   const tail = css.slice(css.indexOf("Qapps (#31)"));
   assert.doesNotMatch(tail, /(?:^|[,{}]\s*)\.qapps(?!-)/m);
   assert.match(tail, /\.qapps--scoped/);
   assert.match(tail, /prefers-reduced-motion/);
-  // Route + nav wired under Automation Studio with qapp:read.
-  assert.match(read("src/renderer/App.tsx"), /"\/app\/qapps": \(\) => <QappsPage \/>/);
-  assert.match(read("src/renderer/pages/Shell.tsx"), /path: "\/app\/qapps", label: "Qapps", icon: "bolt", permission: "qapp:read"/);
+  // Display rename to Scripts: route + nav under Automation Studio,
+  // internal permission stays qapp:read, legacy route redirects.
+  assert.match(page, /title="Scripts"/);
+  assert.match(shell, /aria-label="Scripts"/);
+  assert.match(shell, /How Scripts work/);
+  assert.doesNotMatch(page + shell, /"[^"]*\bQapps?\b[^"]*"/);
+  assert.match(read("src/renderer/App.tsx"), /"\/app\/scripts": \(\) => <QappsPage \/>/);
+  assert.match(read("src/renderer/App.tsx"), /"\/app\/qapps": \(\) => <LegacyQappsRedirect \/>/);
+  assert.match(read("src/renderer/App.tsx"), /navigateForce\("\/app\/scripts"\)/);
+  assert.match(read("src/renderer/pages/Shell.tsx"), /path: "\/app\/scripts", label: "Scripts", icon: "bolt", permission: "qapp:read"/);
 });
 
 test("header degraded badge refreshes and clears at lag 0 (#79)", () => {

@@ -1,7 +1,10 @@
-# Qapp schema & contract (issue #31, migration v34)
+# Scripts schema & contract (issue #31, migration v34)
 
-Qapps are versioned, pure-Python analysis actions: frozen JSON in,
-typed JSON out, **propose-only**. There is no Qapp write path — no
+Display name is **Scripts**; internal RPC methods, permissions, and
+workflow action keep their original `qapp.*` / `qapp:` identifiers.
+
+Scripts are versioned, pure-Python analysis actions: frozen JSON in,
+typed JSON out, **propose-only**. There is no Script write path — no
 RPC callback, no DB handle, no network, no filesystem state, no
 credentials, no apply.
 
@@ -65,7 +68,7 @@ allowlist), `declared.<key>`. Anything else is refused at save.
 Snapshot: `{asOf, schemaVersion, reads: [{kind, fields, items,
 count, truncated}]}`; limit default 200, max 1000; frozen input
 ≤256 KiB; SHA-256 of the canonical snapshot JSON is recorded on
-the run. Running a Qapp with declared reads also requires
+the run. Running a Script with declared reads also requires
 `itsm.cmdb:read` (snapshot bounded by caller permissions).
 
 ## Sandbox (fail-closed)
@@ -85,13 +88,13 @@ process with, established in `pre_exec` before exec:
   16 MiB, open files 64, processes 128, core 0, stack 8 MiB;
 - environment scrubbed (`env_clear` + PATH/HOME/TMPDIR/LANG/
   PYTHONNOUSERSITE/PYTHONDONTWRITEBYTECODE allowlist);
-- envelope JSON on stdin, one JSON document on stdout (Qapp
+- envelope JSON on stdin, one JSON document on stdout (Script
   prints go to stderr, capped at 16 KiB and secret-scanned before
   display); stdout/output cap 256 KiB; process-group SIGKILL on
   timeout or overflow.
 
 Any sandbox step failing → `QAPP_SANDBOX_UNAVAILABLE`, run
-refused. **A Qapp never runs unsandboxed.** Runs are serialized
+refused. **A Script never runs unsandboxed.** Runs are serialized
 by the engine's single-threaded stdio loop (no pool claim).
 
 ## Output validation (Rust)

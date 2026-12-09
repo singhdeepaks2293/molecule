@@ -17,7 +17,7 @@ function safeQappError(code?: string): string {
 const STARTER_SOURCE = "def run(ctx, input):\n    return {\"hello\": \"world\", \"asOf\": ctx[\"asOf\"]}\n";
 
 /**
- * #31 Qapps: definitions ledger + inspector. Versioned drafts,
+ * #31 Scripts: definitions ledger + inspector. Versioned drafts,
  * immutable published versions, real sandboxed test runs (labelled
  * as real runs), propose-only output. Failed loads are
  * unavailable/stale, never an empty list or a zero count.
@@ -98,7 +98,7 @@ export function QappsPage() {
         slug: slug.trim(), name: name.trim(), source, outputKind, inventoryReads: reads,
       });
       if (!res.ok) throw new Error(safeQappError(res.error.code));
-      toast.success(`Qapp ${res.data.slug} created as draft v1`);
+      toast.success(`Script ${res.data.slug} created as draft v1`);
       setSlug(""); setName(""); setSource(STARTER_SOURCE); setInventoryReads("[]");
       await load();
       await select(res.data.id);
@@ -162,8 +162,8 @@ export function QappsPage() {
       const res = await getApi().runQapp({ id: selected.id, version: runVersion, input });
       if (!res.ok) throw new Error(safeQappError(res.error.code));
       setLastRun(res.data);
-      if (res.data.status === "completed") toast.success("Qapp run completed");
-      else toast.error(`Qapp run failed (${res.data.errorCode ?? "unknown"})`);
+      if (res.data.status === "completed") toast.success("Script run completed");
+      else toast.error(`Script run failed (${res.data.errorCode ?? "unknown"})`);
       const runRes = await getApi().listQappRuns(selected.id);
       if (runRes.ok) setRuns(runRes.data.items);
     } catch (e) {
@@ -177,7 +177,7 @@ export function QappsPage() {
   return (
     <QappsWorkspace>
       <PageHeader
-        title="Qapps"
+        title="Scripts"
         description="Versioned Python analysis actions — sandboxed, propose-only, never applied automatically."
       />
       {staleSince && (
@@ -186,17 +186,17 @@ export function QappsPage() {
         </p>
       )}
       {loading && items.length === 0 ? (
-        <LoadingState label="Loading Qapp definitions" />
+        <LoadingState label="Loading Script definitions" />
       ) : error ? (
-        <ErrorState title="Qapp definitions unavailable" description={error} onRetry={() => void load()} />
+        <ErrorState title="Script definitions unavailable" description={error} onRetry={() => void load()} />
       ) : (
         <div className="qapps-layout">
           <Card>
             <h2>Definitions</h2>
             {items.length === 0 ? (
               <EmptyState
-                title="No Qapps yet"
-                description={canAuthor ? "Create the first Qapp below. It starts as a draft; publish to pin it in workflows." : "No Qapp definitions exist yet. Authoring requires qapp:author."}
+                title="No Scripts yet"
+                description={canAuthor ? "Create the first Script below. It starts as a draft; publish to pin it in workflows." : "No Script definitions exist yet. Authoring requires qapp:author."}
               />
             ) : (
               <ul className="qapps-ledger">
@@ -329,17 +329,17 @@ export function QappsPage() {
                     )}
                   </>
                 ) : (
-                  <p className="qapps-note">Running Qapps requires qapp:run.</p>
+                  <p className="qapps-note">Running Scripts requires qapp:run.</p>
                 )}
               </Card>
             ) : (
               <Card>
-                <EmptyState title="Select a Qapp" description="Choose a definition to inspect versions, edit, publish, and run it in the sandbox." />
+                <EmptyState title="Select a Script" description="Choose a definition to inspect versions, edit, publish, and run it in the sandbox." />
               </Card>
             )}
 
             {canAuthor && (
-              <QappsSecondary title="Create a Qapp" defaultOpen={items.length === 0}>
+              <QappsSecondary title="Create a Script" defaultOpen={items.length === 0}>
                 <TextField id="qapps-slug" label="Slug" value={slug} onChange={(e) => setSlug(e.target.value)} hint="Lowercase letters, digits, '-' or '_'; starts with a letter." />
                 <TextField id="qapps-name" label="Name" value={name} onChange={(e) => setName(e.target.value)} />
                 <Textarea id="qapps-create-source" label="Source — def run(ctx, input) -> dict" rows={8} value={source} onChange={(e) => setSource(e.target.value)} />
