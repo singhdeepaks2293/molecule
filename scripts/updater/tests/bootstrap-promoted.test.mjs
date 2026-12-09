@@ -743,6 +743,24 @@ test('startup crash-stage: building crash failed closed, gated migrating needs o
   const r4 = await reconcileOnStartup(fresh.sc);
   assert.equal(r4.needsOperator, false, JSON.stringify(r4.steps));
   assert.ok(r4.steps.some((x) => x.step === 'crash-stage-check' && x.ok));
+
+  // Same verifying row bound to a stuck self-swap rollback (live
+  // #80): NOT a fresh prepared check — needs operator, never the
+  // "never accepted; normal" note.
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { writeSelfSwapState } = await import('../lib/selfswap.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crash-swap-'));
+  writeSelfSwapState(dir, { operationId: 'opNew', phase: 'rollback',
+    needsOperator: false, error: 'retag previous 404', logTail: [] });
+  const stuck = fakeStartupSc({ action: 'consistent-ungated', att,
+    ev: { ...baseEv, operationState: 'verifying', operationTerminal: false } });
+  stuck.sc.cfg.journalDir = dir;
+  const r5 = await reconcileOnStartup(stuck.sc);
+  assert.equal(r5.needsOperator, true, JSON.stringify(r5.steps));
+  assert.ok(!r5.steps.some((x) => x.note?.includes('never accepted')),
+    JSON.stringify(r5.steps));
 });
 
 test('reconcileTerminalGate terminalizes execute-failed maintenance op on full proof; refusals fail closed', async () => {

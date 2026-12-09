@@ -33,7 +33,7 @@ import { readAdoption, readMarker, createAdoption, rotateKeys, recoverFromBundle
 import { reconcileDecision, recoveryByStage } from './lib/reconcile.mjs';
 import { nowISO, sha256hex } from './lib/canonical.mjs';
 import { acquireSingletonLock } from './lib/singleton.mjs';
-import { SelfSwapStarter, selfswapStatus, reconcileSelfSwapJournal, boundedPrune, terminalizeSelfSwapFailure, clearOperatorRecoveryState } from './lib/selfswap.mjs';
+import { SelfSwapStarter, selfswapStatus, readSelfSwapState, writeSelfSwapState, reconcileSelfSwapJournal, boundedPrune, terminalizeSelfSwapFailure, clearOperatorRecoveryState } from './lib/selfswap.mjs';
 
 export function buildSidecar(cfg, overrides = {}) {
   const journal = overrides.journal || new Journal(journalFile(cfg));
@@ -157,6 +157,91 @@ export async function maybeAutoClearSelfSwapOperatorRecovery(sc, { via = 'startu
       ownContainerId: own.Id, ownImageId: own.Image || null,
       error: state.error || null });
     return { cleared: true, operationId: state.operationId, operationState: opState, via };
+  } catch (e) {
+    return no(e.message);
+  }
+}
+
+// Startup reconcile of a stuck rollback (live #80: helper restored
+// the previous updater healthy and exited, but the state file stayed
+// in the active 'rollback' phase and the operation in 'verifying' —
+// terminalize only knew failed/rolled-back/operator-recovery and
+// auto-clear only operator-recovery with an already-terminal op, so
+// GUI stage stayed "rollback", Check disabled, no Recover offered;
+// crash-stage then misread the verifying row as a fresh prepared
+// operation). Proof-bound, never blind: phase rollback/rolled-back/
+// operator-recovery, nothing executing, gate absent (ungated), this
+// sidecar's own container is the canonical updater and running (the
+// restored previous updater, or a manually bootstrapped replacement
+// carrying this fix, actually serving), no previous-name container
+// remains, and the swap helper is not running. On proof the
+// operation is terminal-failed (if not already terminal), the phase
+// settles (rolled-back, or failed for operator-recovery) and
+// needsOperator auto-clears; error/log are preserved and the clear
+// is journaled. Any unproven element leaves everything untouched.
+export async function reconcileStuckSelfSwapAtStartup(sc, { via = 'startup' } = {}) {
+  const no = (reason) => ({ cleared: false, reason });
+  try {
+    if (!sc.cfg?.journalDir || sc.journalError) return no('journal unavailable');
+    const state = readSelfSwapState(sc.cfg.journalDir);
+    if (!state?.operationId ||
+        !['rollback', 'rolled-back', 'operator-recovery'].includes(state.phase)) {
+      return no('no stuck rollback self-swap');
+    }
+    if (sc.orchestrator?.runningOperationId) return no('operation executing');
+    if (!sc.gate || sc.gate.gatePresent()) return no('gate present or unknown');
+    const own = await sc.selfswap.ownContainer();
+    const ownName = (own?.Name || '').replace(/^\//, '');
+    if (!own?.State?.Running) return no('own updater container not running');
+    if (state.containerName && ownName !== state.containerName) {
+      return no(`own container ${ownName} != canonical ${state.containerName}`);
+    }
+    const list = await sc.docker.listContainers({ all: true });
+    const nameOf = (c) => (c.Name || c.Names?.[0] || '').replace(/^\//, '');
+    if (state.previousName && (list || []).some((c) => nameOf(c) === state.previousName)) {
+      return no('previous updater container still exists');
+    }
+    const helperName = `molecule-updater-selfswap-${state.operationId.slice(0, 8)}`;
+    const helper = (list || []).find((c) => nameOf(c) === helperName);
+    if (helper && (helper.State === 'running' || helper.State?.Running)) {
+      return no('self-swap helper still running');
+    }
+    // Engine reachable + operation state known before terminalizing:
+    // a verifying row here is the stuck swap operation, not a fresh
+    // check, so it is failed with the swap error as the reason.
+    const st = sc.engine?.statusLive
+      ? await sc.engine.statusLive(state.operationId, 'verifying')
+      : await sc.engine?.status?.(state.operationId);
+    const opState = st?.operation?.state ?? st?.state ?? null;
+    if (!opState) return no('operation state unknown');
+    const terminalStates = ['promoted', 'rolled_back', 'recovery', 'failed', 'cancelled'];
+    if (state.phase === 'rolled-back' && !state.needsOperator &&
+        terminalStates.includes(opState)) {
+      return no('already settled');
+    }
+    let terminalized = false;
+    if (!terminalStates.includes(opState)) {
+      const reason = `updater self-swap ${state.phase}: ${state.error || 'previous updater restored; helper exited before recording the outcome'}`;
+      await sc.engine.recordOutcome(state.operationId, 'failed', opState, reason);
+      sc.journal.append('terminal', { operationId: state.operationId,
+        outcome: 'failed', reason, via: 'startup-selfswap-reconcile' });
+      terminalized = true;
+    }
+    const fromPhase = state.phase;
+    state.phase = fromPhase === 'operator-recovery' ? 'failed' : 'rolled-back';
+    state.needsOperator = false;
+    state.operatorClearedAt = nowISO();
+    state.operatorClearedBy = via;
+    state.logTail = [...(state.logTail || []),
+      `— ${state.phase}: startup reconcile: canonical updater healthy, helper not running, gate ungated; operation terminal, needsOperator cleared`].slice(-200);
+    writeSelfSwapState(sc.cfg.journalDir, state);
+    sc.journal.observation('selfswap-operator-auto-cleared', {
+      operationId: state.operationId, via, fromPhase,
+      operationState: terminalized ? 'failed' : opState, terminalized,
+      ownContainerId: own.Id, ownImageId: own.Image || null,
+      error: state.error || null });
+    return { cleared: true, terminalized, operationId: state.operationId,
+      operationState: terminalized ? 'failed' : opState, phase: state.phase, via };
   } catch (e) {
     return no(e.message);
   }
@@ -553,7 +638,17 @@ export async function reconcileOnStartup(sc) {
         const journalTerminal = records.some((r) => r.kind === 'terminal' &&
           r.operationId === ev.operationId);
         const preBuilding = ['requested', 'fetching', 'verifying'].includes(ev.operationState);
-        let freshPreBuilding = preBuilding && !runAccepted && !sc.gate.gatePresent();
+        // A row bound to a self-swap state (e.g. phase 'rollback'
+        // after the helper restored the previous updater and exited)
+        // is an interrupted update, never a fresh prepared check —
+        // even though no run was accepted yet (self-swap precedes
+        // run acceptance). Startup self-swap reconcile terminalizes
+        // it on proof before this runs; unproven, it needs operator.
+        const swapState = sc.cfg?.journalDir ? selfswapStatus(sc.cfg.journalDir) : null;
+        const swapBound = !!swapState && swapState.operationId === ev.operationId &&
+          (swapState.active || swapState.needsOperator ||
+           ['rollback', 'rolled-back', 'operator-recovery', 'failed'].includes(swapState.phase));
+        let freshPreBuilding = preBuilding && !runAccepted && !swapBound && !sc.gate.gatePresent();
         if (freshPreBuilding) {
           // Fresh means fresh: a verifying row older than the
           // engine's stale threshold is not a normal check state.
@@ -1891,6 +1986,19 @@ export async function main(env = process.env) {
       if (swapClear.cleared) {
         console.log(JSON.stringify({ msg: 'selfswap operator-recovery auto-cleared',
           operationId: swapClear.operationId }));
+      }
+      // Stuck rollback: helper restored the previous updater and
+      // exited with phase 'rollback' + operation 'verifying' (or
+      // rolled-back/operator-recovery still flagging needsOperator).
+      // Proof-bound terminalize + auto-clear before crash-stage
+      // reconcile can misread the row as a fresh prepared check.
+      const stuckClear = await reconcileStuckSelfSwapAtStartup(sc,
+        { via: 'startup' });
+      if (stuckClear.cleared) {
+        console.log(JSON.stringify({ msg: 'selfswap stuck rollback reconciled at startup',
+          operationId: stuckClear.operationId, phase: stuckClear.phase,
+          terminalized: stuckClear.terminalized }));
+        reconcileSelfSwapJournal(sc.journal, cfg.journalDir);
       }
       await pruneAfterPromotion(sc).catch((e) =>
         console.error(JSON.stringify({ msg: 'bounded prune failed', error: e.message })));

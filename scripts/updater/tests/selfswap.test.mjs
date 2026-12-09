@@ -609,6 +609,93 @@ test('auto-clear operator-recovery: terminal op + gate absent + canonical update
     && r.via === 'startup' && r.operationId === 'op-auto'));
 });
 
+// Live #80: helper restored the previous updater healthy and
+// exited, but phase stayed 'rollback' (active) and the operation
+// 'verifying': GUI stage rollback, Check disabled, no Recover.
+// Startup reconcile terminalizes + auto-clears on proof only.
+test('startup stuck rollback: terminalize verifying op + auto-clear on proof', async () => {
+  const { reconcileStuckSelfSwapAtStartup } = await import('../sidecar.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stuck-rollback-'));
+  const writeState = (phase, needsOperator = true) => writeSelfSwapState(dir, {
+    operationId: 'op-stuck', phase, needsOperator,
+    containerName: 'molecule-molecule-updater-1',
+    previousName: 'molecule-molecule-updater-1-previous-op-stuck',
+    oldContainerId: 'old1', oldImageId: 'sha256:old',
+    error: 'retag previous 404', logTail: [] });
+  const journal = new Journal(path.join(dir, 'j.jsonl')); journal.load();
+  let opState = 'verifying'; let gate = false; let running = null;
+  let containers = [{ Id: 'helper1', Names: ['/molecule-updater-selfswap-op-stuck'],
+    State: 'exited' }];
+  let ownRunning = true;
+  const outcomes = [];
+  const sc = {
+    cfg: { journalDir: dir }, journal, journalError: null,
+    orchestrator: { get runningOperationId() { return running; } },
+    gate: { gatePresent: () => gate },
+    engine: {
+      statusLive: async () => ({ operation: { state: opState } }),
+      recordOutcome: async (...a) => { outcomes.push(a); opState = a[1]; },
+    },
+    selfswap: { ownContainer: async () => ({ Id: 'old1', Image: 'sha256:old',
+      Name: '/molecule-molecule-updater-1', State: { Running: ownRunning } }) },
+    docker: { listContainers: async () => containers },
+  };
+  // Refusals leave phase, flag and operation untouched.
+  writeState('rollback');
+  containers = [{ Id: 'helper1', Names: ['/molecule-updater-selfswap-op-stuck'],
+    State: 'running' }];
+  assert.equal((await reconcileStuckSelfSwapAtStartup(sc)).cleared, false,
+    'helper running');
+  containers = [{ Id: 'helper1', Names: ['/molecule-updater-selfswap-op-stuck'],
+    State: 'exited' },
+    { Id: 'prev1', Names: ['/molecule-molecule-updater-1-previous-op-stuck'],
+      State: 'exited' }];
+  assert.equal((await reconcileStuckSelfSwapAtStartup(sc)).cleared, false,
+    'previous remains');
+  containers = containers.slice(0, 1); gate = true;
+  assert.equal((await reconcileStuckSelfSwapAtStartup(sc)).cleared, false, 'gated');
+  gate = false; running = 'op-stuck';
+  assert.equal((await reconcileStuckSelfSwapAtStartup(sc)).cleared, false, 'executing');
+  running = null; ownRunning = false;
+  assert.equal((await reconcileStuckSelfSwapAtStartup(sc)).cleared, false,
+    'canonical not running');
+  ownRunning = true;
+  assert.equal(readSelfSwapState(dir).phase, 'rollback');
+  assert.equal(readSelfSwapState(dir).needsOperator, true);
+  assert.deepEqual(outcomes, []);
+  // All proofs pass (previous canonical + healthy, helper exited,
+  // gate ungated): op terminal-failed, phase rolled-back, cleared.
+  const out = await reconcileStuckSelfSwapAtStartup(sc);
+  assert.equal(out.cleared, true, out.reason);
+  assert.equal(out.terminalized, true);
+  assert.deepEqual(outcomes[0].slice(0, 3), ['op-stuck', 'failed', 'verifying']);
+  const settled = readSelfSwapState(dir);
+  assert.equal(settled.phase, 'rolled-back');
+  assert.equal(settled.needsOperator, false);
+  assert.match(settled.error, /retag previous 404/);
+  assert.ok(journal.records.some((r) => r.action === 'selfswap-operator-auto-cleared'
+    && r.fromPhase === 'rollback' && r.terminalized === true));
+  // Idempotent: settled state is not re-processed.
+  assert.equal((await reconcileStuckSelfSwapAtStartup(sc)).cleared, false);
+  // rolled-back still flagging needsOperator, op already terminal:
+  // cleared without another outcome.
+  writeState('rolled-back'); opState = 'failed'; outcomes.length = 0;
+  const out2 = await reconcileStuckSelfSwapAtStartup(sc);
+  assert.equal(out2.cleared, true, out2.reason);
+  assert.equal(out2.terminalized, false);
+  assert.deepEqual(outcomes, []);
+  assert.equal(readSelfSwapState(dir).phase, 'rolled-back');
+  assert.equal(readSelfSwapState(dir).needsOperator, false);
+  // operator-recovery with a verifying op: terminalize + clear,
+  // phase settles failed.
+  writeState('operator-recovery'); opState = 'verifying';
+  const out3 = await reconcileStuckSelfSwapAtStartup(sc);
+  assert.equal(out3.cleared, true, out3.reason);
+  assert.equal(out3.terminalized, true);
+  assert.equal(readSelfSwapState(dir).phase, 'failed');
+  assert.equal(readSelfSwapState(dir).needsOperator, false);
+});
+
 test('old-GUI recover endpoint (bootstrap-promoted) clears selfswap needsOperator', async () => {
   const { createHttpServer } = await import('../sidecar.mjs');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'old-gui-recover-'));
