@@ -199,6 +199,85 @@ export function verifyHealthStatus(status, { expectedImageId, expectedCommit, jo
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Helper create with timeout reconciliation (live #80: create timed
+// out after the candidate build; the daemon may or may not have
+// created the named helper). On timeout/409, poll by exact name:
+// adopt only an exact match (candidate image + this operation's
+// helper labels); a same-operation, non-running helper with a wrong
+// image is removed and recreated once; anything else under the name
+// fails closed and is never deleted. If nothing appears, one clean
+// retry (a late-landing first create then surfaces as 409 and is
+// adopted by the same check).
+export async function createSelfSwapHelper({ docker, name, spec, operationId, candidateImageId,
+    timeoutMs = 180000, lookupAttempts = 15, lookupPollMs = 2000, sleepFn = sleep }) {
+  const findByName = async () => {
+    const list = await docker.listContainers({ all: true });
+    const hit = (list || []).find((c) => containerName(c) === name ||
+      (c.Names || []).some((n) => n.replace(/^\//, '') === name));
+    return hit ? docker.inspectContainer(hit.Id) : null;
+  };
+  const problemsOf = (c) => {
+    const problems = [];
+    if (containerName(c) !== name) problems.push(`name ${containerName(c)} != ${name}`);
+    if (c.Image !== candidateImageId) problems.push(`image ${c.Image} != candidate ${candidateImageId}`);
+    const labels = c.Config?.Labels || {};
+    if (labels['molecule.update.selfswap-helper'] !== 'true') problems.push('missing selfswap-helper label');
+    if (labels['molecule.update.selfswap-operation'] !== operationId) {
+      problems.push(`operation label ${labels['molecule.update.selfswap-operation']} != ${operationId}`);
+    }
+    return problems;
+  };
+  const pollByName = async () => {
+    let lastError = null;
+    for (let i = 0; i < lookupAttempts; i++) {
+      try {
+        const found = await findByName();
+        if (found) return found;
+      } catch (e) { lastError = e; /* daemon busy: keep polling */ }
+      if (i + 1 < lookupAttempts && lookupPollMs) await sleepFn(lookupPollMs);
+    }
+    if (lastError) throw lastError;
+    return null;
+  };
+  let cleaned = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const created = await docker.createContainer(name, spec, { timeoutMs });
+      return { Id: created.Id || created.id, adopted: false,
+        retried: attempt > 0 || cleaned, running: false };
+    } catch (e) {
+      if (!(e.timeout || /timed out/i.test(e.message || '') || e.status === 409)) throw e;
+      const found = await pollByName().catch((lookupError) => {
+        throw new Error(`helper create ${e.status === 409 ? 'conflicted' : 'timed out'} (${e.message}) `
+          + `and name lookup failed (${lookupError.message}); refusing to guess`);
+      });
+      if (found) {
+        const problems = problemsOf(found);
+        if (!problems.length) {
+          return { Id: found.Id, adopted: true, retried: attempt > 0 || cleaned,
+            running: !!found.State?.Running };
+        }
+        const labels = found.Config?.Labels || {};
+        const ours = labels['molecule.update.selfswap-helper'] === 'true'
+          && labels['molecule.update.selfswap-operation'] === operationId;
+        if (ours && !found.State?.Running && !cleaned && attempt === 0) {
+          await docker.removeContainer(found.Id);
+          cleaned = true;
+          continue;
+        }
+        throw new Error(`container ${name} (${found.Id}) already exists but is not this `
+          + `operation's helper (${problems.join('; ')}); refusing to adopt or delete it`);
+      }
+      if (attempt === 1) {
+        throw new Error(`helper container create failed twice and ${name} does not exist `
+          + `after reconciliation (last error: ${e.message})`);
+      }
+      // Nothing under the name: clean retry once.
+    }
+  }
+  throw new Error(`helper container ${name} could not be created`); // unreachable
+}
+
 // The helper-side state machine. Pure over injected docker/health so
 // kill-boundary tests can crash between every transition and resume.
 export class SelfSwapMachine {
@@ -556,14 +635,17 @@ export class SelfSwapStarter {
     const internalNetwork = Object.keys(old.NetworkSettings?.Networks || {})
       .find((n) => n.includes('molecule-internal')) || null;
     const helperName = `molecule-updater-selfswap-${operationId.slice(0, 8)}`;
-    const created = await this.docker.createContainer(helperName, helperSpec({
-      candidateImageId: img.Id, operationId, journalVolume,
-      projectDirectory: cfg.projectDirectory,
-      socketGid: (old.HostConfig?.GroupAdd || [])[0] || null,
-      internalNetwork }));
-    base.helperContainerId = created.Id || created.id;
-    save('helper-started', `helper ${base.helperContainerId} starting`);
-    await this.docker.startContainer(base.helperContainerId);
+    const created = await createSelfSwapHelper({
+      docker: this.docker, name: helperName, operationId, candidateImageId: img.Id,
+      spec: helperSpec({
+        candidateImageId: img.Id, operationId, journalVolume,
+        projectDirectory: cfg.projectDirectory,
+        socketGid: (old.HostConfig?.GroupAdd || [])[0] || null,
+        internalNetwork }) });
+    base.helperContainerId = created.Id;
+    save('helper-started', `helper ${base.helperContainerId} `
+      + `${created.adopted ? 'adopted after create timeout/conflict' : created.retried ? 'created on retry' : 'created'}; starting`);
+    if (!created.running) await this.docker.startContainer(base.helperContainerId);
     return { accepted: true, selfswap: base };
   }
 }

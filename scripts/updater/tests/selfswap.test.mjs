@@ -8,7 +8,9 @@ import path from 'node:path';
 import {
   SelfSwapMachine, SelfSwapStarter, boundedPrune, resolveChecksums,
   writeSelfSwapState, readSelfSwapState, configHash, verifyHealthStatus,
+  createSelfSwapHelper, helperSpec,
 } from '../lib/selfswap.mjs';
+import { DockerClient, CONTAINER_CREATE_TIMEOUT_MS } from '../lib/docker.mjs';
 import { Journal } from '../lib/journal.mjs';
 
 const CAND = 'c'.repeat(40); const OLD = 'a'.repeat(40);
@@ -264,4 +266,108 @@ test('cancel-stuck terminalizes stuck op, refuses while running', async () => {
       body: JSON.stringify({ operationId: 'op-stuck', sessionToken: 't' }) });
     assert.equal(res.status, 409);
   } finally { server.close(); }
+});
+
+// #80 live failure: helper create timed out (30s generic API timeout)
+// after the candidate build. Create now gets 180s, and a timeout is
+// reconciled by exact name instead of failing the whole swap.
+const HELPER_NAME = 'molecule-updater-selfswap-op-12345';
+const helperArgs = (docker) => ({
+  docker, name: HELPER_NAME, operationId: 'op-12345678',
+  candidateImageId: 'sha256:cand', lookupAttempts: 3, lookupPollMs: 0,
+  spec: helperSpec({ candidateImageId: 'sha256:cand', operationId: 'op-12345678',
+    journalVolume: 'molecule_molecule-updater-journal', projectDirectory: '/srv/molecule' }),
+});
+const timeoutError = () => Object.assign(
+  new Error(`Docker API POST /containers/create?name=${HELPER_NAME} timed out after 180000ms`),
+  { timeout: true });
+
+test('container create uses the 180s create timeout, not the 30s generic one', async () => {
+  assert.equal(CONTAINER_CREATE_TIMEOUT_MS, 180000);
+  const seen = [];
+  const client = new DockerClient({ transport: async (method, apiPath, body, opts) => {
+    seen.push({ method, apiPath, opts });
+    return { status: 201, json: { Id: 'h1' } };
+  } });
+  await client.createContainer(HELPER_NAME, { Image: 'sha256:cand' });
+  assert.equal(seen[0].opts.timeoutMs, 180000);
+  await client.request('GET', '/_ping');
+  assert.equal(seen[1].opts.timeoutMs, 30000);
+});
+
+test('helper create timeout: daemon-side container adopted by name', async () => {
+  const docker = new FakeDocker();
+  let creates = 0; const timeouts = [];
+  docker.createContainer = async function (name, spec, opts) {
+    creates++; timeouts.push(opts?.timeoutMs);
+    const created = await FakeDocker.prototype.createContainer.call(this, name, spec);
+    void created;
+    throw timeoutError(); // created daemon-side, response lost
+  };
+  const out = await createSelfSwapHelper(helperArgs(docker));
+  assert.ok(out.adopted);
+  assert.equal(creates, 1);
+  assert.deepEqual(timeouts, [180000]);
+  const helper = [...docker.containers.values()].find((c) => c.Name === `/${HELPER_NAME}`);
+  assert.equal(out.Id, helper.Id);
+  assert.deepEqual(docker.deleted, []);
+});
+
+test('helper create timeout: nothing created -> one clean retry', async () => {
+  const docker = new FakeDocker();
+  let creates = 0;
+  const real = FakeDocker.prototype.createContainer.bind(docker);
+  docker.createContainer = async (name, spec, opts) => {
+    creates++;
+    if (creates === 1) throw timeoutError();
+    return real(name, spec, opts);
+  };
+  const out = await createSelfSwapHelper(helperArgs(docker));
+  assert.ok(!out.adopted && out.retried);
+  assert.equal(creates, 2);
+});
+
+test('helper create 409: existing exact helper adopted, no second create', async () => {
+  const docker = new FakeDocker();
+  const args = helperArgs(docker);
+  await FakeDocker.prototype.createContainer.call(docker, HELPER_NAME, args.spec);
+  let creates = 0;
+  docker.createContainer = async () => {
+    creates++;
+    throw Object.assign(new Error('name already in use'), { status: 409 });
+  };
+  const out = await createSelfSwapHelper(args);
+  assert.ok(out.adopted);
+  assert.equal(creates, 1);
+  assert.deepEqual(docker.deleted, []);
+});
+
+test('helper create timeout: alien container under name fails closed, never deleted', async () => {
+  const docker = new FakeDocker();
+  const alien = inspect('alien-h', HELPER_NAME, 'sha256:alien', false);
+  docker.containers.set('alien-h', alien);
+  docker.createContainer = async () => { throw timeoutError(); };
+  await assert.rejects(createSelfSwapHelper(helperArgs(docker)),
+    /not this operation's helper.*refusing to adopt or delete/);
+  assert.ok(docker.containers.has('alien-h'));
+  assert.deepEqual(docker.deleted, []);
+});
+
+test('helper create timeout: same-operation wrong-image helper cleaned and recreated', async () => {
+  const docker = new FakeDocker();
+  const args = helperArgs(docker);
+  const stale = inspect('stale-h', HELPER_NAME, 'sha256:old', false);
+  stale.Config.Labels = { ...args.spec.Labels };
+  docker.containers.set('stale-h', stale);
+  let creates = 0;
+  const real = FakeDocker.prototype.createContainer.bind(docker);
+  docker.createContainer = async (name, spec, opts) => {
+    creates++;
+    if (creates === 1) throw timeoutError();
+    return real(name, spec, opts);
+  };
+  const out = await createSelfSwapHelper(args);
+  assert.ok(out.retried && !out.adopted);
+  assert.deepEqual(docker.deleted, ['stale-h']);
+  assert.equal(docker.containers.get(out.Id).Image, 'sha256:cand');
 });

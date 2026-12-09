@@ -7,8 +7,18 @@
 import http from 'node:http';
 
 export class DockerError extends Error {
-  constructor(message, status = null) { super(message); this.status = status; }
+  constructor(message, status = null, { timeout = false } = {}) {
+    super(message); this.status = status; this.timeout = timeout;
+  }
 }
+
+// Container create can stall well past the generic 30s API timeout
+// when the daemon is busy right after a candidate image build
+// (live #80: POST /containers/create for the self-swap helper timed
+// out after the build). Creates get 3 minutes; callers that create
+// named containers must still reconcile by name on timeout, because
+// a timed-out create may have succeeded daemon-side.
+export const CONTAINER_CREATE_TIMEOUT_MS = 180000;
 
 export const FORBIDDEN_ONEOFF_MOUNTS = [
   '/var/run/docker.sock', '/keys', '/journal', '/control', '/build', '/rpc',
@@ -95,9 +105,9 @@ export class DockerClient {
     this.transport = transport; // injectable for tests: async (method, path, body) => {status, json, text}
   }
 
-  async request(method, apiPath, body = null) {
+  async request(method, apiPath, body = null, { timeoutMs = this.timeoutMs } = {}) {
     if (this.transport) {
-      const r = await this.transport(method, apiPath, body);
+      const r = await this.transport(method, apiPath, body, { timeoutMs });
       if (r.status >= 400) throw new DockerError(`Docker API ${method} ${apiPath} -> ${r.status}: ${r.text || ''}`, r.status);
       return r.json ?? null;
     }
@@ -106,7 +116,7 @@ export class DockerClient {
       const req = http.request({
         socketPath: this.socketPath, path: apiPath, method,
         headers: payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {},
-        timeout: this.timeoutMs,
+        timeout: timeoutMs,
       }, (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
@@ -120,7 +130,8 @@ export class DockerClient {
           try { resolve(JSON.parse(text)); } catch { resolve(text); }
         });
       });
-      req.on('timeout', () => req.destroy(new DockerError(`Docker API ${method} ${apiPath} timed out`)));
+      req.on('timeout', () => req.destroy(new DockerError(
+        `Docker API ${method} ${apiPath} timed out after ${timeoutMs}ms`, null, { timeout: true })));
       req.on('error', reject);
       if (payload) req.write(payload);
       req.end();
@@ -194,8 +205,8 @@ export class DockerClient {
   renameContainer(id, name) {
     return this.request('POST', `/containers/${encodeURIComponent(id)}/rename?name=${encodeURIComponent(name)}`);
   }
-  createContainer(name, spec) {
-    return this.request('POST', `/containers/create?name=${encodeURIComponent(name)}`, spec);
+  createContainer(name, spec, { timeoutMs = CONTAINER_CREATE_TIMEOUT_MS } = {}) {
+    return this.request('POST', `/containers/create?name=${encodeURIComponent(name)}`, spec, { timeoutMs });
   }
   listImages({ dangling = false } = {}) {
     const q = dangling ? `?filters=${encodeURIComponent(JSON.stringify({ dangling: ['true'] }))}` : '';
@@ -244,15 +255,14 @@ export class DockerClient {
   async createHelperOneOff(spec, { helperImageId, name = null }) {
     auditHelperSpec(spec, { helperImageId });
     const q = name ? `?name=${encodeURIComponent(name)}` : '';
-    const created = await this.request('POST', `/containers/create${q}`, spec);
+    const created = await this.request('POST', `/containers/create${q}`, spec,
+      { timeoutMs: CONTAINER_CREATE_TIMEOUT_MS });
     return created.Id;
   }
   startContainer(id) { return this.request('POST', `/containers/${encodeURIComponent(id)}/start`); }
-  async waitContainer(id, timeoutMs = 600000) {
-    const prev = this.timeoutMs;
-    this.timeoutMs = timeoutMs + 5000;
-    try { return await this.request('POST', `/containers/${encodeURIComponent(id)}/wait`); }
-    finally { this.timeoutMs = prev; }
+  waitContainer(id, timeoutMs = 600000) {
+    return this.request('POST', `/containers/${encodeURIComponent(id)}/wait`, null,
+      { timeoutMs: timeoutMs + 5000 });
   }
   async containerLogs(id) {
     const apiPath = `/containers/${encodeURIComponent(id)}/logs?stdout=1&stderr=1`;
