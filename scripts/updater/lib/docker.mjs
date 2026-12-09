@@ -20,6 +20,17 @@ export class DockerError extends Error {
 // a timed-out create may have succeeded daemon-side.
 export const CONTAINER_CREATE_TIMEOUT_MS = 180000;
 
+// Lifecycle mutations (stop/start/remove/rename/kill) stall the
+// same way under a busy daemon (live #80: POST
+// /containers/<old>/stop?t=30 timed out after 30000ms during
+// self-swap stop-old, forcing a rollback into operator-recovery
+// even though the stop itself was proceeding daemon-side). They
+// get the same 3 minutes, and a timeout is reconciled by polling
+// inspect until the desired state is proven — a timed-out
+// mutation may have succeeded daemon-side, so timeout alone is
+// never treated as failure when reality shows the target state.
+export const CONTAINER_LIFECYCLE_TIMEOUT_MS = 180000;
+
 export const FORBIDDEN_ONEOFF_MOUNTS = [
   '/var/run/docker.sock', '/keys', '/journal', '/control', '/build', '/rpc',
 ];
@@ -99,10 +110,17 @@ export function demuxDockerLogs(buf) {
 }
 
 export class DockerClient {
-  constructor({ socketPath = '/var/run/docker.sock', timeoutMs = 30000, transport = null } = {}) {
+  constructor({ socketPath = '/var/run/docker.sock', timeoutMs = 30000, transport = null,
+                lifecycleVerifyMs = 60000, lifecyclePollMs = 2000,
+                sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
     this.socketPath = socketPath;
     this.timeoutMs = timeoutMs;
     this.transport = transport; // injectable for tests: async (method, path, body) => {status, json, text}
+    // After a lifecycle timeout, how long to poll inspect for the
+    // desired state before giving up and surfacing the timeout.
+    this.lifecycleVerifyMs = lifecycleVerifyMs;
+    this.lifecyclePollMs = lifecyclePollMs;
+    this.sleepFn = sleepFn;
   }
 
   async request(method, apiPath, body = null, { timeoutMs = this.timeoutMs } = {}) {
@@ -202,8 +220,35 @@ export class DockerClient {
   }
 
   inspectContainer(id) { return this.request('GET', `/containers/${encodeURIComponent(id)}/json`); }
+
+  // Lifecycle mutation with timeout reconciliation: run the call
+  // with the lifecycle timeout; on timeout (or 409, e.g. removal
+  // already in progress) poll inspect until `verify(inspectOrNull)`
+  // proves the desired state (null = container gone). Proven state
+  // resolves idempotently; unproven state rethrows the original
+  // error — reality, not the lost response, decides.
+  async lifecycle(id, method, apiPath, verify, { timeoutMs = CONTAINER_LIFECYCLE_TIMEOUT_MS } = {}) {
+    try {
+      return await this.request(method, apiPath, null, { timeoutMs });
+    } catch (e) {
+      if (!(e.timeout || /timed out/i.test(e.message || '') || e.status === 409)) throw e;
+      const deadline = Date.now() + this.lifecycleVerifyMs;
+      for (;;) {
+        let inspected = null; let gone = false;
+        try { inspected = await this.inspectContainer(id); }
+        catch (ie) { if (ie.status === 404) gone = true; /* else daemon busy: keep polling */ }
+        if ((gone || inspected) && verify(gone ? null : inspected)) {
+          return gone ? null : inspected;
+        }
+        if (Date.now() >= deadline) throw e;
+        if (this.lifecyclePollMs) await this.sleepFn(this.lifecyclePollMs);
+      }
+    }
+  }
   renameContainer(id, name) {
-    return this.request('POST', `/containers/${encodeURIComponent(id)}/rename?name=${encodeURIComponent(name)}`);
+    return this.lifecycle(id, 'POST',
+      `/containers/${encodeURIComponent(id)}/rename?name=${encodeURIComponent(name)}`,
+      (c) => !!c && (c.Name || '').replace(/^\//, '') === name);
   }
   createContainer(name, spec, { timeoutMs = CONTAINER_CREATE_TIMEOUT_MS } = {}) {
     return this.request('POST', `/containers/create?name=${encodeURIComponent(name)}`, spec, { timeoutMs });
@@ -259,7 +304,10 @@ export class DockerClient {
       { timeoutMs: CONTAINER_CREATE_TIMEOUT_MS });
     return created.Id;
   }
-  startContainer(id) { return this.request('POST', `/containers/${encodeURIComponent(id)}/start`); }
+  startContainer(id) {
+    return this.lifecycle(id, 'POST', `/containers/${encodeURIComponent(id)}/start`,
+      (c) => !!c?.State?.Running);
+  }
   waitContainer(id, timeoutMs = 600000) {
     return this.request('POST', `/containers/${encodeURIComponent(id)}/wait`, null,
       { timeoutMs: timeoutMs + 5000 });
@@ -284,11 +332,29 @@ export class DockerClient {
     });
     return demuxDockerLogs(buf);
   }
-  removeContainer(id) { return this.request('DELETE', `/containers/${encodeURIComponent(id)}?force=true&v=false`); }
-  stopContainer(id, graceSec = 30) {
-    return this.request('POST', `/containers/${encodeURIComponent(id)}/stop?t=${graceSec}`);
+  async removeContainer(id) {
+    try {
+      return await this.lifecycle(id, 'DELETE',
+        `/containers/${encodeURIComponent(id)}?force=true&v=false`,
+        (c) => c === null);
+    } catch (e) {
+      if (e.status === 404) return null; // already gone: idempotent
+      throw e;
+    }
   }
-  killContainer(id) { return this.request('POST', `/containers/${encodeURIComponent(id)}/kill`); }
+  stopContainer(id, graceSec = 30) {
+    // The daemon waits out the grace period before killing, so the
+    // API budget must cover grace + daemon stall, never less than
+    // the lifecycle timeout.
+    const timeoutMs = Math.max(CONTAINER_LIFECYCLE_TIMEOUT_MS, graceSec * 1000 + 60000);
+    return this.lifecycle(id, 'POST',
+      `/containers/${encodeURIComponent(id)}/stop?t=${graceSec}`,
+      (c) => c === null || !c.State?.Running, { timeoutMs });
+  }
+  killContainer(id) {
+    return this.lifecycle(id, 'POST', `/containers/${encodeURIComponent(id)}/kill`,
+      (c) => c === null || !c.State?.Running);
+  }
 
   // Run a trusted-helper one-off to completion; caller journals
   // intent/outcome around this with the exact container ID via onCreated.

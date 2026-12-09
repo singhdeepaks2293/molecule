@@ -504,9 +504,10 @@ const TERMINAL_OP_STATES = ['promoted','rolled_back','recovery','failed','cancel
 // verifying/migrating forever, the GUI derives "running" from it,
 // and Update stays disabled with no retry (live #80 checksum
 // failure; operator-recovery after a rollback health mismatch).
-// Idempotent. Clearing the operator-recovery flag itself stays an
-// explicit operator action (clearOperatorRecoveryState via
-// cancel-stuck after manual bootstrap), never automatic here.
+// Idempotent. Clearing the operator-recovery flag itself is not
+// done here: it happens via cancel-stuck (explicit operator) or
+// the sidecar's proof-bound auto-clear (terminal operation + gate
+// absent + canonical updater running, journaled).
 export async function terminalizeSelfSwapFailure({ engine, journal = null, state }) {
   if (!state?.operationId || !['failed','rolled-back','operator-recovery'].includes(state.phase)) {
     return { terminalized: false, reason: 'not a failed self-swap' };
@@ -546,7 +547,7 @@ export function clearOperatorRecoveryState(journalDir, { operationId, clearedBy 
   state.operatorClearedAt = nowISO();
   state.operatorClearedBy = clearedBy;
   state.logTail = [...(state.logTail || []),
-    scrubLogLine(`— failed: operator-recovery cleared by ${clearedBy || 'operator'} after manual bootstrap; operation terminalized`)].slice(-200);
+    scrubLogLine(`— failed: operator-recovery cleared by ${clearedBy || 'operator'}; operation terminal, updater healthy`)].slice(-200);
   writeSelfSwapState(journalDir, state);
   return { cleared: true, state };
 }

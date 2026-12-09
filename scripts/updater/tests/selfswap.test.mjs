@@ -255,7 +255,7 @@ test('cancel-stuck terminalizes stuck op, refuses while running', async () => {
     let res = await fetch(base + '/operator/cancel-stuck', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ operationId: 'op-stuck', sessionToken: 't' }) });
-    assert.equal(res.status, 200);
+    const body0 = await res.clone().text(); assert.equal(res.status, 200, body0);
     const body = await res.json();
     assert.equal(body.operationState, 'failed');
     assert.equal(body.gatePresent, false);
@@ -455,7 +455,7 @@ test('operator-recovery: op terminalizes, cancel-stuck clears flag after bootstr
     const res = await fetch(base + '/operator/cancel-stuck', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ operationId: 'op-rec', sessionToken: 't' }) });
-    assert.equal(res.status, 200);
+    const body0 = await res.clone().text(); assert.equal(res.status, 200, body0);
     const body = await res.json();
     assert.ok(body.alreadyTerminal);
     assert.equal(body.selfswapCleared, true);
@@ -507,5 +507,153 @@ test('cancel-stuck on verifying operator-recovery op: fails op and clears in one
     assert.equal(body.selfswapCleared, true);
     assert.deepEqual(outcomes[0].slice(0, 3), ['op-rec2', 'failed', 'verifying']);
     assert.equal(readSelfSwapState(dir).needsOperator, false);
+  } finally { server.close(); }
+});
+
+// Live #80: stop-old POST /containers/<old>/stop?t=30 timed out
+// after the generic 30s, forcing rollback -> operator-recovery.
+// Lifecycle mutations now get 180s and a timeout is reconciled by
+// polling inspect for the desired state.
+test('lifecycle mutations use 180s timeout and verify state on timeout', async () => {
+  const { CONTAINER_LIFECYCLE_TIMEOUT_MS } = await import('../lib/docker.mjs');
+  assert.equal(CONTAINER_LIFECYCLE_TIMEOUT_MS, 180000);
+  const seen = [];
+  let running = true; let exists = true;
+  const client = new DockerClient({
+    lifecycleVerifyMs: 50, lifecyclePollMs: 1,
+    transport: async (method, apiPath, body, opts) => {
+      seen.push({ method, apiPath, timeoutMs: opts?.timeoutMs });
+      if (method === 'GET') {
+        return exists
+          ? { status: 200, json: { Id: 'c1', Name: '/c1', State: { Running: running } } }
+          : { status: 404, text: 'no such container' };
+      }
+      // Mutation applied daemon-side, response lost to a timeout.
+      if (apiPath.includes('/stop')) running = false;
+      if (apiPath.includes('/start')) running = true;
+      if (method === 'DELETE') exists = false;
+      throw Object.assign(new Error(`Docker API ${method} ${apiPath} timed out after 180000ms`),
+        { timeout: true });
+    },
+  });
+  await client.stopContainer('c1', 30);   // inspect proves stopped
+  assert.equal(running, false);
+  await client.startContainer('c1');      // inspect proves running
+  assert.equal(running, true);
+  await client.removeContainer('c1');     // inspect proves gone
+  assert.equal(exists, false);
+  const mutations = seen.filter((s) => s.method !== 'GET');
+  assert.deepEqual(mutations.map((s) => s.timeoutMs), [180000, 180000, 180000]);
+  // Remove of an already-gone container is idempotent, not an error.
+  const gone = new DockerClient({ transport: async () => ({ status: 404, text: 'gone' }) });
+  assert.equal(await gone.removeContainer('c1'), null);
+});
+
+test('lifecycle timeout with unproven state still fails (no guessing)', async () => {
+  const client = new DockerClient({
+    lifecycleVerifyMs: 20, lifecyclePollMs: 1,
+    transport: async (method) => {
+      if (method === 'GET') {
+        return { status: 200, json: { Id: 'c1', Name: '/c1', State: { Running: true } } };
+      }
+      throw Object.assign(new Error('Docker API POST /containers/c1/stop?t=30 timed out after 180000ms'),
+        { timeout: true });
+    },
+  });
+  await assert.rejects(client.stopContainer('c1', 30), /timed out after 180000ms/);
+});
+
+// Live #80: old GUI Recover ungated the deployment but never
+// cleared selfswap needsOperator, so Check stayed disabled.
+// Proof-bound auto-clear runs at sidecar startup and after the
+// old-GUI recover endpoints succeed.
+test('auto-clear operator-recovery: terminal op + gate absent + canonical updater running', async () => {
+  const { maybeAutoClearSelfSwapOperatorRecovery } = await import('../sidecar.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-clear-'));
+  const writeState = () => writeSelfSwapState(dir, {
+    operationId: 'op-auto', phase: 'operator-recovery', needsOperator: true,
+    containerName: 'molecule-molecule-updater-1',
+    previousName: 'molecule-molecule-updater-1-previous-op-auto',
+    error: 'stop timed out', logTail: [] });
+  writeState();
+  const journal = new Journal(path.join(dir, 'j.jsonl')); journal.load();
+  let opState = 'failed'; let gate = false; let containers = [];
+  const sc = {
+    cfg: { journalDir: dir }, journal, journalError: null,
+    orchestrator: { runningOperationId: null },
+    gate: { gatePresent: () => gate },
+    engine: { statusLive: async () => ({ operation: { state: opState } }) },
+    selfswap: { ownContainer: async () => ({ Id: 'own1', Image: 'sha256:old',
+      Name: '/molecule-molecule-updater-1', State: { Running: true } }) },
+    docker: { listContainers: async () => containers },
+  };
+  // Refuses while the operation is non-terminal, gate present, or
+  // a previous container remains — flag untouched in each case.
+  opState = 'verifying';
+  assert.equal((await maybeAutoClearSelfSwapOperatorRecovery(sc)).cleared, false);
+  opState = 'failed'; gate = true;
+  assert.equal((await maybeAutoClearSelfSwapOperatorRecovery(sc)).cleared, false);
+  gate = false;
+  containers = [{ Id: 'prev1', Names: ['/molecule-molecule-updater-1-previous-op-auto'], State: 'exited' }];
+  assert.equal((await maybeAutoClearSelfSwapOperatorRecovery(sc)).cleared, false);
+  assert.equal(readSelfSwapState(dir).needsOperator, true);
+  // All proofs pass: cleared + journaled, error preserved.
+  containers = [];
+  const out = await maybeAutoClearSelfSwapOperatorRecovery(sc, { via: 'startup' });
+  assert.equal(out.cleared, true);
+  const cleared = readSelfSwapState(dir);
+  assert.equal(cleared.phase, 'failed');
+  assert.equal(cleared.needsOperator, false);
+  assert.match(cleared.error, /stop timed out/);
+  assert.ok(journal.records.some((r) => r.action === 'selfswap-operator-auto-cleared'
+    && r.via === 'startup' && r.operationId === 'op-auto'));
+});
+
+test('old-GUI recover endpoint (bootstrap-promoted) clears selfswap needsOperator', async () => {
+  const { createHttpServer } = await import('../sidecar.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'old-gui-recover-'));
+  writeSelfSwapState(dir, {
+    operationId: 'op1', phase: 'operator-recovery', needsOperator: true,
+    containerName: 'molecule-molecule-updater-1',
+    previousName: 'molecule-molecule-updater-1-previous-op1',
+    error: 'previous updater restored but health failed', logTail: [] });
+  const journal = new Journal(path.join(dir, 'j.jsonl')); journal.load();
+  journal.records.push({ kind: 'terminal', operationId: 'op1', outcome: 'failed' });
+  const sc = {
+    cfg: { journalDir: dir }, journal, journalError: null, needsOperator: true,
+    gate: { gatePresent: () => false,
+      readAttestation: () => ({ attestationSeq: 1, gateState: 'absent' }),
+      issue: (a) => ({ attestationSeq: 2, ...a }) },
+    engine: {
+      authMe: async () => ({ username: 'admin', permissions: ['update:admin'] }),
+      status: async () => ({
+        operation: { operationId: 'op1', state: 'failed', candidateCommit: 'cand123' },
+        deployment: { commit: 'prev123', schemaVersion: 30, instanceId: 'instance-uuid',
+          gate: { decision: 'normal', gated: false, gatePresent: false, reasons: [] } } }),
+      statusLive: async function () { return this.status(); },
+      recordOutcome: async () => {},
+    },
+    orchestrator: { runningOperationId: null, needsOperator: true,
+      latestDeployedCommit: () => 'prev123',
+      dbEvidence: async (operationId) => ({ operationId, operationState: 'failed',
+        operationTerminal: true, schemaVersion: 30, instanceId: 'instance-uuid',
+        source: 'signed-status', observedAt: '2026-12-10T00:00:00Z' }) },
+    selfswap: { ownContainer: async () => ({ Id: 'own1', Image: 'sha256:old',
+      Name: '/molecule-molecule-updater-1', State: { Running: true } }) },
+    docker: { listContainers: async () => [] },
+  };
+  const server = createHttpServer(sc);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const res = await fetch(base + '/operator/bootstrap-promoted', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ acknowledge: true, sessionToken: 't' }) });
+    const body0 = await res.clone().text(); assert.equal(res.status, 200, body0);
+    const body = await res.json();
+    assert.equal(body.selfswapCleared, true);
+    assert.equal(readSelfSwapState(dir).needsOperator, false);
+    const status = await (await fetch(base + '/status')).json();
+    assert.equal(status.needsOperator, false);
   } finally { server.close(); }
 });

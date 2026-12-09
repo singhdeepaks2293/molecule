@@ -103,6 +103,65 @@ export async function resolveOwnIdentity(sc) {
   return sc.cfg;
 }
 
+// Safe auto-clear of a self-swap operator-recovery flag (live #80:
+// the deployed old renderer/web Recover flow only calls
+// reconcile-terminal-gate / bootstrap-promoted — it ungated the
+// deployment but never called cancel-stuck, so selfswap
+// needsOperator stayed set and Check stayed disabled with no GUI
+// path out). Clearing is proof-bound, never blind: the swap
+// operation must be terminal in the engine, the gate absent,
+// nothing executing, this sidecar's own container must be the
+// canonical updater container and running (the restored previous
+// updater, or a manually bootstrapped replacement, actually
+// serving), no previous-name container may remain, and no helper
+// for the operation may be running. Any unproven element leaves
+// the flag set. Journaled as selfswap-operator-auto-cleared.
+export async function maybeAutoClearSelfSwapOperatorRecovery(sc, { via = 'startup' } = {}) {
+  const no = (reason) => ({ cleared: false, reason });
+  try {
+    if (!sc.cfg?.journalDir || sc.journalError) return no('journal unavailable');
+    const state = selfswapStatus(sc.cfg.journalDir);
+    if (!state?.needsOperator || state.phase !== 'operator-recovery' || !state.operationId) {
+      return no('no operator-recovery self-swap');
+    }
+    if (sc.orchestrator?.runningOperationId) return no('operation executing');
+    if (!sc.gate || sc.gate.gatePresent()) return no('gate present or unknown');
+    const st = sc.engine?.statusLive
+      ? await sc.engine.statusLive(state.operationId, 'verifying')
+      : await sc.engine?.status?.(state.operationId);
+    const opState = st?.operation?.state ?? st?.state ?? null;
+    if (!['promoted', 'rolled_back', 'recovery', 'failed', 'cancelled'].includes(opState)) {
+      return no(`operation not terminal (${opState})`);
+    }
+    const own = await sc.selfswap.ownContainer();
+    const ownName = (own?.Name || '').replace(/^\//, '');
+    if (!own?.State?.Running) return no('own updater container not running');
+    if (state.containerName && ownName !== state.containerName) {
+      return no(`own container ${ownName} != canonical ${state.containerName}`);
+    }
+    const list = await sc.docker.listContainers({ all: true });
+    const nameOf = (c) => (c.Name || c.Names?.[0] || '').replace(/^\//, '');
+    if (state.previousName && (list || []).some((c) => nameOf(c) === state.previousName)) {
+      return no('previous updater container still exists');
+    }
+    const helperName = `molecule-updater-selfswap-${state.operationId.slice(0, 8)}`;
+    const helper = (list || []).find((c) => nameOf(c) === helperName);
+    if (helper && (helper.State === 'running' || helper.State?.Running)) {
+      return no('self-swap helper still running');
+    }
+    const out = clearOperatorRecoveryState(sc.cfg.journalDir,
+      { operationId: state.operationId, clearedBy: via });
+    if (!out.cleared) return no('state changed underfoot');
+    sc.journal.observation('selfswap-operator-auto-cleared', {
+      operationId: state.operationId, via, operationState: opState,
+      ownContainerId: own.Id, ownImageId: own.Image || null,
+      error: state.error || null });
+    return { cleared: true, operationId: state.operationId, operationState: opState, via };
+  } catch (e) {
+    return no(e.message);
+  }
+}
+
 // Startup reconciliation (D6): verify journal chain, compare
 // attestation against journal/deployment, reconcile gate transitions
 // on journal proof only, verify retained images, surface dangling
@@ -1643,16 +1702,27 @@ export function createHttpServer(sc) {
           // latest operation refuses there.
           if (!body.operationId) return send(res, 400, { error: 'operationId required' });
           const result = await reconcileTerminalGate(sc, body);
+          // Old-GUI Recover flow ends here / at bootstrap-promoted
+          // and never calls cancel-stuck: clear a proven-terminal
+          // self-swap operator-recovery flag on the same proof, or
+          // Check stays disabled after a successful ungate (#80).
+          const swapClear = await maybeAutoClearSelfSwapOperatorRecovery(sc,
+            { via: 'operator-recover' });
           return send(res, 200, { cleared: true, attestationSeq: result.attestationSeq,
-            operationId: result.operationId, operationState: result.operationState });
+            operationId: result.operationId, operationState: result.operationState,
+            selfswapCleared: swapClear.cleared });
         }
         case '/operator/reconcile-terminal-gate': {
           const result = await reconcileTerminalGate(sc, body);
-          return send(res, 200, result);
+          const swapClear = await maybeAutoClearSelfSwapOperatorRecovery(sc,
+            { via: 'operator-recover' });
+          return send(res, 200, { ...result, selfswapCleared: swapClear.cleared });
         }
         case '/operator/bootstrap-promoted': {
           const result = await bootstrapPromoted(sc, body);
-          return send(res, 200, result);
+          const swapClear = await maybeAutoClearSelfSwapOperatorRecovery(sc,
+            { via: 'operator-recover' });
+          return send(res, 200, { ...result, selfswapCleared: swapClear.cleared });
         }
         case '/operator/acknowledge-breach': {
           if (body.acknowledge !== true) return send(res, 400, { error: 'operator acknowledgement required' });
@@ -1809,6 +1879,19 @@ export async function main(env = process.env) {
       await terminalizeSelfSwapFailure({ engine: sc.engine, journal: sc.journal, state: swapState })
         .catch((e) => console.error(JSON.stringify(
           { msg: 'selfswap terminalize failed', error: e.message })));
+      // Manual-bootstrap startup: if the operation is now terminal,
+      // the gate absent, and this (restored/bootstrapped) updater
+      // is the canonical container running with no previous/helper
+      // leftovers, the operator-recovery flag has served its
+      // purpose — clear it (journaled) so Check/Update unblock
+      // without needing a GUI Recover the old renderer cannot
+      // complete. Unproven state keeps the flag.
+      const swapClear = await maybeAutoClearSelfSwapOperatorRecovery(sc,
+        { via: 'startup' });
+      if (swapClear.cleared) {
+        console.log(JSON.stringify({ msg: 'selfswap operator-recovery auto-cleared',
+          operationId: swapClear.operationId }));
+      }
       await pruneAfterPromotion(sc).catch((e) =>
         console.error(JSON.stringify({ msg: 'bounded prune failed', error: e.message })));
     }
