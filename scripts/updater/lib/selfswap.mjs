@@ -418,16 +418,49 @@ export class SelfSwapMachine {
     if (!health.ok) throw new Error(`candidate health failed: ${health.problems.join('; ')}`);
     state.health = { ok: true, at: nowISO(this.clock()) };
     this.save(state, 'retag', 'candidate -> molecule-updater:current, old -> :previous');
+    // Candidate -> :current is required and verified first: it is
+    // what a later Compose recreate would run, so a failure or a
+    // tag resolving elsewhere rolls the swap back.
     await d.tagImage(state.candidateImageId, 'molecule-updater', 'current');
-    await d.tagImage(state.oldImageId, 'molecule-updater', 'previous');
+    const currentId = typeof d.imageIdOf === 'function'
+      ? await d.imageIdOf('molecule-updater:current') : state.candidateImageId;
+    if (currentId !== state.candidateImageId) {
+      throw new Error(`molecule-updater:current resolves to ${currentId}, `
+        + `expected candidate ${state.candidateImageId} after retag`);
+    }
+    // Old -> :previous is retention only, best-effort (live #80:
+    // manual bootstrap/prune had already removed the old image, so
+    // tagging it 404'd and rolled back a healthy candidate). The
+    // candidate is healthy and :current is verified; a missing old
+    // image must not undo that. On failure keep the previous
+    // container itself as the rollback artifact instead of
+    // removing it, and say so in the log.
+    let previousRetained = false;
+    try {
+      await d.tagImage(state.oldImageId, 'molecule-updater', 'previous');
+      const previousId = typeof d.imageIdOf === 'function'
+        ? await d.imageIdOf('molecule-updater:previous') : state.oldImageId;
+      if (previousId !== state.oldImageId) {
+        throw new Error(`molecule-updater:previous resolves to ${previousId}, `
+          + `expected old ${state.oldImageId} after retag`);
+      }
+    } catch (e) {
+      previousRetained = true;
+      state.previousTagWarning = e.message;
+      this.save(state, 'retag',
+        `warning: could not tag old image ${state.oldImageId} as molecule-updater:previous `
+        + `(${e.message}); candidate healthy and :current verified, continuing `
+        + `and retaining previous container ${state.previousName} for rollback`);
+    }
     previous = await this.byName(state.previousName);
-    if (previous) {
+    if (previous && !previousRetained) {
       this.save(state, 'remove-old', `removing previous container ${previous.Id} (image retained as :previous)`);
       await d.removeContainer(previous.Id);
     }
     state.needsOperator = false; state.error = null;
     return this.save(state, 'complete',
-      `updater now ${state.candidateCommit.slice(0, 12)} (${state.candidateImageId})`);
+      `updater now ${state.candidateCommit.slice(0, 12)} (${state.candidateImageId})`
+      + (previousRetained ? `; previous container ${state.previousName} retained (old image not tagged :previous)` : ''));
   }
   async rollback(state, reason) {
     const d = this.docker;
@@ -462,7 +495,19 @@ export class SelfSwapMachine {
     if (!health.ok) {
       return this.ambiguous(state, `previous updater restored but health failed: ${health.problems.join('; ')}`);
     }
-    await d.tagImage(state.oldImageId, 'molecule-updater', 'current');
+    // Restored + healthy is the rollback outcome; re-pointing
+    // :current at the old image is best-effort for the same reason
+    // as :previous above — if the old image record is gone (404),
+    // failing here would strand a healthy restored updater in a
+    // non-terminal rollback phase.
+    try {
+      await d.tagImage(state.oldImageId, 'molecule-updater', 'current');
+    } catch (e) {
+      state.previousTagWarning = e.message;
+      this.save(state, 'rollback',
+        `warning: could not tag restored old image ${state.oldImageId} as `
+        + `molecule-updater:current (${e.message}); restored updater is healthy, continuing`);
+    }
     state.needsOperator = false;
     return this.save(state, 'rolled-back', `previous updater restored and healthy (${reason})`);
   }

@@ -657,3 +657,85 @@ test('old-GUI recover endpoint (bootstrap-promoted) clears selfswap needsOperato
     assert.equal(status.needsOperator, false);
   } finally { server.close(); }
 });
+
+// Live #80: swap passed stop/rename/create/start/health, then
+// retag old -> :previous 404'd (old image pruned/replaced by a
+// manual bootstrap) and rolled back the healthy candidate.
+// :previous is retention only: warn, keep the previous container
+// as the rollback artifact, complete. Candidate -> :current stays
+// required, first, and verified.
+test('retag previous 404 (old image missing): warn, retain previous container, complete', async () => {
+  const s = setup();
+  const calls = [];
+  const realTag = FakeDocker.prototype.tagImage.bind(s.docker);
+  s.docker.tagImage = async (id, repo, tag) => {
+    calls.push(`${id}->${repo}:${tag}`);
+    if (tag === 'previous') {
+      throw Object.assign(new Error(
+        `Docker API POST /images/${encodeURIComponent(id)}/tag?repo=molecule-updater&tag=previous `
+        + `-> 404: {"message":"No such image: ${id}"}`), { status: 404 });
+    }
+    return realTag(id, repo, tag);
+  };
+  const end = await machine(s).run();
+  assert.equal(end.phase, 'complete', end.error);
+  assert.equal(end.needsOperator, false);
+  // Candidate :current tagged (and verified) before :previous tried.
+  assert.deepEqual(calls, ['sha256:cand->molecule-updater:current',
+    'sha256:old->molecule-updater:previous']);
+  assert.equal(s.docker.tags.get('molecule-updater:current'), 'sha256:cand');
+  assert.equal(s.docker.tags.has('molecule-updater:previous'), false);
+  // Canonical candidate running; previous container retained, stopped.
+  const byName = new Map([...s.docker.containers.values()].map((c) => [c.Name, c]));
+  const canonical = byName.get('/molecule-molecule-updater-1');
+  assert.equal(canonical.Image, 'sha256:cand'); assert.ok(canonical.State.Running);
+  const previous = [...byName.values()].find((c) => c.Name.includes('-previous-'));
+  assert.ok(previous, 'previous container retained for rollback');
+  assert.equal(previous.Id, 'old1'); assert.equal(previous.State.Running, false);
+  assert.deepEqual(s.docker.deleted, []);
+  assert.match(end.previousTagWarning, /No such image/);
+  assert.ok(end.logTail.some((l) => l.includes('warning: could not tag old image')
+    && l.includes('retaining previous container')));
+  assert.ok(end.logTail.some((l) => l.includes('complete')
+    && l.includes('previous container') && l.includes('retained')));
+});
+
+test('candidate retag :current failure still rolls back, :previous never attempted', async () => {
+  const s = setup();
+  const calls = [];
+  const realTag = FakeDocker.prototype.tagImage.bind(s.docker);
+  s.docker.tagImage = async (id, repo, tag) => {
+    calls.push(`${id}->${repo}:${tag}`);
+    if (id === 'sha256:cand') throw new Error('tag candidate boom');
+    return realTag(id, repo, tag);
+  };
+  const end = await machine(s).run();
+  assert.equal(end.phase, 'rolled-back');
+  // :current first; failure short-circuits :previous. Rollback then
+  // re-points :current at the restored old image.
+  assert.deepEqual(calls, ['sha256:cand->molecule-updater:current',
+    'sha256:old->molecule-updater:current']);
+  assert.equal(s.docker.tags.get('molecule-updater:current'), 'sha256:old');
+  const names = [...s.docker.containers.values()];
+  assert.equal(names.length, 1);
+  assert.equal(names[0].Id, 'old1'); assert.ok(names[0].State.Running);
+});
+
+test('candidate retag :current resolving elsewhere rolls back (verified, not assumed)', async () => {
+  const s = setup();
+  const realTag = FakeDocker.prototype.tagImage.bind(s.docker);
+  s.docker.tagImage = async (id, repo, tag) => {
+    if (id === 'sha256:cand' && tag === 'current') {
+      s.docker.tags.set('molecule-updater:current', 'sha256:someone-else');
+      return;
+    }
+    return realTag(id, repo, tag);
+  };
+  const end = await machine(s).run();
+  assert.equal(end.phase, 'rolled-back');
+  assert.match(end.error, /molecule-updater:current resolves to sha256:someone-else/);
+  assert.equal(s.docker.tags.get('molecule-updater:current'), 'sha256:old');
+  const names = [...s.docker.containers.values()];
+  assert.equal(names.length, 1);
+  assert.equal(names[0].Id, 'old1'); assert.ok(names[0].State.Running);
+});
