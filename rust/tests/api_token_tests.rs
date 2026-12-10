@@ -80,6 +80,21 @@ impl Rpc {
             Err(e) => e,
         }
     }
+    fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_molecule-engine"))
+            .env("MOLECULE_DATA_DIR", &self.dir)
+            .env("MOLECULE_LOG", "error")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("respawn molecule-engine");
+        self.stdin = child.stdin.take().unwrap();
+        self.reader = BufReader::new(child.stdout.take().unwrap());
+        self.child = child;
+    }
     fn admin(&mut self) -> String {
         self.ok(
             "auth.setupFirstAdmin",
@@ -330,4 +345,54 @@ fn token_core_e2e() {
     let sweep = rpc.ok("api.token.sweep", json!({"sessionId": admin}));
     assert_eq!(sweep["wiped"], 0);
     rpc.err("api.token.sweep", json!({"sessionId": operator}));
+}
+
+#[test]
+fn auth_failure_lockout_durable_e2e() {
+    let mut rpc = Rpc::new();
+    let admin = rpc.admin();
+    let created = rpc.ok(
+        "api.token.create",
+        json!({"sessionId": admin, "name": "lockout", "scopes": ["git:read"]}),
+    );
+    let token = created["token"].as_str().unwrap().to_string();
+    let prefix = created["record"]["prefix"].as_str().unwrap().to_string();
+    let bad = format!("mol_{prefix}_{}", "0".repeat(64));
+    // 20 failures from one source engage the durable lock.
+    for _ in 0..20 {
+        let (_, msg) = rpc.err(
+            "api.token.verify",
+            json!({"sessionId": admin, "token": bad, "sourceIp": "10.0.0.9"}),
+        );
+        assert_eq!(msg, "invalid token");
+    }
+    // Correct secret from the locked source is refused (oracle-free).
+    let (_, msg) = rpc.err(
+        "api.token.verify",
+        json!({"sessionId": admin, "token": token, "sourceIp": "10.0.0.9"}),
+    );
+    assert_eq!(
+        msg, "invalid token",
+        "locked pair refuses even correct token"
+    );
+    // A different source is unaffected.
+    let v = rpc.ok(
+        "api.token.verify",
+        json!({"sessionId": admin, "token": token, "sourceIp": "10.0.0.10"}),
+    );
+    assert_eq!(v["valid"], true);
+    // Restart does not reset the lock (api_auth_failures, v39).
+    rpc.restart();
+    let admin2 = rpc.ok(
+        "auth.login",
+        json!({"username": "admin", "password": "correct-horse-battery"}),
+    )["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, msg) = rpc.err(
+        "api.token.verify",
+        json!({"sessionId": admin2, "token": token, "sourceIp": "10.0.0.9"}),
+    );
+    assert_eq!(msg, "invalid token", "lockout survives engine restart");
 }

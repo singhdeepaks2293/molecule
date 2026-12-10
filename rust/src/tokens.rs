@@ -66,7 +66,15 @@ pub const MAX_REPO_ALLOWLIST: usize = 100;
 pub const RATE_READ_PER_MIN: i64 = 600;
 pub const RATE_RUN_PER_MIN: i64 = 120;
 pub const RATE_GIT_PER_MIN: i64 = 60;
-const AUTH_FAILURE_LIMIT_PER_MIN: u32 = 20;
+/// Durable auth-failure lockout (T2 enable gate): this many
+/// failures for one (source, prefix) inside the window locks
+/// further verifies for that pair until `locked_until_at`.
+/// Persisted in `api_auth_failures` (v39) — restart does not
+/// reset it. A success clears the row. Failures while locked do
+/// not extend the lock (no attacker-driven lock extension).
+pub const AUTH_FAILURE_LIMIT: i64 = 20;
+pub const AUTH_FAILURE_WINDOW_SECS: i64 = 15 * 60;
+pub const AUTH_LOCKOUT_SECS: i64 = 15 * 60;
 
 fn s(p: &Value, k: &str) -> Option<String> {
     p.get(k).and_then(|v| v.as_str()).map(|x| x.to_string())
@@ -93,9 +101,10 @@ fn invalid() -> ApiError {
 }
 
 // ---------------------------------------------------------------------------
-// Rate-limit substrate (§6.5): in-memory fixed-window buckets.
-// Restart resets buckets (documented); auth-failure lockout state
-// persistence is a T2/T3 transport concern.
+// Rate-limit substrate (§6.5): in-memory fixed-window buckets
+// for successful-token throughput (restart resets buckets,
+// documented). Auth-failure lockout is separate and durable
+// (api_auth_failures, v39) — see record_auth_failure.
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -133,6 +142,90 @@ fn rate_check(key: &str, limit: i64) -> Result<(), ApiError> {
             ErrorCode::RateLimited,
             format!("rate limit exceeded; retry after {retry}s"),
         )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Durable auth-failure lockout (v39)
+// ---------------------------------------------------------------------------
+
+/// True when (source, prefix) is currently locked out. Read-only;
+/// a missing table/row is "not locked" (pre-v39 DBs in tests).
+fn auth_locked(e: &Engine, source: &str, prefix: &str, now: DateTime<Utc>) -> bool {
+    e.conn
+        .query_row(
+            "SELECT locked_until_at FROM api_auth_failures WHERE source=?1 AND prefix=?2",
+            params![source, prefix],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+        .and_then(|v| parse_time(&v))
+        .map(|until| until > now)
+        .unwrap_or(false)
+}
+
+/// Record one verify failure durably; returns true when this
+/// failure engaged (or the pair was already under) a lock.
+/// Windowed count: failures older than the window restart the
+/// count at 1. While locked, failures are not counted and the
+/// lock is never extended.
+fn record_auth_failure(e: &Engine, source: &str, prefix: &str, now: DateTime<Utc>) -> bool {
+    if e.is_gated() {
+        return auth_locked(e, source, prefix, now);
+    }
+    let row = e
+        .conn
+        .query_row(
+            "SELECT fail_count,window_start_at,locked_until_at FROM api_auth_failures WHERE source=?1 AND prefix=?2",
+            params![source, prefix],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let (count, window_start, locked_until) = match row {
+        Some((c, w, l)) => {
+            let locked = l.as_deref().and_then(parse_time).filter(|u| *u > now);
+            if locked.is_some() {
+                return true; // already locked; never extend
+            }
+            let w = parse_time(&w).unwrap_or(now);
+            if (now - w).num_seconds() >= AUTH_FAILURE_WINDOW_SECS {
+                (1, now, None)
+            } else {
+                (c + 1, w, None)
+            }
+        }
+        None => (1, now, None),
+    };
+    let locked_until = if count >= AUTH_FAILURE_LIMIT {
+        Some(fmt(now + Duration::seconds(AUTH_LOCKOUT_SECS)))
+    } else {
+        locked_until
+    };
+    let engaged = locked_until.is_some();
+    let _ = e.conn.execute(
+        "INSERT INTO api_auth_failures(source,prefix,fail_count,window_start_at,locked_until_at,last_failure_at) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(source,prefix) DO UPDATE SET fail_count=?3,window_start_at=?4,locked_until_at=?5,last_failure_at=?6",
+        params![source, prefix, count, fmt(window_start), locked_until, fmt(now)],
+    );
+    engaged
+}
+
+fn clear_auth_failures(e: &Engine, source: &str, prefix: &str) {
+    if !e.is_gated() {
+        let _ = e.conn.execute(
+            "DELETE FROM api_auth_failures WHERE source=?1 AND prefix=?2",
+            params![source, prefix],
+        );
     }
 }
 
@@ -739,16 +832,13 @@ pub fn verify_token(
     bucket: &str,
 ) -> Result<VerifiedToken, ApiError> {
     let fail = |e: &Engine, prefix: &str| -> ApiError {
-        let _ = rate_check(
-            &format!("authfail:{source}:{prefix}"),
-            AUTH_FAILURE_LIMIT_PER_MIN as i64,
-        );
+        let locked = record_auth_failure(e, source, prefix, Utc::now());
         let _ = e.audit(
             "api-token:unknown",
             "api.token.verify",
             prefix,
             "denied",
-            &format!("source={source}"),
+            &format!("source={source} locked={locked}"),
         );
         invalid()
     };
@@ -757,6 +847,16 @@ pub fn verify_token(
         return Err(fail(e, "malformed"));
     }
     let (prefix, secret) = (parts[1], parts[2]);
+    if auth_locked(e, source, prefix, Utc::now()) {
+        let _ = e.audit(
+            &("api-token:".to_string() + prefix),
+            "api.token.verify",
+            prefix,
+            "denied",
+            &format!("source={source} locked=true"),
+        );
+        return Err(invalid());
+    }
     let t = e
         .conn
         .query_row(
@@ -840,6 +940,7 @@ pub fn verify_token(
             ));
         }
     }
+    clear_auth_failures(e, source, prefix);
     let pol = policy(e)?;
     let limit = match bucket {
         "run" => pol.rate_run,
@@ -1061,14 +1162,23 @@ fn sweep(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             params![fmt(now)],
         )
         .map_err(ApiError::from)?;
+    let failures_pruned = e
+        .conn
+        .execute(
+            "DELETE FROM api_auth_failures WHERE last_failure_at<?1 AND (locked_until_at IS NULL OR locked_until_at<?2)",
+            params![fmt(now - Duration::days(1)), fmt(now)],
+        )
+        .unwrap_or(0);
     let _ = e.audit(
         &ctx.username,
         "api.token.sweep",
         "api_tokens",
         "success",
-        &format!("wiped={wiped} purged={purged} acksExpired={acks_expired}"),
+        &format!("wiped={wiped} purged={purged} acksExpired={acks_expired} failuresPruned={failures_pruned}"),
     );
-    Ok(json!({"wiped": wiped, "purged": purged, "acksExpired": acks_expired}))
+    Ok(
+        json!({"wiped": wiped, "purged": purged, "acksExpired": acks_expired, "failuresPruned": failures_pruned}),
+    )
 }
 
 pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> {

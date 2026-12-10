@@ -22,8 +22,8 @@ counting the code, not by copying a doc.
 | `06-configs-intent.md` | Configs & intent | 22 config files, 28 env vars, 4 intents, verify harnesses |
 | `07-scripts.md` | Scripts (#31) | `qapp.*` RPC, permissions, sandbox, catalogue action, events (migration v34) |
 | `08-assurance.md` | Intent checks (#82) | `assurance.*` RPC, spec shape, verdicts, schedules (schema v35, catalogue v7) |
-| `09-git.md` | Git module (#78) | `git.*` RPC (22 methods incl. transport), tables v36+v38, broker layout/caps, protection, push operations, smart HTTP S2 (default off), catalogue v8 `git.read`, events, search-names-only, GUI routes |
-| `10-public-api.md` | Public API + tokens (#34) | T1 token core + T2 git transport: `api.token.*`/`api.posture.*` RPC, tables v37+v38, 21-scope Rust allowlist, `api:admin` (69 permissions), git smart HTTP default off, REST T3 pending |
+| `09-git.md` | Git module (#78) | `git.*` RPC (22 methods incl. transport), tables v36+v38+v39, broker layout/caps, protection, push operations, smart HTTP S2 (default off), catalogue v8 `git.read`, events, search-names-only, GUI routes |
+| `10-public-api.md` | Public API + tokens (#34) | T1 token core + T2 git transport: `api.token.*`/`api.posture.*` RPC, tables v37+v38+v39, 21-scope Rust allowlist, `api:admin` (69 permissions), git smart HTTP default off, REST T3 pending |
 
 ## Verified inventory counts
 

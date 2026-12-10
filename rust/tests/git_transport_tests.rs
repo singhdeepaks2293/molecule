@@ -233,7 +233,16 @@ fn serve_http(listener: std::net::TcpListener, git_sock: std::path::PathBuf) {
                 }
             };
             if method == "GET" {
-                let adv = unb64(data["advertisementBase64"].as_str().unwrap_or_default());
+                // Async advertisement: poll finish until terminal.
+                let op = data["operationId"].as_str().unwrap_or_default().to_string();
+                let mut fin = data.clone();
+                for _ in 0..600 {
+                    if fin["advertisementBase64"].is_string() { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    fin = client.call("git.transport.finish", json!({"operationId": op}))
+                        .unwrap_or_else(|(_, m)| panic!("advertise finish: {m}"));
+                }
+                let adv = unb64(fin["advertisementBase64"].as_str().unwrap_or_default());
                 let svc_line = format!("# service={service}\n");
                 let mut out = format!("{:04x}{}0000", svc_line.len() + 4, svc_line).into_bytes();
                 out.extend_from_slice(&adv);
@@ -253,7 +262,18 @@ fn serve_http(listener: std::net::TcpListener, git_sock: std::path::PathBuf) {
             if body.is_empty() {
                 let _ = client.call("git.transport.write", json!({"operationId": op, "dataBase64": ""}));
             }
-            match client.call("git.transport.finish", json!({"operationId": op})) {
+            // Async finish: poll pending until terminal.
+            let mut finish_result = client.call("git.transport.finish", json!({"operationId": op}));
+            for _ in 0..1200 {
+                match &finish_result {
+                    Ok(fin) if fin["pending"] == true => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        finish_result = client.call("git.transport.finish", json!({"operationId": op}));
+                    }
+                    _ => break,
+                }
+            }
+            match finish_result {
                 Ok(fin) => {
                     let mut out = Vec::new();
                     let mut offset = 0i64;

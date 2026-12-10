@@ -1195,6 +1195,27 @@ function gitErrorStatus({ code, message }) {
   }
 }
 
+/**
+ * Poll git.transport.finish until the engine's bounded worker
+ * job completes (async finish, T2 enable gate: the git child
+ * runs off the engine dispatch loop). Each poll is a fast RPC;
+ * overall deadline exceeds the engine's 300 s transport timeout.
+ * Returns the gitResult of the terminal finish call.
+ */
+async function gitFinishPoll(operationId) {
+  const deadline = Date.now() + 330_000;
+  for (;;) {
+    const finish = gitResult(
+      await gitCall("git.transport.finish", { operationId }, 30_000),
+    );
+    if (finish.error || finish.data.pending !== true) return finish;
+    if (Date.now() >= deadline) {
+      return { error: { code: "UNKNOWN", message: "git transport timed out" } };
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+}
+
 async function handleGit(req, res, url, path) {
   let logged = false;
   const logStatus = (status) => {
@@ -1287,6 +1308,7 @@ async function handleGit(req, res, url, path) {
             : null,
         proxyTrusted: isTrustedProxy(sourceIp),
         contentLength,
+        mode: isInfoRefs ? "advertise" : "rpc",
       }),
     );
   } catch {
@@ -1306,11 +1328,28 @@ async function handleGit(req, res, url, path) {
   }
 
   if (isInfoRefs) {
-    if (typeof begin.data.advertisementBase64 !== "string") {
+    let advData = begin.data;
+    if (typeof advData.advertisementBase64 !== "string") {
+      // Async advertisement: poll finish on the worker job.
+      let polled;
+      try {
+        polled = await gitFinishPoll(operationId);
+      } catch {
+        sendText(502, "Git transport unavailable.\n");
+        return;
+      }
+      if (polled.error) {
+        sendEngineError(polled.error, auth.token);
+        return;
+      }
+      advData = polled.data;
+    }
+    void gitCall("git.transport.abort", { operationId }, 10_000).catch(() => {});
+    if (typeof advData.advertisementBase64 !== "string") {
       sendText(502, "Git transport unavailable.\n");
       return;
     }
-    const advertisement = Buffer.from(begin.data.advertisementBase64, "base64");
+    const advertisement = Buffer.from(advData.advertisementBase64, "base64");
     const serviceLine = `# service=${service}\n`;
     const pktLine = Buffer.from(
       `${(serviceLine.length + 4).toString(16).padStart(4, "0")}${serviceLine}0000`,
@@ -1404,7 +1443,7 @@ async function handleGit(req, res, url, path) {
 
   let finish;
   try {
-    finish = gitResult(await gitCall("git.transport.finish", { operationId }));
+    finish = await gitFinishPoll(operationId);
   } catch {
     await abortOnce();
     sendText(502, "Git transport unavailable.\n");

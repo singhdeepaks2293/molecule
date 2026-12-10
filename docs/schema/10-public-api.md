@@ -1,4 +1,4 @@
-# Public API + API tokens (issue #34, plan v2, schema v38)
+# Public API + API tokens (issue #34, plan v2, schema v39)
 
 One token system, two consumers: Git smart HTTP (#78 S2, Basic
 auth `username:mol_…`, **live in T2, default OFF**) and the public
@@ -64,8 +64,14 @@ reviewed plan version + const + docs in one commit.
 - **Limits**: max 20 active tokens/user (policy may lower), name
   ≤ 80 chars, repo allowlist ≤ 100. Rate substrate: in-memory
   fixed-window buckets 600 read / 120 run / 60 git per minute per
-  token (policy may lower), auth-failure bucket per source+prefix;
-  `RATE_LIMITED` error. Restart resets buckets.
+  token (policy may lower); `RATE_LIMITED` error. Restart resets
+  throughput buckets.
+- **Durable auth-failure lockout** (v39 `api_auth_failures`): 20
+  verify failures for one (source, prefix) within 15 min locks
+  that pair for 15 min — correct secret also refused, same
+  oracle-free `invalid token`; failures while locked never extend
+  the lock; a success clears the row; restart does not reset it.
+  Prefix only is stored, never secret/hash. Sweep prunes stale rows.
 - **Cleanup sweep** (`api.token.sweep`, api:admin): wipe hash/salt
   of revoked/expired tokens after 30 d, purge tombstones after 1 y,
   expire plaintext acks; aggregate-count audit.

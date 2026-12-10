@@ -1,4 +1,4 @@
-# Git module schema & contract (issue #78, plan v2, schema v36+v38, catalogue v8)
+# Git module schema & contract (issue #78, plan v2, schema v36+v38+v39, catalogue v8)
 
 Lightweight, Molecule-owned bare repositories for the artefacts Molecule
 already produces and consumes — workflow definitions, Scripts, templates,
@@ -290,6 +290,16 @@ ambiguous outcomes are surfaced via push operations + reconcile.
   `git upload-pack`/`receive-pack --stateless-rpc`, streams with
   backpressure + caps + deadline. Per-repo single-writer lock; fetch
   unaffected by a push in flight.
+- **Off-dispatch execution** (T2 enable gate): advertisement and
+  pack processing run on a bounded worker pool (2 workers, queue 8);
+  `git.transport.finish` returns `{pending:true}` and the web tier
+  polls — the single-threaded RPC dispatch loop never blocks on a
+  300 s git child. DB/audit post-processing stays on the dispatch
+  thread (single writer). Abort is refused while a job runs.
+- **Broker rlimits**: every broker-spawned git child (hook children
+  inherit) runs with RLIMIT_AS 4 GiB, RLIMIT_FSIZE 2 GiB,
+  RLIMIT_CPU = wall timeout + 30 s, RLIMIT_NOFILE 256, core dumps
+  off; setrlimit failure refuses the spawn.
 - TLS: LAN plain-HTTP risk documented plainly; recommend reverse-proxy
   TLS; token creation GUI warns on plain-HTTP non-loopback origins.
 

@@ -88,6 +88,7 @@ function startFakeAppEngine(socketPath, calls) {
 
 function startFakeGitEngine(socketPath, calls, writes) {
   let opSeq = 0;
+  const finishPolls = new Map();
   return ndjsonServer(socketPath, calls, (msg) => {
     const p = msg.params ?? {};
     switch (msg.method) {
@@ -103,30 +104,30 @@ function startFakeGitEngine(socketPath, calls, writes) {
         }
         const operationId = `op-${++opSeq}`;
         writes.set(operationId, []);
-        return {
-          ok: true,
-          data: {
-            operationId,
-            // Advertisement only on the info/refs begin (GET);
-            // POST begins carry none. The fake distinguishes by
-            // contentLength presence like the real contract's
-            // caller does not need to: info/refs has no body.
-            ...(p.contentLength === null
-              ? { advertisementBase64: ADVERTISEMENT.toString("base64") }
-              : {}),
-          },
-        };
+        // Async contract: advertise begin is pending; the
+        // advertisement arrives via git.transport.finish poll.
+        return { ok: true, data: { operationId, pending: p.mode === "advertise" } };
       }
       case "git.transport.write": {
         const buf = Buffer.from(p.dataBase64, "base64");
         writes.get(p.operationId)?.push(buf);
         return { ok: true, data: { accepted: buf.length } };
       }
-      case "git.transport.finish":
+      case "git.transport.finish": {
+        // Pending once, then terminal (advertisement for the
+        // info/refs op, result otherwise) — proves web polling.
+        const n = (finishPolls.get(p.operationId) ?? 0) + 1;
+        finishPolls.set(p.operationId, n);
+        if (n === 1) return { ok: true, data: { pending: true, operationId: p.operationId } };
+        const beginCall = calls.filter((c) => c.method === "git.transport.begin").at(-1);
+        if (beginCall?.params?.mode === "advertise") {
+          return { ok: true, data: { advertisementBase64: ADVERTISEMENT.toString("base64") } };
+        }
         return {
           ok: true,
           data: { resultBytes: RESULT.length, contentType: "application/x-git-upload-pack-result" },
         };
+      }
       case "git.transport.read": {
         const slice = RESULT.subarray(p.offset, p.offset + Math.min(p.maxBytes, 1000));
         return {

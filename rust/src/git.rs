@@ -49,6 +49,45 @@ pub const CAP_COMMIT_PAGE: i64 = 100;
 pub const PUSH_TIMEOUT_SECS: u64 = 300;
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 
+/// Broker child rlimits (T2 enable gate): every git process the
+/// broker spawns (browse/consumer/transport/hook children inherit)
+/// runs bounded — address space, single-file size, CPU seconds
+/// (wall timeout + grace) and open files. Sized above the caps:
+/// repo cap 1 GiB (pack mmap + index), push pack 100 MiB, clone
+/// output file up to repo size. setrlimit failure refuses the
+/// spawn (fail closed, never an unbounded git).
+pub const BROKER_RLIMIT_AS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const BROKER_RLIMIT_FSIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const BROKER_RLIMIT_NOFILE: u64 = 256;
+
+fn apply_broker_rlimits(cmd: &mut Command, timeout_secs: u64) {
+    use std::os::unix::process::CommandExt;
+    let cpu = timeout_secs.max(1) + 30;
+    unsafe {
+        cmd.pre_exec(move || {
+            // Async-signal-safe only: setrlimit syscalls, no alloc.
+            let limits: [(libc::__rlimit_resource_t, u64); 5] = [
+                (libc::RLIMIT_AS, BROKER_RLIMIT_AS_BYTES),
+                (libc::RLIMIT_FSIZE, BROKER_RLIMIT_FSIZE_BYTES),
+                (libc::RLIMIT_CPU, cpu),
+                (libc::RLIMIT_NOFILE, BROKER_RLIMIT_NOFILE),
+                (libc::RLIMIT_CORE, 0),
+            ];
+            for (resource, value) in limits {
+                let rl = libc::rlimit {
+                    rlim_cur: value,
+                    rlim_max: value,
+                };
+                if libc::setrlimit(resource, &rl) != 0 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+
 fn s(p: &Value, k: &str) -> Option<String> {
     p.get(k).and_then(|v| v.as_str()).map(|x| x.to_string())
 }
@@ -346,6 +385,7 @@ impl Broker {
         cmd.stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        apply_broker_rlimits(&mut cmd, timeout_secs);
         let mut child = cmd.spawn().map_err(|_| unavailable("cannot spawn git"))?;
         if let Some(data) = stdin_data {
             let mut inp = child.stdin.take().unwrap();
@@ -1946,6 +1986,74 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
 mod tests {
     use super::*;
     #[test]
+    fn broker_rlimits_applied_to_child() {
+        // Child reports its own limits: AS KiB, FSIZE 512-byte
+        // blocks (bash ulimit -f), NOFILE, CPU seconds.
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("ulimit -v; ulimit -f; ulimit -n; ulimit -t");
+        apply_broker_rlimits(&mut cmd, 60);
+        let out = cmd.output().expect("spawn sh");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let vals: Vec<u64> = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        assert_eq!(vals.len(), 4, "{vals:?}");
+        assert_eq!(vals[0], BROKER_RLIMIT_AS_BYTES / 1024);
+        assert_eq!(vals[1], BROKER_RLIMIT_FSIZE_BYTES / 512);
+        assert_eq!(vals[2], BROKER_RLIMIT_NOFILE);
+        assert_eq!(vals[3], 90); // timeout 60 + 30 grace
+    }
+    #[test]
+    fn transport_job_runs_off_dispatch_thread() {
+        // Fake git that sleeps: submit must return immediately
+        // (pending), dispatch thread stays free, result arrives
+        // on the receiver. This is the T2 enable gate proof that
+        // a 300 s transport cannot block the RPC loop.
+        let root = std::env::temp_dir().join(format!(
+            "mol-git-worker-{}-{}",
+            std::process::id(),
+            crypto::new_uuid()
+        ));
+        let repo = root.join("repos").join("r.git");
+        std::fs::create_dir_all(&repo).unwrap();
+        let fake = root.join("fake-git");
+        std::fs::write(&fake, "#!/bin/sh\nsleep 2\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let b = Broker {
+            root: root.clone(),
+            git: fake,
+        };
+        let started = Instant::now();
+        let rx = submit_transport_job(
+            &b,
+            &repo,
+            vec!["upload-pack".into(), "--stateless-rpc".into()],
+            root.join("hooks"),
+            None,
+            root.join("out"),
+            vec![],
+            30,
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1), "submit blocked");
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker replies");
+        assert!(result.unwrap());
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
     fn slug_ref_path_validation() {
         assert!(valid_slug("workflows"));
         assert!(valid_slug("a1"));
@@ -2022,6 +2130,130 @@ struct TransportSession {
     bytes_written: i64,
     created: Instant,
     finished: bool,
+    /// Running bounded-worker job (T2 enable gate): the long git
+    /// child runs OFF the single-threaded dispatch loop; finish
+    /// polls this receiver. DB/audit post-processing stays on the
+    /// dispatch thread (single writer, audit chain intact).
+    job_rx: Option<std::sync::mpsc::Receiver<Result<bool, ApiError>>>,
+    finish_ctx: Option<FinishCtx>,
+    final_result: Option<Result<Value, ApiError>>,
+}
+
+enum FinishCtx {
+    Advertise {
+        slug: String,
+        dir: PathBuf,
+    },
+    Upload {
+        slug: String,
+        token_id: String,
+        bytes_written: i64,
+        dir: PathBuf,
+    },
+    Receive {
+        repo: Repo,
+        slug: String,
+        username: String,
+        token_id: String,
+        bytes_written: i64,
+        dir: PathBuf,
+        result_path: PathBuf,
+        op_id: String,
+        _lock: RepoLock,
+    },
+}
+
+/// Bounded git-transport worker pool: 2 workers, queue 8 (the
+/// session cap). A full queue is a retryable conflict, never an
+/// unbounded thread spawn. Workers run ONLY the git child (files
+/// in/out, rlimits applied in run_transport); they never touch
+/// the DB, audit chain, or Engine.
+pub const TRANSPORT_WORKERS: usize = 2;
+pub const TRANSPORT_QUEUE: usize = 8;
+
+struct TransportJob {
+    root: PathBuf,
+    git: PathBuf,
+    repo_path: PathBuf,
+    args: Vec<String>,
+    hooks_dir: PathBuf,
+    stdin_file: Option<PathBuf>,
+    stdout_file: PathBuf,
+    env: Vec<(String, String)>,
+    timeout_secs: u64,
+    reply: std::sync::mpsc::Sender<Result<bool, ApiError>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_transport_job(
+    b: &Broker,
+    repo_path: &Path,
+    args: Vec<String>,
+    hooks_dir: PathBuf,
+    stdin_file: Option<PathBuf>,
+    stdout_file: PathBuf,
+    env: Vec<(String, String)>,
+    timeout_secs: u64,
+) -> Result<std::sync::mpsc::Receiver<Result<bool, ApiError>>, ApiError> {
+    use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+    static SENDER: OnceLock<SyncSender<TransportJob>> = OnceLock::new();
+    let sender = SENDER.get_or_init(|| {
+        let (tx, rx) = sync_channel::<TransportJob>(TRANSPORT_QUEUE);
+        let rx = std::sync::Arc::new(Mutex::new(rx));
+        for _ in 0..TRANSPORT_WORKERS {
+            let rx = rx.clone();
+            std::thread::spawn(move || loop {
+                let job = {
+                    let guard = rx.lock().unwrap_or_else(|x| x.into_inner());
+                    guard.recv()
+                };
+                let Ok(job) = job else { return };
+                let broker = Broker {
+                    root: job.root,
+                    git: job.git,
+                };
+                let arg_refs: Vec<&str> = job.args.iter().map(|a| a.as_str()).collect();
+                let env_refs: Vec<(&str, &str)> = job
+                    .env
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let result = broker.run_transport(
+                    &job.repo_path,
+                    &arg_refs,
+                    &job.hooks_dir,
+                    job.stdin_file.as_deref(),
+                    &job.stdout_file,
+                    &env_refs,
+                    job.timeout_secs,
+                );
+                let _ = job.reply.send(result);
+            });
+        }
+        tx
+    });
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let job = TransportJob {
+        root: b.root.clone(),
+        git: b.git.clone(),
+        repo_path: repo_path.to_path_buf(),
+        args,
+        hooks_dir,
+        stdin_file,
+        stdout_file,
+        env,
+        timeout_secs,
+        reply: reply_tx,
+    };
+    match sender.try_send(job) {
+        Ok(()) => Ok(reply_rx),
+        Err(TrySendError::Full(_)) => {
+            Err(ApiError::conflict("git transport worker queue full; retry"))
+        }
+        Err(TrySendError::Disconnected(_)) => {
+            Err(ApiError::unknown("git transport worker unavailable"))
+        }
+    }
 }
 
 fn transport_sessions() -> &'static Mutex<HashMap<String, TransportSession>> {
@@ -2139,6 +2371,7 @@ impl Broker {
             std::fs::File::create(stdout_file).map_err(ApiError::from)?,
         ))
         .stderr(Stdio::piped());
+        apply_broker_rlimits(&mut cmd, timeout_secs);
         let mut child = cmd.spawn().map_err(|_| unavailable("cannot spawn git"))?;
         let mut err_pipe = child.stderr.take().unwrap();
         let err_thread = std::thread::spawn(move || {
@@ -2188,6 +2421,34 @@ impl Broker {
             .map_err(ApiError::from)?;
         Ok(d)
     }
+}
+
+fn insert_transport_session(op_id: String, sess: TransportSession) -> Result<(), ApiError> {
+    let mut sessions = transport_sessions()
+        .lock()
+        .unwrap_or_else(|x| x.into_inner());
+    // Reap expired sessions (300 s deadline per operation); a
+    // session with a running worker job is never reaped under it.
+    let expired: Vec<String> = sessions
+        .iter()
+        .filter(|(_, s)| {
+            s.job_rx.is_none() && s.created.elapsed() > Duration::from_secs(PUSH_TIMEOUT_SECS)
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in expired {
+        if let Some(s) = sessions.remove(&k) {
+            let _ = std::fs::remove_dir_all(&s.dir);
+        }
+    }
+    if sessions.len() >= MAX_TRANSPORT_SESSIONS {
+        let _ = std::fs::remove_dir_all(&sess.dir);
+        return Err(ApiError::conflict(
+            "too many concurrent git transport operations; retry",
+        ));
+    }
+    sessions.insert(op_id, sess);
+    Ok(())
 }
 
 fn transport_begin(e: &Engine, p: &Value) -> Result<Value, ApiError> {
@@ -2251,55 +2512,26 @@ fn transport_begin(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     } else {
         ActorKind::Operator
     };
-    // Advertisement (info/refs): no session retained.
+    // Advertisement (info/refs): async like finish — the git
+    // child runs on the bounded worker pool, never the dispatch
+    // loop. Caller polls git.transport.finish for the result.
     if s(p, "mode").as_deref() == Some("advertise") {
-        let dir = b.root.join("tmp").join("transport").join(crypto::new_uuid());
+        let op_id = crypto::new_uuid();
+        let dir = b.root.join("tmp").join("transport").join(&op_id);
         std::fs::create_dir_all(&dir).map_err(ApiError::from)?;
-        let out = dir.join("advertisement");
-        let svc = service.trim_start_matches("git-");
-        let ok = b.run_transport(
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let svc = service.trim_start_matches("git-").to_string();
+        let rx = submit_transport_job(
+            &b,
             &repo_path,
-            &[svc, "--stateless-rpc", "--advertise-refs"],
-            &b.empty_hooks(),
+            vec![svc, "--stateless-rpc".into(), "--advertise-refs".into()],
+            b.empty_hooks(),
             None,
-            &out,
-            &[],
+            dir.join("output"),
+            vec![],
             60,
         )?;
-        let bytes = std::fs::read(&out).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
-        if !ok {
-            return Err(ApiError::unknown("git advertisement failed"));
-        }
-        return Ok(json!({
-            "advertisementBase64": data_encoding::BASE64.encode(&bytes),
-            "repo": repo.slug,
-        }));
-    }
-    let op_id = crypto::new_uuid();
-    let dir = b.root.join("tmp").join("transport").join(&op_id);
-    std::fs::create_dir_all(&dir).map_err(ApiError::from)?;
-    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    {
-        let mut sessions = transport_sessions().lock().unwrap_or_else(|x| x.into_inner());
-        // Reap expired sessions (300 s deadline per operation).
-        let expired: Vec<String> = sessions
-            .iter()
-            .filter(|(_, s)| s.created.elapsed() > Duration::from_secs(PUSH_TIMEOUT_SECS))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in expired {
-            if let Some(s) = sessions.remove(&k) {
-                let _ = std::fs::remove_dir_all(&s.dir);
-            }
-        }
-        if sessions.len() >= MAX_TRANSPORT_SESSIONS {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(ApiError::conflict(
-                "too many concurrent git transport operations; retry",
-            ));
-        }
-        sessions.insert(
+        insert_transport_session(
             op_id.clone(),
             TransportSession {
                 repo_id: repo.id.clone(),
@@ -2308,13 +2540,42 @@ fn transport_begin(e: &Engine, p: &Value) -> Result<Value, ApiError> {
                 username: verified.owner.clone(),
                 token_id: verified.id.clone(),
                 actor,
-                dir,
+                dir: dir.clone(),
                 bytes_written: 0,
                 created: Instant::now(),
-                finished: false,
+                finished: true,
+                job_rx: Some(rx),
+                finish_ctx: Some(FinishCtx::Advertise {
+                    slug: repo.slug.clone(),
+                    dir,
+                }),
+                final_result: None,
             },
-        );
+        )?;
+        return Ok(json!({"operationId": op_id, "pending": true, "repo": repo.slug}));
     }
+    let op_id = crypto::new_uuid();
+    let dir = b.root.join("tmp").join("transport").join(&op_id);
+    std::fs::create_dir_all(&dir).map_err(ApiError::from)?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    insert_transport_session(
+        op_id.clone(),
+        TransportSession {
+            repo_id: repo.id.clone(),
+            slug: repo.slug.clone(),
+            service: service.clone(),
+            username: verified.owner.clone(),
+            token_id: verified.id.clone(),
+            actor,
+            dir,
+            bytes_written: 0,
+            created: Instant::now(),
+            finished: false,
+            job_rx: None,
+            finish_ctx: None,
+            final_result: None,
+        },
+    )?;
     let _ = e.audit(
         &format!("api-token:{}", verified.id),
         "git.transport.begin",
@@ -2371,16 +2632,77 @@ fn transport_write(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     Ok(json!({"bytesWritten": sess.bytes_written}))
 }
 
+/// Async finish (T2 enable gate): first call does fast pre-work
+/// on the dispatch thread (quota/op-row/policy) and submits the
+/// long git child to the bounded worker pool, returning
+/// {pending:true}. Polls return pending until the worker replies,
+/// then DB/audit post-processing runs on the dispatch thread and
+/// the terminal result is cached (idempotent polls). The dispatch
+/// loop never blocks on git (300 s) again.
 fn transport_finish(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let op_id = s(p, "operationId").unwrap_or_default();
-    let (repo_id, slug, service, username, token_id, actor, dir, bytes_written) = {
-        let mut sessions = transport_sessions().lock().unwrap_or_else(|x| x.into_inner());
+    {
+        let mut sessions = transport_sessions()
+            .lock()
+            .unwrap_or_else(|x| x.into_inner());
         let sess = sessions
             .get_mut(&op_id)
             .ok_or_else(|| ApiError::validation("transport operation not found or expired"))?;
+        if let Some(final_result) = &sess.final_result {
+            return final_result.clone();
+        }
+        if sess.job_rx.is_some() {
+            use std::sync::mpsc::TryRecvError;
+            match sess.job_rx.as_ref().unwrap().try_recv() {
+                Err(TryRecvError::Empty) => {
+                    return Ok(json!({"pending": true, "operationId": op_id}));
+                }
+                Ok(run_result) => {
+                    sess.job_rx = None;
+                    let ctx = sess
+                        .finish_ctx
+                        .take()
+                        .ok_or_else(|| ApiError::unknown("git transport finish context missing"))?;
+                    drop(sessions);
+                    let result = finish_post(e, ctx, run_result);
+                    let mut sessions = transport_sessions()
+                        .lock()
+                        .unwrap_or_else(|x| x.into_inner());
+                    if let Some(sess) = sessions.get_mut(&op_id) {
+                        sess.final_result = Some(result.clone());
+                    }
+                    return result;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    sess.job_rx = None;
+                    let ctx = sess
+                        .finish_ctx
+                        .take()
+                        .ok_or_else(|| ApiError::unknown("git transport finish context missing"))?;
+                    drop(sessions);
+                    let result =
+                        finish_post(e, ctx, Err(ApiError::unknown("git transport worker died")));
+                    let mut sessions = transport_sessions()
+                        .lock()
+                        .unwrap_or_else(|x| x.into_inner());
+                    if let Some(sess) = sessions.get_mut(&op_id) {
+                        sess.final_result = Some(result.clone());
+                    }
+                    return result;
+                }
+            }
+        }
         if sess.finished {
             return Err(ApiError::conflict("transport operation already finished"));
         }
+    }
+    let (repo_id, slug, service, username, token_id, actor, dir, bytes_written) = {
+        let mut sessions = transport_sessions()
+            .lock()
+            .unwrap_or_else(|x| x.into_inner());
+        let sess = sessions
+            .get_mut(&op_id)
+            .ok_or_else(|| ApiError::validation("transport operation not found or expired"))?;
         sess.finished = true;
         (
             sess.repo_id.clone(),
@@ -2403,28 +2725,27 @@ fn transport_finish(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let output = dir.join("output");
     let svc = service.trim_start_matches("git-");
     if service == "git-upload-pack" {
-        let ok = b.run_transport(
+        let rx = submit_transport_job(
+            &b,
             &repo_path,
-            &[svc, "--stateless-rpc"],
-            &b.empty_hooks(),
-            Some(&input),
-            &output,
-            &[],
+            vec![svc.to_string(), "--stateless-rpc".into()],
+            b.empty_hooks(),
+            Some(input),
+            output,
+            vec![],
             PUSH_TIMEOUT_SECS,
         )?;
-        let len = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
-        let _ = e.audit(
-            &format!("api-token:{token_id}"),
-            "git.transport.upload",
-            &slug,
-            if ok { "success" } else { "denied" },
-            &format!("bytesIn={bytes_written} bytesOut={len}"),
-        );
-        return Ok(json!({
-            "resultBytes": len,
-            "contentType": "application/x-git-upload-pack-result",
-            "ok": ok,
-        }));
+        store_finish_job(
+            &op_id,
+            rx,
+            FinishCtx::Upload {
+                slug,
+                token_id,
+                bytes_written,
+                dir,
+            },
+        )?;
+        return Ok(json!({"pending": true, "operationId": op_id}));
     }
     // ---- receive-pack: operation row + quota BEFORE receive ----
     if e.is_gated() || e.maintenance_mode.load(Ordering::SeqCst) {
@@ -2433,7 +2754,7 @@ fn transport_finish(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         ));
     }
     check_writable(e, &repo)?;
-    let _lock = acquire_lock(&b, &repo.id, &op_id)?;
+    let lock = acquire_lock(&b, &repo.id, &op_id)?;
     let now = now_str();
     let deadline = (chrono::Utc::now() + chrono::Duration::seconds(PUSH_TIMEOUT_SECS as i64))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -2445,7 +2766,13 @@ fn transport_finish(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         )
         .map_err(ApiError::from)?;
     if let Err(err) = reserve_quota(e, &op_id, &repo, bytes_written) {
-        op_transition(e, &op_id, "rejected", Some("rejected-quota"), Some(&err.message));
+        op_transition(
+            e,
+            &op_id,
+            "rejected",
+            Some("rejected-quota"),
+            Some(&err.message),
+        );
         return Err(err);
     }
     op_transition(e, &op_id, "quarantined", None, None);
@@ -2475,23 +2802,128 @@ fn transport_finish(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         .unwrap_or_default();
     let policy_s = policy_path.to_string_lossy().to_string();
     let hooks = b.trusted_hooks()?;
-    let run_result = b.run_transport(
+    let rx = submit_transport_job(
+        &b,
         &repo_path,
-        &[svc, "--stateless-rpc"],
-        &hooks,
-        Some(&input),
-        &output,
-        &[
-            ("MOLECULE_GIT_HOOK_ENGINE", &engine_bin),
-            ("MOLECULE_GIT_HOOK_POLICY", &policy_s),
+        vec![svc.to_string(), "--stateless-rpc".into()],
+        hooks,
+        Some(input),
+        output,
+        vec![
+            ("MOLECULE_GIT_HOOK_ENGINE".into(), engine_bin),
+            ("MOLECULE_GIT_HOOK_POLICY".into(), policy_s),
         ],
         PUSH_TIMEOUT_SECS,
+    )?;
+    store_finish_job(
+        &op_id,
+        rx,
+        FinishCtx::Receive {
+            repo,
+            slug,
+            username,
+            token_id,
+            bytes_written,
+            dir,
+            result_path,
+            op_id: op_id.clone(),
+            _lock: lock,
+        },
+    )?;
+    Ok(json!({"pending": true, "operationId": op_id}))
+}
+
+fn store_finish_job(
+    op_id: &str,
+    rx: std::sync::mpsc::Receiver<Result<bool, ApiError>>,
+    ctx: FinishCtx,
+) -> Result<(), ApiError> {
+    let mut sessions = transport_sessions()
+        .lock()
+        .unwrap_or_else(|x| x.into_inner());
+    let sess = sessions
+        .get_mut(op_id)
+        .ok_or_else(|| ApiError::validation("transport operation not found or expired"))?;
+    sess.job_rx = Some(rx);
+    sess.finish_ctx = Some(ctx);
+    Ok(())
+}
+
+/// Dispatch-thread post-processing after the worker git child
+/// exits: advertisement bytes, upload audit, or the full receive
+/// record/audit/emit state machine. Single-writer DB access.
+fn finish_post(
+    e: &Engine,
+    ctx: FinishCtx,
+    run_result: Result<bool, ApiError>,
+) -> Result<Value, ApiError> {
+    let (repo, slug, username, token_id, bytes_written, dir, result_path, op_id) = match ctx {
+        FinishCtx::Advertise { slug, dir } => {
+            let ok = run_result?;
+            if !ok {
+                return Err(ApiError::unknown("git advertisement failed"));
+            }
+            let bytes = std::fs::read(dir.join("output")).unwrap_or_default();
+            return Ok(json!({
+                "advertisementBase64": data_encoding::BASE64.encode(&bytes),
+                "repo": slug,
+            }));
+        }
+        FinishCtx::Upload {
+            slug,
+            token_id,
+            bytes_written,
+            dir,
+        } => {
+            let ok = run_result?;
+            let len = std::fs::metadata(dir.join("output"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let _ = e.audit(
+                &("api-token:".to_string() + &token_id),
+                "git.transport.upload",
+                &slug,
+                if ok { "success" } else { "denied" },
+                &format!("bytesIn={bytes_written} bytesOut={len}"),
     );
+            return Ok(json!({
+                "resultBytes": len,
+                "contentType": "application/x-git-upload-pack-result",
+                "ok": ok,
+            }));
+        }
+        FinishCtx::Receive {
+            repo,
+            slug,
+            username,
+            token_id,
+            bytes_written,
+            dir,
+            result_path,
+            op_id,
+            _lock,
+        } => (
+            repo,
+            slug,
+            username,
+            token_id,
+            bytes_written,
+            dir,
+            result_path,
+            op_id,
+        ),
+    };
+    let b = broker()?;
+    let repo_path = b.repo_path(&repo.id)?;
+    let output = dir.join("output");
     let hook_result: Value = std::fs::read_to_string(&result_path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_else(|| json!({"verdict": "unknown", "updates": []}));
-    let updates = hook_result["updates"].as_array().cloned().unwrap_or_default();
+    let updates = hook_result["updates"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     // Record ref updates + verify actual refs (partial multi-ref
     // application is surfaced, never hidden).
     let mut applied = 0usize;
@@ -2500,7 +2932,10 @@ fn transport_finish(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         let old = u["old"].as_str().unwrap_or(ZERO_SHA);
         let new = u["new"].as_str().unwrap_or(ZERO_SHA);
         let actual = b
-            .try_text(&repo_path, &["rev-parse", "--verify", &format!("{ref_name}^{{commit}}")])
+            .try_text(
+                &repo_path,
+                &["rev-parse", "--verify", &format!("{ref_name}^{{commit}}")],
+            )
             .unwrap_or_else(|| ZERO_SHA.to_string());
         // Tag refs point at tag objects; compare raw ref value too.
         let raw = b
@@ -2542,12 +2977,21 @@ fn transport_finish(e: &Engine, p: &Value) -> Result<Value, ApiError> {
                 "git.transport.push",
                 &slug,
                 "success",
-                &format!("op {op_id} refs={} packBytes={bytes_written}", updates.len()),
+                &format!(
+                    "op {op_id} refs={} packBytes={bytes_written}",
+                    updates.len()
+                ),
             );
-            emit(e, &ctx, "git.push.completed", &repo, json!({
+            emit(
+                e,
+                &ctx,
+                "git.push.completed",
+                &repo,
+                json!({
                 "operationId": op_id, "transport": "http",
                 "refs": updates.iter().map(|u| u["ref"].clone()).collect::<Vec<_>>(),
-            }));
+                }),
+            );
             release_reservation(e, &op_id);
             op_transition(e, &op_id, "completed", Some("accepted"), None);
         }
@@ -2567,15 +3011,27 @@ fn transport_finish(e: &Engine, p: &Value) -> Result<Value, ApiError> {
                 "denied",
                 &format!("op {op_id} {result}: {reason}"),
             );
-            emit(e, &ctx, "git.push.rejected", &repo, json!({
+            emit(
+                e,
+                &ctx,
+                "git.push.rejected",
+                &repo,
+                json!({
                 "operationId": op_id, "result": result, "transport": "http",
-            }));
+                }),
+            );
             release_reservation(e, &op_id);
         }
         Ok(_) if updates.is_empty() => {
             // No ref updates (e.g. everything up-to-date): accepted
             // no-op, still recorded honestly.
-            op_transition(e, &op_id, "completed", Some("accepted"), Some("no ref updates"));
+            op_transition(
+                e,
+                &op_id,
+                "completed",
+                Some("accepted"),
+                Some("no ref updates"),
+            );
             release_reservation(e, &op_id);
         }
         _ => {
@@ -2584,9 +3040,18 @@ fn transport_finish(e: &Engine, p: &Value) -> Result<Value, ApiError> {
                 &op_id,
                 "ambiguous",
                 None,
-                Some(&format!("receive outcome unproven: verdict={verdict} applied={applied}/{}", updates.len())),
+                Some(&format!(
+                    "receive outcome unproven: verdict={verdict} applied={applied}/{}",
+                    updates.len()
+                )),
             );
-            emit(e, &ctx, "git.push.ambiguous", &repo, json!({"operationId": op_id}));
+            emit(
+                e,
+                &ctx,
+                "git.push.ambiguous",
+                &repo,
+                json!({"operationId": op_id}),
+            );
             // Reservation held until reconcile (deadline reaps).
         }
     }
@@ -2601,6 +3066,20 @@ fn transport_finish(e: &Engine, p: &Value) -> Result<Value, ApiError> {
 
 fn transport_read(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let _ = e;
+    // Output is only complete after finish polls non-pending.
+    {
+        let op_id = s(p, "operationId").unwrap_or_default();
+        let sessions = transport_sessions()
+            .lock()
+            .unwrap_or_else(|x| x.into_inner());
+        if let Some(sess) = sessions.get(&op_id) {
+            if sess.job_rx.is_some() {
+                return Err(ApiError::conflict(
+                    "transport operation still running; poll git.transport.finish",
+                ));
+            }
+        }
+    }
     let (_, dir, _) = transport_session(p)?;
     let offset = p.get("offset").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64;
     let max = p
@@ -2632,7 +3111,19 @@ fn transport_read(e: &Engine, p: &Value) -> Result<Value, ApiError> {
 fn transport_abort(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let _ = e;
     let op_id = s(p, "operationId").unwrap_or_default();
-    let mut sessions = transport_sessions().lock().unwrap_or_else(|x| x.into_inner());
+    let mut sessions = transport_sessions()
+        .lock()
+        .unwrap_or_else(|x| x.into_inner());
+    // A running receive-pack cannot be un-applied: abort is
+    // refused while the worker job runs; the caller polls finish
+    // to the terminal state, then aborts to clean the session.
+    if sessions
+        .get(&op_id)
+        .map(|s| s.job_rx.is_some())
+        .unwrap_or(false)
+    {
+        return Ok(json!({"aborted": false, "running": true}));
+    }
     if let Some(sess) = sessions.remove(&op_id) {
         let _ = std::fs::remove_dir_all(&sess.dir);
     }
