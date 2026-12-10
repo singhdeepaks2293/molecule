@@ -6428,6 +6428,51 @@ INSERT INTO workflow_catalogue(version,catalogue_json,created_at) SELECT 7, json
 FROM workflow_catalogue WHERE version=(SELECT MAX(version) FROM workflow_catalogue);
 "#;
 
+
+/// #78 S1 git module core (transport OFF): repos/refs-cache/push
+/// operations+ref updates/protection/quota reservations/consumer
+/// pins/backup journal, git permissions (Admin all, Operator
+/// read+write, Read-Only read, Approver none), git events,
+/// search-names-only mapping, catalogue v8 git.read (pinned).
+pub const MIGRATION_V36_SQL: &str = r#"
+CREATE TABLE git_repos(id TEXT PRIMARY KEY,slug TEXT UNIQUE NOT NULL,display_name TEXT NOT NULL,description TEXT,default_branch TEXT NOT NULL DEFAULT 'main',state TEXT NOT NULL CHECK(state IN ('active','archived','quarantined')),owner_kind TEXT NOT NULL CHECK(owner_kind IN ('user','system')),owner_ref TEXT,size_bytes INTEGER,created_by TEXT,created_at TEXT,updated_at TEXT,archived_at TEXT,quarantined_at TEXT);
+CREATE TABLE git_refs_cache(repo_id TEXT NOT NULL,ref_name TEXT NOT NULL,sha TEXT NOT NULL,updated_at TEXT,PRIMARY KEY(repo_id,ref_name));
+CREATE TABLE git_push_operations(id TEXT PRIMARY KEY,repo_id TEXT NOT NULL,actor TEXT NOT NULL,transport TEXT NOT NULL CHECK(transport IN ('http','rpc','consumer')),state TEXT NOT NULL CHECK(state IN ('received','quarantined','validated','refs_moved','audited','completed','rejected','ambiguous','reconciled')),reserved_bytes INTEGER,pack_bytes INTEGER,result TEXT,reason TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,deadline_at TEXT);
+CREATE INDEX idx_git_push_ops_repo ON git_push_operations(repo_id,created_at);
+CREATE INDEX idx_git_push_ops_state ON git_push_operations(state);
+CREATE TABLE git_push_ref_updates(operation_id TEXT NOT NULL,ref_name TEXT NOT NULL,old_sha TEXT,new_sha TEXT,forced INTEGER NOT NULL DEFAULT 0,applied INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(operation_id,ref_name));
+CREATE TABLE git_protected_branches(repo_id TEXT NOT NULL,pattern TEXT NOT NULL,allow_direct_push TEXT NOT NULL DEFAULT 'admin' CHECK(allow_direct_push IN ('admin','none')),allow_force INTEGER NOT NULL DEFAULT 0,allow_delete INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(repo_id,pattern));
+CREATE TABLE git_quota_reservations(operation_id TEXT PRIMARY KEY,repo_id TEXT NOT NULL,bytes INTEGER NOT NULL,expires_at TEXT NOT NULL);
+CREATE TABLE git_consumer_pins(consumer_kind TEXT NOT NULL,consumer_id TEXT NOT NULL,repo_id TEXT NOT NULL,pinned_commit TEXT NOT NULL,source_version TEXT,state TEXT NOT NULL CHECK(state IN ('mirrored','diverged','degraded')),updated_at TEXT,PRIMARY KEY(consumer_kind,consumer_id));
+CREATE TABLE git_backup_journal(id TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(kind IN ('backup','restore')),state TEXT NOT NULL CHECK(state IN ('started','bundled','manifest_written','verified','completed','failed','ambiguous')),manifest_path TEXT,manifest_sha256 TEXT,detail TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Admin','git:read');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Admin','git:write');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Admin','git:admin');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Network Engineer-Operator','git:read');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Network Engineer-Operator','git:write');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Read-Only','git:read');
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('git.repo.created',1,'git.repo.created/v1','git #78','2026-12-10T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('git.repo.archived',1,'git.repo.archived/v1','git #78','2026-12-10T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('git.repo.unarchived',1,'git.repo.unarchived/v1','git #78','2026-12-10T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('git.repo.deleted',1,'git.repo.deleted/v1','git #78','2026-12-10T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('git.push.completed',1,'git.push.completed/v1','git #78','2026-12-10T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('git.push.rejected',1,'git.push.rejected/v1','git #78','2026-12-10T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('git.push.ambiguous',1,'git.push.ambiguous/v1','git #78','2026-12-10T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('git.consumer.mirrored',1,'git.consumer.mirrored/v1','git #78','2026-12-10T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('git.consumer.diverged',1,'git.consumer.diverged/v1','git #78','2026-12-10T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('git.consumer.degraded',1,'git.consumer.degraded/v1','git #78','2026-12-10T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('git.protection.changed',1,'git.protection.changed/v1','git #78','2026-12-10T00:00:00Z',NULL);
+INSERT OR IGNORE INTO search_mappings(record_type,mapping_version,text_fields_json,filter_fields_json,never_indexed_json,updated_at,updated_by) VALUES ('git_repo',1,'["slug","display_name","description","ref_names"]','["state","created_at"]','["file_contents","commit_messages","diffs"]','2026-12-10T00:00:00Z','system');
+INSERT INTO workflow_catalogue(version,catalogue_json,created_at) SELECT 8, json_set(json_insert(catalogue_json,
+  '$.actions[#]', json('{"category":"git","description":"Read a file from a Molecule git repository at a pinned full commit sha (#78). Read-only; binary refused; 1 MiB cap; floating branch reads are refused in published runs.","displayName":"Read Git File (pinned)","idempotencySupport":"none","inputSchema":{"type":"object","required":["repo","commit","path"],"additionalProperties":false,"properties":{"repo":{"type":"string"},"commit":{"type":"string"},"path":{"type":"string"}}},"outputSchema":{"type":"object","additionalProperties":true,"properties":{}},"reconciliationSupport":"none","requiredPermissions":["git:read"],"requiresDelegation":false,"simulation":{"note":"Simulation never reads git; git.read is not simulated.","supported":false},"supportNote":null,"supported":true,"type":"git.read","version":"1.0.0","versions":["1.0.0"]}'),
+  '$.neverList[#]', json('{"type":"git.write","reason":"A workflow must never write to a git repository; consumer commits are system/Admin flows, not workflow steps."}'),
+  '$.neverList[#]', json('{"type":"git.repo.create","reason":"A workflow must never create git repositories."}'),
+  '$.neverList[#]', json('{"type":"git.repo.delete","reason":"A workflow must never delete git repositories."}'),
+  '$.notes[#]', 'Git (#78 S1): git.read pinned full sha only, transport OFF, search names only.'),
+  '$.catalogueVersion',8,'$.format','molecule-catalogue/8'),'2026-12-10T00:00:00Z'
+FROM workflow_catalogue WHERE version=(SELECT MAX(version) FROM workflow_catalogue);
+"#;
+
 pub static MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -6598,6 +6643,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 35,
         description: "Assurance #82: intent check definitions/versions/runs/schedules, assurance permissions/events, catalogue v7 check.run gate",
         sql: MIGRATION_V35_SQL,
+    },
+    Migration {
+        version: 36,
+        description: "Git module S1 core (#78, transport OFF): git repos/refs-cache/push-operations/protection/quota/consumer-pins/backup-journal, git permissions (Approver none), git events, search names-only mapping, catalogue v8 git.read pinned",
+        sql: MIGRATION_V36_SQL,
     },
 ];
 
@@ -7009,13 +7059,13 @@ mod tests {
         // the 3 nullable envelope columns (no backfill, no NOT NULL).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&35));
-        assert_eq!(latest_version(), 35);
+        assert_eq!(applied.last(), Some(&36));
+        assert_eq!(latest_version(), 36);
         let registry: i64 = conn
             .query_row("SELECT COUNT(*) FROM event_schemas", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            registry, 440,
+            registry, 451,
             "168 baseline + 181 expansion + 58 relay (v18) + 16 checks (v19) + 1 rotation (v20) + 5 Phase 2 (v25) + 1 unblock registration (v26)"
         );
         for col in ["trace_id", "idempotency_key", "data_classification"] {
@@ -7106,8 +7156,8 @@ mod tests {
         // molecule.relay.credential_rotated is registered at v1.
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&35));
-        assert_eq!(latest_version(), 35);
+        assert_eq!(applied.last(), Some(&36));
+        assert_eq!(latest_version(), 36);
         for (table, col) in [
             ("device_credentials", "superseded_by"),
             ("device_credentials", "revoked_at"),
@@ -7279,7 +7329,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
+            vec![16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]
         );
         let status: String = conn
             .query_row("SELECT status FROM users WHERE username = 'op1'", [], |r| {
@@ -7291,7 +7341,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
     }
@@ -7318,7 +7368,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
+            vec![15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]
         );
         let (flag, status): (i64, String) = conn
             .query_row(
@@ -7342,7 +7392,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
     }
@@ -7355,17 +7405,17 @@ mod tests {
             applied,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
-        assert_eq!(latest_version(), 35);
+        assert_eq!(latest_version(), 36);
         for t in [
             "users",
             "roles",
@@ -7594,14 +7644,14 @@ mod tests {
         // (append-only by version).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&35));
-        assert_eq!(latest_version(), 35);
+        assert_eq!(applied.last(), Some(&36));
+        assert_eq!(latest_version(), 36);
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM workflow_catalogue", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            n, 7,
-            "catalogue v1-v7 seeded (v7 by migration v35, assurance #82)"
+            n, 8,
+            "catalogue v1-v8 seeded (v8 by migration v36, git #78)"
         );
         let (version, raw, created_at): (i64, String, String) = conn
             .query_row(
@@ -7686,7 +7736,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 applied on top"
         );
         // Data intact.
@@ -7742,14 +7792,14 @@ mod tests {
             applied,
             vec![
                 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25,
-                26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         let title: String = conn
@@ -7782,14 +7832,14 @@ mod tests {
             applied,
             vec![
                 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26,
-                27, 28, 29, 30, 31, 32, 33, 34, 35
+                27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         let title: String = conn
@@ -7830,14 +7880,14 @@ mod tests {
             applied,
             vec![
                 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27,
-                28, 29, 30, 31, 32, 33, 34, 35
+                28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
@@ -7893,14 +7943,14 @@ mod tests {
             applied,
             vec![
                 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28,
-                29, 30, 31, 32, 33, 34, 35
+                29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         let title: String = conn
@@ -7955,14 +8005,14 @@ mod tests {
             applied,
             vec![
                 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28,
-                29, 30, 31, 32, 33, 34, 35
+                29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         let (schema_id, source, workspace, seq, payload): (
@@ -8002,7 +8052,7 @@ mod tests {
         // + 58 Relay additions in v18 + 16 Checks additions in v19
         // + 1 rotation addition in v20 + 5 Phase 2 additions in v25
         // + 1 unblock registration in v26.
-        assert_eq!(registry, 440);
+        assert_eq!(registry, 451); // +11 git events in v36
         let rules: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM eca_rules WHERE enabled = 1",
@@ -8052,14 +8102,14 @@ mod tests {
             applied,
             vec![
                 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29,
-                30, 31, 32, 33, 34, 35
+                30, 31, 32, 33, 34, 35, 36
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         for t in [
@@ -8082,7 +8132,7 @@ mod tests {
         let mappings: i64 = conn
             .query_row("SELECT COUNT(*) FROM search_mappings", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(mappings, 14);
+        assert_eq!(mappings, 15); // +git_repo names-only in v36
         let versions: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM search_mappings WHERE mapping_version = 1",
@@ -8090,7 +8140,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(versions, 14);
+        assert_eq!(versions, 15);
         let schema_version: i64 = conn
             .query_row(
                 "SELECT schema_version FROM search_schema_versions WHERE provider = 'fts5'",
@@ -8178,13 +8228,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
+            vec![9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         for t in [
@@ -8284,13 +8334,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
+            vec![10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         for key in [
@@ -8385,13 +8435,13 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35]
+            vec![11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         // Seeded Step 8 data survives the upgrade untouched.
@@ -8535,7 +8585,7 @@ mod tests {
         assert_eq!(
             applied,
             (1..=22)
-                .chain([24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35])
+                .chain([24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36])
                 .collect::<Vec<u32>>()
         );
         let providers: i64 = conn
@@ -8616,7 +8666,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
     }
@@ -8627,8 +8677,8 @@ mod tests {
         // verified against the v24 rows (catalogue v1 pinned explicitly).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&35));
-        assert_eq!(latest_version(), 35);
+        assert_eq!(applied.last(), Some(&36));
+        assert_eq!(latest_version(), 36);
         // workflow_definitions gains schema_version (NOT NULL,
         // DEFAULT 0): historical rows keep 0 (legacy).
         let sv: i64 = conn
@@ -8676,7 +8726,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35],
+            vec![24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36],
             "only v24, v25, v26, v27 and v28 apply on top of v22"
         );
         let n: i64 = conn
@@ -8696,7 +8746,7 @@ mod tests {
         let cat: i64 = conn
             .query_row("SELECT COUNT(*) FROM workflow_catalogue", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(cat, 7, "catalogue v1-v6 seeded by the upgrade");
+        assert_eq!(cat, 8, "catalogue v1-v8 seeded by the upgrade");
     }
 
     #[test]
@@ -8749,12 +8799,12 @@ mod tests {
             "unexpected error: {msg}"
         );
         // Clean abort: no record for v23, no partial objects, v1-v22 and v24-v28 untouched.
-        // (The failed v23 is NOT recorded: applied stays [1..22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35].)
+        // (The failed v23 is NOT recorded: applied stays [1..22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36].)
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
@@ -8782,7 +8832,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
     }
@@ -8819,7 +8869,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
         // (c) Fix the SQL and re-run the FULL list: resumes from the probe version.
@@ -8875,6 +8925,7 @@ mod tests {
                 33,
                 34,
                 35,
+                36,
                 probe_version
             ]
         );
@@ -8974,7 +9025,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36
             ]
         );
     }

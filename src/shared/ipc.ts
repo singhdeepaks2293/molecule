@@ -1057,6 +1057,23 @@ export type MoleculeMethod =
   | "assurance.schedule.sweep"
   | "assurance.definition.export"
   | "assurance.definition.import"
+  | "git.repo.list"
+  | "git.repo.get"
+  | "git.repo.create"
+  | "git.repo.update"
+  | "git.repo.archive"
+  | "git.repo.unarchive"
+  | "git.repo.delete"
+  | "git.tree.list"
+  | "git.file.get"
+  | "git.commit.list"
+  | "git.commit.get"
+  | "git.diff.get"
+  | "git.ref.list"
+  | "git.protection.list"
+  | "git.protection.set"
+  | "git.push_operations.list"
+  | "git.clone_info"
   | "workflow.definition.list"
   | "workflow.definition.get"
   | "workflow.definition.enable"
@@ -1605,6 +1622,24 @@ export interface MoleculeApi {
   sweepAssuranceSchedules(req: any): Promise<ApiResult<any>>;
   exportAssurance(req: any): Promise<ApiResult<any>>;
   importAssurance(req: any): Promise<ApiResult<any>>;
+  // #78 Git module (S1, transport off): payloads documented in docs/schema/09-git.md
+  listGitRepos(req: any): Promise<ApiResult<any>>;
+  getGitRepo(req: any): Promise<ApiResult<any>>;
+  createGitRepo(req: any): Promise<ApiResult<any>>;
+  updateGitRepo(req: any): Promise<ApiResult<any>>;
+  archiveGitRepo(req: any): Promise<ApiResult<any>>;
+  unarchiveGitRepo(req: any): Promise<ApiResult<any>>;
+  deleteGitRepo(req: any): Promise<ApiResult<any>>;
+  listGitTree(req: any): Promise<ApiResult<any>>;
+  getGitFile(req: any): Promise<ApiResult<any>>;
+  listGitCommits(req: any): Promise<ApiResult<any>>;
+  getGitCommit(req: any): Promise<ApiResult<any>>;
+  getGitDiff(req: any): Promise<ApiResult<any>>;
+  listGitRefs(req: any): Promise<ApiResult<any>>;
+  listGitProtection(req: any): Promise<ApiResult<any>>;
+  setGitProtection(req: any): Promise<ApiResult<any>>;
+  listGitPushOperations(req: any): Promise<ApiResult<any>>;
+  getGitCloneInfo(req: any): Promise<ApiResult<any>>;
   getQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: { sessionId: string } & QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { sessionId: string; id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;

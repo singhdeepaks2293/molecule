@@ -20,6 +20,9 @@ counting the code, not by copying a doc.
 | `04-migrations-rbac.md` | Migrations & RBAC | v1–v22 + v24–v28 (27 entries; v23 reserved #9), 130 tables at v28, 54 permissions, role grants |
 | `05-workflow.md` | Workflow engine | Engine shapes, 9 seed workflows verbatim, NEVER list, 21 workflow methods, Rust-owned catalogue v3, Phase 2 interpreter/limits (§15), Gate 1–4 traceability |
 | `06-configs-intent.md` | Configs & intent | 22 config files, 28 env vars, 4 intents, verify harnesses |
+| `07-scripts.md` | Scripts (#31) | `qapp.*` RPC, permissions, sandbox, catalogue action, events (migration v34) |
+| `08-assurance.md` | Intent checks (#82) | `assurance.*` RPC, spec shape, verdicts, schedules (schema v35, catalogue v7) |
+| `09-git.md` | Git module (#78) | `git.*` RPC (17 methods), tables v36, broker layout/caps, protection, push operations, token contract (S2), catalogue v8 `git.read`, events, search-names-only, GUI routes |
 
 ## Verified inventory counts
 
@@ -43,6 +46,10 @@ counting the code, not by copying a doc.
 | Config files | **22** | 20 strict config files + 2 config docs, + 20 script/harness files |
 | Environment variables | **28** | Distinct vars with read sites, incl. `MOLECULE_RELAY_*`, `MOLECULE_DATA_DIR`, `MOLECULE_WEB_PORT` |
 | Intent objects | **4** | AAA intent (implemented, Phase C); change intent (Step 15, no JSON schema); A1 first intent (open, no shape); Step 17 `{{ intent.* }}` template vars (docs-only) |
+
+## Git module (#78, S1)
+
+Lightweight bare repos under `MOLECULE_GIT_DIR`, engine-broker only, migration **v36**, catalogue **v8** (`git.read`, pinned commit), permissions `git:read|write|admin` (Approver: none; Operator never direct-pushes protected `main`). S1 ships smart-HTTP transport OFF (`MOLECULE_GIT_HTTP_ENABLED=0`); tokens/HTTP are S2 behind the #34-aligned contract. Full contract: `09-git.md`. (Counts in the inventory table above predate v34–v36 and are not re-verified here.)
 
 ## Key contracts at a glance
 

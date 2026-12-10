@@ -60,7 +60,8 @@ export type IconName =
   | "keyboard"
   | "chevronRight"
   | "arrowLeft"
-  | "external";
+  | "external"
+  | "branch";
 
 const PATHS: Record<IconName, ReactNode> = {
   grid: (
@@ -363,6 +364,15 @@ const PATHS: Record<IconName, ReactNode> = {
       <path d="M14 4h6v6" />
       <path d="M20 4L11 13" />
       <path d="M19 13.5V19a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 5 19V8a1.5 1.5 0 0 1 1.5-1.5H12" />
+    </>
+  ),
+  branch: (
+    <>
+      <circle cx="6" cy="5" r="2.4" />
+      <circle cx="6" cy="19" r="2.4" />
+      <circle cx="18" cy="7" r="2.4" />
+      <path d="M6 7.4v9.2" />
+      <path d="M18 9.4c0 4.2-5.4 4.4-9 5.6" />
     </>
   ),
 };

@@ -733,6 +733,24 @@ export interface RendererApi {
   sweepAssuranceSchedules(req?: any): Promise<ApiResult<any>>;
   exportAssurance(req?: any): Promise<ApiResult<any>>;
   importAssurance(req?: any): Promise<ApiResult<any>>;
+  // #78 Git module (S1): see docs/schema/09-git.md for contracts
+  listGitRepos(req?: any): Promise<ApiResult<any>>;
+  getGitRepo(req?: any): Promise<ApiResult<any>>;
+  createGitRepo(req?: any): Promise<ApiResult<any>>;
+  updateGitRepo(req?: any): Promise<ApiResult<any>>;
+  archiveGitRepo(req?: any): Promise<ApiResult<any>>;
+  unarchiveGitRepo(req?: any): Promise<ApiResult<any>>;
+  deleteGitRepo(req?: any): Promise<ApiResult<any>>;
+  listGitTree(req?: any): Promise<ApiResult<any>>;
+  getGitFile(req?: any): Promise<ApiResult<any>>;
+  listGitCommits(req?: any): Promise<ApiResult<any>>;
+  getGitCommit(req?: any): Promise<ApiResult<any>>;
+  getGitDiff(req?: any): Promise<ApiResult<any>>;
+  listGitRefs(req?: any): Promise<ApiResult<any>>;
+  listGitProtection(req?: any): Promise<ApiResult<any>>;
+  setGitProtection(req?: any): Promise<ApiResult<any>>;
+  listGitPushOperations(req?: any): Promise<ApiResult<any>>;
+  getGitCloneInfo(req?: any): Promise<ApiResult<any>>;
   getQapp(id: string): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
@@ -3091,6 +3109,23 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     sweepAssuranceSchedules: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sweepAssuranceSchedules({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     exportAssurance: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).exportAssurance({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     importAssurance: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).importAssurance({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    listGitRepos: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listGitRepos({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    getGitRepo: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).getGitRepo({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    createGitRepo: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).createGitRepo({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    updateGitRepo: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).updateGitRepo({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    archiveGitRepo: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).archiveGitRepo({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    unarchiveGitRepo: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).unarchiveGitRepo({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    deleteGitRepo: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).deleteGitRepo({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    listGitTree: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listGitTree({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    getGitFile: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).getGitFile({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    listGitCommits: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listGitCommits({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    getGitCommit: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).getGitCommit({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    getGitDiff: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).getGitDiff({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    listGitRefs: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listGitRefs({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    listGitProtection: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listGitProtection({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    setGitProtection: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).setGitProtection({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    listGitPushOperations: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listGitPushOperations({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    getGitCloneInfo: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).getGitCloneInfo({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     getQapp: (id) => authed<QappDefinitionDetail>(null as unknown as QappDefinitionDetail, async (s) => { const res = await bridge!.getQapp({ sessionId: s, id }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     createQapp: (req) => authed<QappDefinitionDetail>(null as unknown as QappDefinitionDetail, async (s) => { const res = await bridge!.createQapp({ sessionId: s, ...req }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     updateQapp: (req) => authed<QappDefinitionDetail>(null as unknown as QappDefinitionDetail, async (s) => { const res = await bridge!.updateQapp({ sessionId: s, ...req }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

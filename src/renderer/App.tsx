@@ -73,6 +73,7 @@ import { StudioCompanionPage } from "./pages/StudioViews";
 import { HelpPage, ProfilePage } from "./pages/HelpProfile";
 import { RelayPage } from "./pages/Relay";
 import { ChecksPage } from "./pages/Checks";
+import { GitPage } from "./pages/Git";
 import { TextFsmTemplatesPage } from "./pages/TextFsmTemplates";
 import { SearchPage } from "./pages/Search";
 import { SearchStatusPage } from "./pages/SearchStatus";
@@ -134,6 +135,7 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/cmdb": () => <CmdbPage />,
   "/app/inventory": () => <InventoryPage />,
   "/app/scripts": () => <QappsPage />,
+  "/app/git": () => <GitPage />,
   "/app/checks/pre": () => <IntentChecksPage phase="pre" />,
   "/app/checks/post": () => <IntentChecksPage phase="post" />,
   "/app/studio/checks": () => <IntentChecksPage phase="any" />,
@@ -364,6 +366,10 @@ export function App() {
     route.startsWith("/app/changes/") && route !== "/app/changes/calendar"
       ? decodeURIComponent(route.slice("/app/changes/".length)) || null
       : null;
+  /** Git repo detail is a dynamic route: /app/git/<slug> (plan #78 §2). */
+  const gitRepoSlug = routePath.startsWith("/app/git/")
+    ? decodeURIComponent(routePath.slice("/app/git/".length)) || null
+    : null;
   const canEnterShell = session !== null || isDesignPreview;
   const effectiveSession = session ?? (isDesignPreview ? PREVIEW_SESSION : null);
 
@@ -485,7 +491,9 @@ export function App() {
           onLogout={handleLogout}
         >
           {cloneElement(
-            incidentDetailNumber ? (
+            gitRepoSlug ? (
+              <GitPage slug={gitRepoSlug} />
+            ) : incidentDetailNumber ? (
               <IncidentDetailPage number={incidentDetailNumber} />
             ) : problemDetailNumber ? (
               <ProblemDetailPage number={problemDetailNumber} />

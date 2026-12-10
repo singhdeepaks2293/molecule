@@ -718,6 +718,8 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         // never source, input, or output bodies.
         _ if event_type.starts_with("molecule.qapp.") => QAPP,
         _ if event_type.starts_with("molecule.assurance.") => QAPP,
+        // Git #78: ids/slug/refs/shas/actor only, never contents.
+        _ if event_type.starts_with("git.") => GIT,
         _ if event_type.starts_with("itsm.integration.")
             || event_type.starts_with("itsm.sync.")
             || event_type.starts_with("itsm.webhook.") =>
@@ -734,6 +736,12 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
 /// `itsm.integration.review_required`). `errorCode`/`errorMessage` are
 /// the typed adapter error code and a user-safe message (never a
 /// credential, never a URL carrying one).
+const GIT: &[&str] = &[
+    "repoId", "slug", "operationId", "ref", "oldSha", "newSha",
+    "consumerKind", "consumerId", "pinnedCommit", "pattern",
+    "quarantined", "result", "state",
+];
+
 const INTEGRATION: &[&str] = &[
     "instanceId",
     "adapterKey",

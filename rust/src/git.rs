@@ -1,0 +1,1966 @@
+//! #78 S1: lightweight Git module core (transport OFF).
+//!
+//! Bare repositories under a dedicated `MOLECULE_GIT_DIR`, touched
+//! only by this engine-side broker via the system `git` binary with
+//! fixed argv (no shell), an env allowlist, empty hooks dir and
+//! hardened repo config. Repo directories are named by immutable
+//! UUID id only; the slug is a DB field and never a path component.
+//! Unset/unwritable `MOLECULE_GIT_DIR` (or no usable git binary)
+//! makes the module honestly unavailable — never a fallback path.
+//!
+//! Smart HTTP transport + tokens are S2 (#34 contract first); S1
+//! ships RPC browse + consumer commits only, flag off. Consumer
+//! commits go through plumbing (temp index, hash-object, write-tree,
+//! commit-tree, CAS update-ref) under the push-operation state
+//! machine with quota reservation, secret-scan reject and
+//! protected-branch rules (Operator never direct-pushes protected
+//! `main`, even fast-forward).
+
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::crypto;
+use crate::engine::{now_str, Engine, SessionCtx};
+use crate::error::ApiError;
+
+pub const PERM_READ: &str = "git:read";
+pub const PERM_WRITE: &str = "git:write";
+pub const PERM_ADMIN: &str = "git:admin";
+
+// Caps (§3.4 defaults).
+pub const CAP_TOTAL_BYTES: i64 = 10 * 1024 * 1024 * 1024;
+pub const CAP_REPO_BYTES: i64 = 1024 * 1024 * 1024;
+pub const CAP_BLOB_BYTES: usize = 25 * 1024 * 1024;
+pub const CAP_PUSH_BYTES: i64 = 100 * 1024 * 1024;
+pub const CAP_FILES_PER_PUSH: usize = 10_000;
+pub const CAP_TREE_PAGE: usize = 1_000;
+pub const CAP_FILE_INLINE: usize = 1024 * 1024;
+pub const CAP_DIFF_FILES: usize = 200;
+pub const CAP_DIFF_BYTES: usize = 2 * 1024 * 1024;
+pub const CAP_COMMIT_PAGE: i64 = 100;
+pub const PUSH_TIMEOUT_SECS: u64 = 300;
+const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
+
+fn s(p: &Value, k: &str) -> Option<String> {
+    p.get(k).and_then(|v| v.as_str()).map(|x| x.to_string())
+}
+fn req(p: &Value, k: &str) -> Result<String, ApiError> {
+    s(p, k)
+        .filter(|x| !x.trim().is_empty())
+        .ok_or_else(|| ApiError::validation(format!("{k} required")))
+}
+
+// ---------------------------------------------------------------------------
+// Validation (unit-tested)
+// ---------------------------------------------------------------------------
+
+/// Slug: `^[a-z0-9][a-z0-9._-]{1,63}$`, no `..`, no trailing dot.
+pub fn valid_slug(slug: &str) -> bool {
+    let b = slug.as_bytes();
+    (2..=64).contains(&b.len())
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
+        && !slug.contains("..")
+        && !slug.ends_with('.')
+        && !slug.ends_with(".git")
+}
+
+pub fn valid_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+pub fn valid_full_sha(v: &str) -> bool {
+    v.len() == 40 && v.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+/// Branch/tag short name or full ref; rejects traversal/control/.lock.
+pub fn valid_ref_name(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 255
+        && !v.starts_with('-')
+        && !v.starts_with('/')
+        && !v.ends_with('/')
+        && !v.ends_with(".lock")
+        && !v.contains("..")
+        && !v.contains("//")
+        && !v.contains("@{")
+        && v != "@"
+        && v.bytes().all(|c| {
+            c > 0x20 && c != 0x7f && !matches!(c, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
+        && v.split('/').all(|seg| !seg.is_empty() && !seg.starts_with('.'))
+}
+
+/// Protection pattern: branch name possibly with `*` glob segments.
+pub fn valid_pattern(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 255
+        && !v.contains("..")
+        && v.bytes().all(|c| c > 0x20 && c != 0x7f && !matches!(c, b'~' | b'^' | b':' | b'?' | b'[' | b'\\'))
+}
+
+/// Repo-relative path for tree/file/commit files. No absolute, no
+/// `..`/`.` segments, no backslash/NUL/control.
+pub fn valid_path(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 1024
+        && !v.starts_with('/')
+        && !v.ends_with('/')
+        && v.bytes().all(|c| c >= 0x20 && c != 0x7f && c != b'\\')
+        && v.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn glob_match(pattern: &str, value: &str) -> bool {
+    // Iterative glob with `*` (any run incl. `/`) — protection patterns.
+    let (p, v) = (pattern.as_bytes(), value.as_bytes());
+    let (mut pi, mut vi) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while vi < v.len() {
+        if pi < p.len() && p[pi] == v[vi] {
+            pi += 1;
+            vi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = pi;
+            mark = vi;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            mark += 1;
+            vi = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Protection {
+    pub pattern: String,
+    pub allow_direct_push: String, // admin | none
+    pub allow_force: bool,
+    pub allow_delete: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ActorKind {
+    Operator,
+    Admin,
+    System,
+}
+
+/// Protected-branch decision for one ref update. Returns Err(reason)
+/// when the update must be rejected. Operator never direct-pushes a
+/// protected branch (even fast-forward); Admin only when the rule
+/// allows admin; force/delete only when flagged (Admin/system);
+/// system consumer commits pass direct-push but never force/delete
+/// a protected branch unless flagged.
+pub fn check_protection(
+    rules: &[Protection],
+    branch: &str,
+    actor: ActorKind,
+    forced: bool,
+    deleted: bool,
+) -> Result<(), String> {
+    for r in rules {
+        if !glob_match(&r.pattern, branch) {
+            continue;
+        }
+        if deleted && !r.allow_delete {
+            return Err(format!("branch '{branch}' is protected against deletion"));
+        }
+        if forced && !r.allow_force {
+            return Err(format!("branch '{branch}' is protected against force-push"));
+        }
+        match actor {
+            ActorKind::Operator => {
+                return Err(format!(
+                    "branch '{branch}' is protected: Operator cannot direct-push it; push a feature branch for Admin/consumer promotion"
+                ));
+            }
+            ActorKind::Admin if r.allow_direct_push != "admin" => {
+                return Err(format!(
+                    "branch '{branch}' is protected: direct push is disabled (allowDirectPush=none)"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Quota arithmetic: would reserving `reserve` bytes overrun?
+pub fn quota_exceeded(current: i64, reserved: i64, reserve: i64, cap: i64) -> bool {
+    current as i128 + reserved as i128 + reserve as i128 > cap as i128
+}
+
+fn is_lfs_pointer(content: &[u8]) -> bool {
+    content.starts_with(b"version https://git-lfs.github.com/spec/v1")
+}
+
+// ---------------------------------------------------------------------------
+// Broker: directory, git binary, hardened runner
+// ---------------------------------------------------------------------------
+
+pub struct Broker {
+    root: PathBuf,
+    git: PathBuf,
+}
+
+fn unavailable(msg: impl Into<String>) -> ApiError {
+    ApiError::unsupported(format!("git module unavailable: {}", msg.into()))
+}
+
+fn git_binary() -> Result<PathBuf, ApiError> {
+    let cand = std::env::var("MOLECULE_GIT_BINARY").unwrap_or_else(|_| "git".to_string());
+    let out = Command::new(&cand)
+        .arg("--version")
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .output()
+        .map_err(|_| unavailable("git binary not found"))?;
+    if !out.status.success() {
+        return Err(unavailable("git binary not usable"));
+    }
+    let v = String::from_utf8_lossy(&out.stdout).to_string();
+    // "git version 2.43.0" — require >= 2.30 (initial-branch, quarantine).
+    let nums: Vec<u64> = v
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .split('.')
+        .filter_map(|x| x.parse().ok())
+        .collect();
+    if nums.len() < 2 || nums[0] < 2 || (nums[0] == 2 && nums[1] < 30) {
+        return Err(unavailable(format!("git version too old: {}", v.trim())));
+    }
+    Ok(PathBuf::from(cand))
+}
+
+pub fn broker() -> Result<Broker, ApiError> {
+    let raw = std::env::var("MOLECULE_GIT_DIR").unwrap_or_default();
+    if raw.trim().is_empty() {
+        return Err(unavailable("MOLECULE_GIT_DIR is not set"));
+    }
+    let root = PathBuf::from(&raw);
+    if !root.is_absolute() {
+        return Err(unavailable("MOLECULE_GIT_DIR must be an absolute path"));
+    }
+    for sub in ["repos", "quarantine-repos", "receive-quarantine", "tmp", "bundles"] {
+        let d = root.join(sub);
+        std::fs::create_dir_all(&d).map_err(|_| unavailable("MOLECULE_GIT_DIR is not writable"))?;
+        let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+    }
+    let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+    // Probe writability honestly.
+    let probe = root.join("tmp").join(".probe");
+    std::fs::write(&probe, b"").map_err(|_| unavailable("MOLECULE_GIT_DIR is not writable"))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(Broker { root, git: git_binary()? })
+}
+
+pub fn http_enabled_flag() -> bool {
+    matches!(
+        std::env::var("MOLECULE_GIT_HTTP_ENABLED").unwrap_or_default().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+impl Broker {
+    fn repo_path(&self, id: &str) -> Result<PathBuf, ApiError> {
+        if !valid_uuid(id) {
+            return Err(ApiError::validation("repository not found"));
+        }
+        Ok(self.root.join("repos").join(format!("{id}.git")))
+    }
+    fn quarantine_path(&self, id: &str) -> PathBuf {
+        self.root.join("quarantine-repos").join(format!("{id}.git"))
+    }
+    fn empty_hooks(&self) -> PathBuf {
+        let d = self.root.join("tmp").join("empty-hooks");
+        let _ = std::fs::create_dir_all(&d);
+        d
+    }
+    fn scratch_home(&self) -> PathBuf {
+        let d = self.root.join("tmp").join("home");
+        let _ = std::fs::create_dir_all(&d);
+        let cfg = d.join(".gitconfig");
+        if !cfg.exists() {
+            let _ = std::fs::write(&cfg, b"");
+        }
+        d
+    }
+
+    /// Run git with fixed argv, env allowlist, empty hooks, timeout
+    /// and output cap. Never a shell; stderr is never returned raw.
+    fn run(
+        &self,
+        repo: Option<&Path>,
+        args: &[&str],
+        stdin_data: Option<&[u8]>,
+        extra_env: &[(&str, &str)],
+        timeout_secs: u64,
+        out_cap: usize,
+    ) -> Result<(bool, Vec<u8>), ApiError> {
+        let mut cmd = Command::new(&self.git);
+        cmd.arg("-c").arg(format!("core.hooksPath={}", self.empty_hooks().display()));
+        cmd.arg("-c").arg("protocol.allow=never");
+        if let Some(r) = repo {
+            // Canonicalize + prefix-check under repos/ (or quarantine).
+            let canon = r.canonicalize().map_err(|_| ApiError::validation("repository not found"))?;
+            let root_c = self.root.canonicalize().unwrap_or_else(|_| self.root.clone());
+            if !canon.starts_with(&root_c) {
+                return Err(ApiError::validation("repository not found"));
+            }
+            cmd.arg("--git-dir").arg(&canon);
+        }
+        cmd.args(args)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", self.scratch_home())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_AUTHOR_NAME", "Molecule")
+            .env("GIT_AUTHOR_EMAIL", "molecule@localhost")
+            .env("GIT_COMMITTER_NAME", "Molecule")
+            .env("GIT_COMMITTER_EMAIL", "molecule@localhost");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|_| unavailable("cannot spawn git"))?;
+        if let Some(data) = stdin_data {
+            let mut inp = child.stdin.take().unwrap();
+            let data = data.to_vec();
+            std::thread::spawn(move || {
+                let _ = inp.write_all(&data);
+            });
+        }
+        let mut out_pipe = child.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match out_pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if buf.len() < out_cap {
+                            let take = (out_cap - buf.len()).min(n);
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            buf
+        });
+        // Drain stderr so git never blocks; contents discarded.
+        let mut err_pipe = child.stderr.take().unwrap();
+        std::thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            while matches!(err_pipe.read(&mut sink), Ok(n) if n > 0) {}
+        });
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(ApiError::validation("git operation timed out"));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return Err(ApiError::unknown("git operation failed")),
+            }
+        };
+        let out = reader.join().unwrap_or_default();
+        Ok((status.success(), out))
+    }
+
+    fn git_ok(&self, repo: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, ApiError> {
+        let (ok, out) = self.run(repo, args, None, &[], 60, 16 * 1024 * 1024)?;
+        if ok {
+            Ok(out)
+        } else {
+            Err(ApiError::validation("git operation failed"))
+        }
+    }
+    fn git_text(&self, repo: &Path, args: &[&str]) -> Result<String, ApiError> {
+        Ok(String::from_utf8_lossy(&self.git_ok(Some(repo), args)?).trim().to_string())
+    }
+    fn try_text(&self, repo: &Path, args: &[&str]) -> Option<String> {
+        let (ok, out) = self.run(Some(repo), args, None, &[], 60, 1024 * 1024).ok()?;
+        if ok {
+            Some(String::from_utf8_lossy(&out).trim().to_string())
+        } else {
+            None
+        }
+    }
+}
+
+fn dir_size(path: &Path) -> i64 {
+    let mut total: i64 = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                if let Ok(m) = e.metadata() {
+                    if m.is_dir() {
+                        stack.push(e.path());
+                    } else {
+                        total += m.len() as i64;
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+fn sha256_bytes(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    data_encoding::HEXLOWER.encode(&h.finalize())
+}
+fn sha256_file(path: &Path) -> Result<String, ApiError> {
+    let mut f = std::fs::File::open(path).map_err(ApiError::from)?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf).map_err(ApiError::from)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(data_encoding::HEXLOWER.encode(&h.finalize()))
+}
+
+// Per-repo writer lock (lock file, create_new). Held for consumer
+// commit / backup bundle; second writer gets a retryable conflict.
+struct RepoLock {
+    path: PathBuf,
+}
+impl Drop for RepoLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+fn acquire_lock(b: &Broker, repo_id: &str, owner: &str) -> Result<RepoLock, ApiError> {
+    let dir = b.root.join("tmp").join("locks");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("{repo_id}.lock"));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut f) => {
+            let _ = writeln!(f, "{owner}");
+            Ok(RepoLock { path })
+        }
+        Err(_) => Err(ApiError::conflict(
+            "repository is busy (another push/backup in progress); retry",
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DB rows / events / audit
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct Repo {
+    id: String,
+    slug: String,
+    display_name: String,
+    description: Option<String>,
+    default_branch: String,
+    state: String,
+    owner_kind: String,
+    owner_ref: Option<String>,
+    size_bytes: Option<i64>,
+    created_by: Option<String>,
+    created_at: Option<String>,
+    updated_at: Option<String>,
+    archived_at: Option<String>,
+    quarantined_at: Option<String>,
+}
+
+const REPO_COLS: &str = "id,slug,display_name,description,default_branch,state,owner_kind,owner_ref,size_bytes,created_by,created_at,updated_at,archived_at,quarantined_at";
+
+fn repo_from_row(r: &rusqlite::Row) -> rusqlite::Result<Repo> {
+    Ok(Repo {
+        id: r.get(0)?, slug: r.get(1)?, display_name: r.get(2)?, description: r.get(3)?,
+        default_branch: r.get(4)?, state: r.get(5)?, owner_kind: r.get(6)?, owner_ref: r.get(7)?,
+        size_bytes: r.get(8)?, created_by: r.get(9)?, created_at: r.get(10)?, updated_at: r.get(11)?,
+        archived_at: r.get(12)?, quarantined_at: r.get(13)?,
+    })
+}
+
+fn find_repo(e: &Engine, ident: &str) -> Result<Repo, ApiError> {
+    e.conn
+        .query_row(
+            &format!("SELECT {REPO_COLS} FROM git_repos WHERE id=?1 OR slug=?1"),
+            params![ident],
+            repo_from_row,
+        )
+        .optional()
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::validation("repository not found"))
+}
+
+fn repo_ident(p: &Value) -> Result<String, ApiError> {
+    for k in ["repoId", "id", "slug", "repo"] {
+        if let Some(v) = s(p, k).filter(|x| !x.trim().is_empty()) {
+            return Ok(v);
+        }
+    }
+    Err(ApiError::validation("repoId or slug required"))
+}
+
+fn emit(e: &Engine, ctx: &SessionCtx, event: &str, repo: &Repo, extra: Value) {
+    let mut payload = json!({"repoId": repo.id, "slug": repo.slug, "state": repo.state});
+    if let (Some(o), Some(x)) = (payload.as_object_mut(), extra.as_object()) {
+        for (k, v) in x {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    let _ = crate::events::emit_aaa(e, event, "git_repo", &repo.id, ctx, payload);
+}
+
+fn protections(e: &Engine, repo_id: &str) -> Vec<Protection> {
+    let mut out = Vec::new();
+    if let Ok(mut stmt) = e.conn.prepare(
+        "SELECT pattern,allow_direct_push,allow_force,allow_delete FROM git_protected_branches WHERE repo_id=?1 ORDER BY pattern",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![repo_id], |r| {
+            Ok(Protection {
+                pattern: r.get(0)?,
+                allow_direct_push: r.get(1)?,
+                allow_force: r.get::<_, i64>(2)? != 0,
+                allow_delete: r.get::<_, i64>(3)? != 0,
+            })
+        }) {
+            out = rows.flatten().collect();
+        }
+    }
+    out
+}
+
+fn refresh_refs_cache(e: &Engine, b: &Broker, repo: &Repo) -> Vec<(String, String)> {
+    let mut refs = Vec::new();
+    if let Ok(path) = b.repo_path(&repo.id) {
+        if path.exists() {
+            if let Some(txt) = b.try_text(&path, &["for-each-ref", "--format=%(refname) %(objectname)"]) {
+                for line in txt.lines() {
+                    if let Some((name, sha)) = line.split_once(' ') {
+                        refs.push((name.to_string(), sha.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    let _ = e.conn.execute("DELETE FROM git_refs_cache WHERE repo_id=?1", params![repo.id]);
+    for (name, sha) in &refs {
+        let _ = e.conn.execute(
+            "INSERT OR REPLACE INTO git_refs_cache(repo_id,ref_name,sha,updated_at) VALUES (?1,?2,?3,?4)",
+            params![repo.id, name, sha, now_str()],
+        );
+    }
+    refs
+}
+
+fn head_sha(b: &Broker, repo: &Repo) -> Option<String> {
+    let path = b.repo_path(&repo.id).ok()?;
+    if !path.exists() {
+        return None;
+    }
+    b.try_text(&path, &["rev-parse", "--verify", &format!("refs/heads/{}^{{commit}}", repo.default_branch)])
+        .filter(|x| valid_full_sha(x))
+}
+
+fn repo_json(e: &Engine, b: Option<&Broker>, repo: &Repo) -> Value {
+    let head = b.and_then(|b| head_sha(b, repo));
+    let _ = e;
+    json!({
+        "id": repo.id, "slug": repo.slug, "displayName": repo.display_name, "name": repo.display_name,
+        "description": repo.description, "defaultBranch": repo.default_branch, "state": repo.state,
+        "ownerKind": repo.owner_kind, "ownerRef": repo.owner_ref, "sizeBytes": repo.size_bytes,
+        "createdBy": repo.created_by, "createdAt": repo.created_at, "updatedAt": repo.updated_at,
+        "archivedAt": repo.archived_at, "quarantinedAt": repo.quarantined_at,
+        "headSha": head, "empty": head.is_none(),
+        "head": head.as_ref().map(|h| json!({"ref": format!("refs/heads/{}", repo.default_branch), "sha": h})),
+    })
+}
+
+fn check_writable(e: &Engine, repo: &Repo) -> Result<(), ApiError> {
+    if e.maintenance_mode.load(Ordering::SeqCst) {
+        return Err(ApiError::maintenance_mode("git writes refused during maintenance/update"));
+    }
+    match repo.state.as_str() {
+        "active" => Ok(()),
+        "archived" => Err(ApiError::validation("repository is archived (read-only)")),
+        _ => Err(ApiError::validation("repository not found")),
+    }
+}
+
+fn actor_kind(ctx: &SessionCtx) -> ActorKind {
+    if ctx.has(PERM_ADMIN) {
+        ActorKind::Admin
+    } else {
+        ActorKind::Operator
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Repo lifecycle RPCs
+// ---------------------------------------------------------------------------
+
+fn repo_list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    e.require_session(p, "git.repo.list", Some(PERM_READ))?;
+    let limit = p.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
+    if !(1..=200).contains(&limit) {
+        return Err(ApiError::validation("limit must be 1..=200"));
+    }
+    let cursor = s(p, "cursor").unwrap_or_default();
+    let include_quarantined = p.get("includeQuarantined").and_then(|v| v.as_bool()).unwrap_or(false);
+    let b = broker();
+    let mut stmt = e.conn.prepare(&format!(
+        "SELECT {REPO_COLS} FROM git_repos WHERE slug > ?1 AND (?2 OR state != 'quarantined') ORDER BY slug ASC LIMIT ?3"
+    )).map_err(ApiError::from)?;
+    let rows = stmt
+        .query_map(params![cursor, include_quarantined as i64, limit + 1], repo_from_row)
+        .map_err(ApiError::from)?;
+    let mut repos: Vec<Repo> = Vec::new();
+    for r in rows {
+        repos.push(r.map_err(ApiError::from)?);
+    }
+    let next = if repos.len() > limit as usize {
+        repos.truncate(limit as usize);
+        repos.last().map(|r| r.slug.clone())
+    } else {
+        None
+    };
+    match &b {
+        Ok(b) => Ok(json!({
+            "available": true, "httpEnabled": false, "transportEnabled": false,
+            "items": repos.iter().map(|r| repo_json(e, Some(b), r)).collect::<Vec<_>>(),
+            "nextCursor": next,
+        })),
+        Err(err) => Ok(json!({
+            "available": false, "httpEnabled": false, "transportEnabled": false,
+            "unavailableReason": err.message,
+            "items": repos.iter().map(|r| repo_json(e, None, r)).collect::<Vec<_>>(),
+            "nextCursor": next,
+        })),
+    }
+}
+
+fn repo_get(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    e.require_session(p, "git.repo.get", Some(PERM_READ))?;
+    let repo = find_repo(e, &repo_ident(p)?)?;
+    if repo.state == "quarantined" {
+        return Err(ApiError::validation("repository not found"));
+    }
+    let b = broker()?;
+    Ok(json!({"available": true, "repo": repo_json(e, Some(&b), &repo)}))
+}
+
+fn hardened_init(b: &Broker, path: &Path, default_branch: &str) -> Result<(), ApiError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(ApiError::from)?;
+    }
+    let path_str = path.to_string_lossy().to_string();
+    let (ok, _) = b.run(
+        None,
+        &["init", "--bare", &format!("--initial-branch={default_branch}"), "--", &path_str],
+        None, &[], 60, 65536,
+    )?;
+    if !ok {
+        return Err(ApiError::unknown("git init failed"));
+    }
+    for (k, v) in [
+        ("transfer.fsckObjects", "true"),
+        ("fetch.fsckObjects", "true"),
+        ("receive.fsckObjects", "true"),
+        ("core.logAllRefUpdates", "true"),
+        ("protocol.allow", "never"),
+        ("uploadpack.allowAnySHA1InWant", "false"),
+        ("receive.advertisePushOptions", "false"),
+        ("gc.auto", "6700"),
+        ("core.hooksPath", &b.empty_hooks().to_string_lossy()),
+    ] {
+        let _ = b.run(Some(path), &["config", k, v], None, &[], 30, 65536);
+    }
+    // Remove sample hooks; the only hook that may ever run is a
+    // future trusted receive hook outside the repo (S2).
+    let hooks = path.join("hooks");
+    if let Ok(rd) = std::fs::read_dir(&hooks) {
+        for entry in rd.flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
+fn repo_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = e.require_session(p, "git.repo.create", Some(PERM_ADMIN))?;
+    if e.maintenance_mode.load(Ordering::SeqCst) {
+        return Err(ApiError::maintenance_mode("git writes refused during maintenance/update"));
+    }
+    let slug = req(p, "slug")?;
+    if !valid_slug(&slug) {
+        return Err(ApiError::validation("slug must match ^[a-z0-9][a-z0-9._-]{1,63}$"));
+    }
+    let display = s(p, "displayName").or_else(|| s(p, "name")).filter(|x| !x.trim().is_empty())
+        .unwrap_or_else(|| slug.clone());
+    if display.len() > 200 {
+        return Err(ApiError::validation("displayName too long"));
+    }
+    let description = s(p, "description");
+    if description.as_ref().is_some_and(|d| d.len() > 2000) {
+        return Err(ApiError::validation("description too long"));
+    }
+    let default_branch = s(p, "defaultBranch").unwrap_or_else(|| "main".to_string());
+    if !valid_ref_name(&default_branch) || default_branch.contains('/') {
+        return Err(ApiError::validation("defaultBranch must be a simple branch name"));
+    }
+    let owner_kind = s(p, "ownerKind").unwrap_or_else(|| "user".to_string());
+    if !matches!(owner_kind.as_str(), "user" | "system") {
+        return Err(ApiError::validation("ownerKind must be user|system"));
+    }
+    let b = broker()?;
+    if find_repo(e, &slug).is_ok() {
+        return Err(ApiError::conflict(format!("repository slug '{slug}' already exists")));
+    }
+    let id = crypto::new_uuid();
+    let path = b.repo_path(&id)?;
+    hardened_init(&b, &path, &default_branch)?;
+    let now = now_str();
+    let ins = e.conn.execute(
+        "INSERT INTO git_repos(id,slug,display_name,description,default_branch,state,owner_kind,owner_ref,size_bytes,created_by,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,'active',?6,?7,?8,?9,?10,?10)",
+        params![id, slug, display, description, default_branch, owner_kind, s(p, "ownerRef"), dir_size(&path), ctx.username, now],
+    );
+    if let Err(err) = ins {
+        let _ = std::fs::remove_dir_all(&path);
+        return Err(ApiError::from(err));
+    }
+    // Protected default branch at create (§7.4).
+    let _ = e.conn.execute(
+        "INSERT OR IGNORE INTO git_protected_branches(repo_id,pattern,allow_direct_push,allow_force,allow_delete) VALUES (?1,?2,'admin',0,0)",
+        params![id, default_branch],
+    );
+    let repo = find_repo(e, &id)?;
+    emit(e, &ctx, "git.repo.created", &repo, json!({}));
+    let _ = e.audit(&ctx.username, "git.repo.create", &repo.slug, "success", &format!("repo {}", repo.id));
+    Ok(json!({"available": true, "repo": repo_json(e, Some(&b), &repo)}))
+}
+
+fn bound_to_consumer(e: &Engine, repo_id: &str) -> bool {
+    e.conn.query_row(
+        "SELECT COUNT(*) FROM git_consumer_pins WHERE repo_id=?1",
+        params![repo_id], |r| r.get::<_, i64>(0),
+    ).unwrap_or(0) > 0
+}
+
+fn repo_update(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = e.require_session(p, "git.repo.update", Some(PERM_ADMIN))?;
+    let repo = find_repo(e, &repo_ident(p)?)?;
+    if let Some(new_slug) = s(p, "slug") {
+        if new_slug != repo.slug && s(p, "repoId").is_some() {
+            return Err(ApiError::validation("slug is immutable; rename displayName only"));
+        }
+    }
+    let b = broker()?;
+    let display = s(p, "displayName").or_else(|| s(p, "name")).unwrap_or_else(|| repo.display_name.clone());
+    if display.trim().is_empty() || display.len() > 200 {
+        return Err(ApiError::validation("displayName invalid"));
+    }
+    let description = if p.get("description").is_some() { s(p, "description") } else { repo.description.clone() };
+    let mut default_branch = repo.default_branch.clone();
+    if let Some(db) = s(p, "defaultBranch") {
+        if !valid_ref_name(&db) {
+            return Err(ApiError::validation("defaultBranch invalid"));
+        }
+        let path = b.repo_path(&repo.id)?;
+        let exists = b.try_text(&path, &["rev-parse", "--verify", &format!("refs/heads/{db}^{{commit}}")]).is_some();
+        if !exists && head_sha(&b, &repo).is_some() {
+            return Err(ApiError::validation("defaultBranch must exist"));
+        }
+        default_branch = db;
+        let _ = b.run(Some(&path), &["symbolic-ref", "HEAD", &format!("refs/heads/{default_branch}")], None, &[], 30, 65536);
+    }
+    e.conn.execute(
+        "UPDATE git_repos SET display_name=?1,description=?2,default_branch=?3,updated_at=?4 WHERE id=?5",
+        params![display, description, default_branch, now_str(), repo.id],
+    ).map_err(ApiError::from)?;
+    let repo = find_repo(e, &repo.id)?;
+    let _ = e.audit(&ctx.username, "git.repo.update", &repo.slug, "success", "");
+    Ok(json!({"repo": repo_json(e, Some(&b), &repo)}))
+}
+
+fn repo_archive(e: &Engine, p: &Value, archive: bool) -> Result<Value, ApiError> {
+    let method = if archive { "git.repo.archive" } else { "git.repo.unarchive" };
+    let ctx = e.require_session(p, method, Some(PERM_ADMIN))?;
+    let repo = find_repo(e, &repo_ident(p)?)?;
+    if archive && bound_to_consumer(e, &repo.id) {
+        return Err(ApiError::conflict("repository is bound to a consumer; unbind first"));
+    }
+    let (state, archived_at) = if archive {
+        ("archived", Some(now_str()))
+    } else {
+        ("active", None)
+    };
+    e.conn.execute(
+        "UPDATE git_repos SET state=?1,archived_at=?2,updated_at=?3 WHERE id=?4",
+        params![state, archived_at, now_str(), repo.id],
+    ).map_err(ApiError::from)?;
+    let repo = find_repo(e, &repo.id)?;
+    emit(e, &ctx, if archive { "git.repo.archived" } else { "git.repo.unarchived" }, &repo, json!({}));
+    let _ = e.audit(&ctx.username, method, &repo.slug, "success", "");
+    let b = broker().ok();
+    Ok(json!({"repo": repo_json(e, b.as_ref(), &repo)}))
+}
+
+fn repo_delete(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = e.require_session(p, "git.repo.delete", Some(PERM_ADMIN))?;
+    let repo = find_repo(e, &repo_ident(p)?)?;
+    let confirm = s(p, "confirmSlug")
+        .or_else(|| s(p, "typedSlug"))
+        .or_else(|| s(p, "confirm"))
+        .unwrap_or_default();
+    if confirm != repo.slug {
+        return Err(ApiError::validation("typed slug confirmation does not match"));
+    }
+    if repo.owner_kind == "system" || bound_to_consumer(e, &repo.id) {
+        return Err(ApiError::conflict("system/consumer-bound repository cannot be deleted; unbind first"));
+    }
+    let b = broker()?;
+    let src = b.repo_path(&repo.id)?;
+    let dst = b.quarantine_path(&repo.id);
+    if src.exists() {
+        if dst.exists() {
+            return Err(ApiError::conflict("quarantine target already exists"));
+        }
+        std::fs::rename(&src, &dst).map_err(ApiError::from)?;
+    }
+    e.conn.execute(
+        "UPDATE git_repos SET state='quarantined',quarantined_at=?1,updated_at=?1 WHERE id=?2",
+        params![now_str(), repo.id],
+    ).map_err(ApiError::from)?;
+    let repo = find_repo(e, &repo.id)?;
+    emit(e, &ctx, "git.repo.deleted", &repo, json!({"quarantined": true}));
+    let _ = e.audit(&ctx.username, "git.repo.delete", &repo.slug, "success", "moved to quarantine");
+    Ok(json!({"repo": repo_json(e, Some(&b), &repo), "quarantined": true}))
+}
+
+// ---------------------------------------------------------------------------
+// Read RPCs (broker plumbing only)
+// ---------------------------------------------------------------------------
+
+fn resolve_commit(b: &Broker, repo: &Repo, refname: &str) -> Result<String, ApiError> {
+    if refname != "HEAD" && !valid_ref_name(refname) && !valid_full_sha(refname) {
+        return Err(ApiError::validation("ref not found"));
+    }
+    let path = b.repo_path(&repo.id)?;
+    if !path.exists() {
+        return Err(ApiError::validation("repository not found"));
+    }
+    // Only advertised refs / full sha / HEAD; no rev syntax smuggling.
+    let spec = if valid_full_sha(refname) || refname == "HEAD" || refname.starts_with("refs/") {
+        format!("{refname}^{{commit}}")
+    } else {
+        // branch or tag short name
+        let branch = b.try_text(&path, &["rev-parse", "--verify", &format!("refs/heads/{refname}^{{commit}}")]);
+        if let Some(sha) = branch.filter(|x| valid_full_sha(x)) {
+            return Ok(sha);
+        }
+        format!("refs/tags/{refname}^{{commit}}")
+    };
+    b.try_text(&path, &["rev-parse", "--verify", &spec])
+        .filter(|x| valid_full_sha(x))
+        .ok_or_else(|| ApiError::validation("ref not found"))
+}
+
+fn read_repo(e: &Engine, p: &Value, method: &str) -> Result<(Broker, Repo, String), ApiError> {
+    e.require_session(p, method, Some(PERM_READ))?;
+    let repo = find_repo(e, &repo_ident(p)?)?;
+    if repo.state == "quarantined" {
+        return Err(ApiError::validation("repository not found"));
+    }
+    let b = broker()?;
+    let refname = s(p, "ref").or_else(|| s(p, "branch")).unwrap_or_else(|| repo.default_branch.clone());
+    let sha = resolve_commit(&b, &repo, &refname)?;
+    Ok((b, repo, sha))
+}
+
+fn tree_list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let (b, repo, sha) = read_repo(e, p, "git.tree.list")?;
+    let path = s(p, "path").unwrap_or_default();
+    if !path.is_empty() && !valid_path(&path) {
+        return Err(ApiError::validation("path invalid"));
+    }
+    let offset = p.get("offset").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as usize;
+    let limit = (p.get("limit").and_then(|v| v.as_i64()).unwrap_or(CAP_TREE_PAGE as i64))
+        .clamp(1, CAP_TREE_PAGE as i64) as usize;
+    let repo_path = b.repo_path(&repo.id)?;
+    let tree_spec = if path.is_empty() { sha.clone() } else { format!("{sha}:{path}") };
+    let (ok, out) = b.run(Some(&repo_path), &["ls-tree", "-z", "-l", &tree_spec], None, &[], 60, 8 * 1024 * 1024)?;
+    if !ok {
+        return Err(ApiError::validation("path not found"));
+    }
+    let mut entries = Vec::new();
+    for rec in out.split(|c| *c == 0) {
+        if rec.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(rec).to_string();
+        // "<mode> <type> <sha> <size>\t<name>"
+        let Some((meta, name)) = text.split_once('\t') else { continue };
+        let parts: Vec<&str> = meta.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let full = if path.is_empty() { name.to_string() } else { format!("{path}/{name}") };
+        entries.push(json!({
+            "name": name, "path": full, "mode": parts[0], "type": parts[1],
+            "sha": parts[2], "size": parts[3].parse::<i64>().ok(),
+        }));
+    }
+    let total = entries.len();
+    let page: Vec<Value> = entries.into_iter().skip(offset).take(limit).collect();
+    Ok(json!({
+        "repo": repo.slug, "ref": s(p, "ref").unwrap_or_else(|| repo.default_branch.clone()),
+        "sha": sha, "path": path, "entries": page, "total": total,
+        "truncated": offset + limit < total,
+    }))
+}
+
+fn file_at(b: &Broker, repo: &Repo, sha: &str, path: &str) -> Result<Value, ApiError> {
+    if !valid_path(path) {
+        return Err(ApiError::validation("path invalid"));
+    }
+    let repo_path = b.repo_path(&repo.id)?;
+    let spec = format!("{sha}:{path}");
+    let size: i64 = b.git_text(&repo_path, &["cat-file", "-s", &spec])
+        .map_err(|_| ApiError::validation("file not found"))?
+        .parse().unwrap_or(0);
+    let (ok, out) = b.run(Some(&repo_path), &["cat-file", "-p", &spec], None, &[], 60, CAP_FILE_INLINE + 1)?;
+    if !ok {
+        return Err(ApiError::validation("file not found"));
+    }
+    let binary = out.contains(&0) || std::str::from_utf8(&out).is_err();
+    let truncated = size as usize > CAP_FILE_INLINE;
+    Ok(json!({
+        "repo": repo.slug, "sha": sha, "path": path, "size": size,
+        "binary": binary, "truncated": truncated,
+        "content": if binary { Value::Null } else { json!(String::from_utf8_lossy(&out[..out.len().min(CAP_FILE_INLINE)])) },
+    }))
+}
+
+fn file_get(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let (b, repo, sha) = read_repo(e, p, "git.file.get")?;
+    file_at(&b, &repo, &sha, &req(p, "path")?)
+}
+
+/// Catalogue `git.read`: pinned full sha only, binary refused.
+pub fn read_pinned(e: &Engine, repo_ident: &str, commit: &str, path: &str) -> Result<Value, ApiError> {
+    if !valid_full_sha(commit) {
+        return Err(ApiError::validation("git.read requires a pinned full commit sha (40 hex)"));
+    }
+    let repo = find_repo(e, repo_ident)?;
+    if repo.state == "quarantined" {
+        return Err(ApiError::validation("repository not found"));
+    }
+    let b = broker()?;
+    let sha = resolve_commit(&b, &repo, commit)?;
+    if sha != commit {
+        return Err(ApiError::validation("pinned commit not found"));
+    }
+    let v = file_at(&b, &repo, &sha, path)?;
+    if v["binary"].as_bool().unwrap_or(false) {
+        return Err(ApiError::validation("git.read refuses binary files"));
+    }
+    if v["truncated"].as_bool().unwrap_or(false) {
+        return Err(ApiError::validation("git.read file exceeds 1 MiB cap"));
+    }
+    Ok(json!({"repo": repo.slug, "commit": sha, "path": path, "content": v["content"], "size": v["size"]}))
+}
+
+const COMMIT_FMT: &str = "%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%cn%x1f%ce%x1f%cI%x1f%s%x1f%b%x1e";
+
+fn parse_commits(out: &[u8]) -> Vec<Value> {
+    let text = String::from_utf8_lossy(out).to_string();
+    let mut items = Vec::new();
+    for rec in text.split('\u{1e}') {
+        let rec = rec.trim_start_matches('\n');
+        if rec.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = rec.split('\u{1f}').collect();
+        if f.len() < 10 {
+            continue;
+        }
+        items.push(json!({
+            "sha": f[0], "parents": f[1].split_whitespace().collect::<Vec<_>>(),
+            "author": {"name": f[2], "email": f[3], "date": f[4]},
+            "committer": {"name": f[5], "email": f[6], "date": f[7]},
+            "subject": f[8], "message": format!("{}\n{}", f[8], f[9]).trim(),
+        }));
+    }
+    items
+}
+
+fn commit_list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let limit = p.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
+    if !(1..=CAP_COMMIT_PAGE).contains(&limit) {
+        return Err(ApiError::validation(format!("limit must be 1..={CAP_COMMIT_PAGE}")));
+    }
+    let (b, repo, sha) = read_repo(e, p, "git.commit.list")?;
+    let start = match s(p, "cursor") {
+        Some(c) if valid_full_sha(&c) => c,
+        Some(_) => return Err(ApiError::validation("cursor must be a full sha")),
+        None => sha,
+    };
+    let repo_path = b.repo_path(&repo.id)?;
+    let mut args: Vec<String> = vec![
+        "log".into(), format!("--format={COMMIT_FMT}"), "-n".into(), format!("{}", limit + 1),
+    ];
+    if s(p, "cursor").is_some() {
+        args.push("--skip=1".into());
+    }
+    args.push(start);
+    if let Some(path) = s(p, "path") {
+        if !valid_path(&path) {
+            return Err(ApiError::validation("path invalid"));
+        }
+        args.push("--".into());
+        args.push(path);
+    }
+    let refs: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
+    let (ok, out) = b.run(Some(&repo_path), &refs, None, &[], 60, 8 * 1024 * 1024)?;
+    if !ok {
+        return Err(ApiError::validation("ref not found"));
+    }
+    let mut items = parse_commits(&out);
+    let next = if items.len() > limit as usize {
+        items.truncate(limit as usize);
+        items.last().and_then(|i| i["sha"].as_str().map(|x| x.to_string()))
+    } else {
+        None
+    };
+    Ok(json!({"items": items, "nextCursor": next}))
+}
+
+fn commit_get(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    e.require_session(p, "git.commit.get", Some(PERM_READ))?;
+    let repo = find_repo(e, &repo_ident(p)?)?;
+    let b = broker()?;
+    let sha_in = s(p, "sha").or_else(|| s(p, "commit")).ok_or_else(|| ApiError::validation("sha required"))?;
+    let sha = resolve_commit(&b, &repo, &sha_in)?;
+    let repo_path = b.repo_path(&repo.id)?;
+    let fmt = format!("--format={COMMIT_FMT}");
+    let (ok, out) = b.run(Some(&repo_path), &["show", "-s", &fmt, &sha], None, &[], 60, 1024 * 1024)?;
+    if !ok {
+        return Err(ApiError::validation("commit not found"));
+    }
+    let mut items = parse_commits(&out);
+    if items.is_empty() {
+        return Err(ApiError::validation("commit not found"));
+    }
+    let mut commit = items.remove(0);
+    let (_, stat) = b.run(
+        Some(&repo_path),
+        &["diff-tree", "--no-commit-id", "--name-status", "-r", "-z", &sha],
+        None, &[], 60, 2 * 1024 * 1024,
+    )?;
+    let mut files = Vec::new();
+    let parts: Vec<String> = stat.split(|c| *c == 0).filter(|x| !x.is_empty())
+        .map(|x| String::from_utf8_lossy(x).to_string()).collect();
+    let mut i = 0;
+    while i + 1 < parts.len() && files.len() < CAP_DIFF_FILES {
+        files.push(json!({"status": parts[i], "path": parts[i + 1]}));
+        i += 2;
+    }
+    commit["files"] = json!(files);
+    Ok(json!({"commit": commit}))
+}
+
+fn diff_get(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    e.require_session(p, "git.diff.get", Some(PERM_READ))?;
+    let repo = find_repo(e, &repo_ident(p)?)?;
+    let b = broker()?;
+    let from_in = s(p, "from").or_else(|| s(p, "base")).ok_or_else(|| ApiError::validation("from required"))?;
+    let to_in = s(p, "to").or_else(|| s(p, "head")).unwrap_or_else(|| repo.default_branch.clone());
+    let from = resolve_commit(&b, &repo, &from_in)?;
+    let to = resolve_commit(&b, &repo, &to_in)?;
+    let repo_path = b.repo_path(&repo.id)?;
+    let (_, ns) = b.run(Some(&repo_path), &["diff", "--name-status", "-z", &from, &to, "--"], None, &[], 60, 2 * 1024 * 1024)?;
+    let parts: Vec<String> = ns.split(|c| *c == 0).filter(|x| !x.is_empty())
+        .map(|x| String::from_utf8_lossy(x).to_string()).collect();
+    let mut files = Vec::new();
+    let mut i = 0;
+    let mut total_files = 0usize;
+    while i + 1 < parts.len() {
+        total_files += 1;
+        if files.len() < CAP_DIFF_FILES {
+            files.push(json!({"status": parts[i], "path": parts[i + 1]}));
+        }
+        i += 2;
+    }
+    let (_, patch) = b.run(
+        Some(&repo_path),
+        &["diff", "--patch", "-U3", "--no-ext-diff", "--no-textconv", &from, &to, "--"],
+        None, &[], 120, CAP_DIFF_BYTES + 1,
+    )?;
+    let truncated = total_files > CAP_DIFF_FILES || patch.len() > CAP_DIFF_BYTES;
+    Ok(json!({
+        "repo": repo.slug, "from": from, "to": to, "files": files,
+        "totalFiles": total_files, "truncated": truncated,
+        "patch": String::from_utf8_lossy(&patch[..patch.len().min(CAP_DIFF_BYTES)]),
+    }))
+}
+
+fn ref_list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    e.require_session(p, "git.ref.list", Some(PERM_READ))?;
+    let repo = find_repo(e, &repo_ident(p)?)?;
+    let b = broker()?;
+    refresh_refs_cache(e, &b, &repo);
+    let repo_path = b.repo_path(&repo.id)?;
+    let txt = b.try_text(&repo_path, &["for-each-ref", "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(objecttype)"])
+        .unwrap_or_default();
+    let mut items = Vec::new();
+    for line in txt.lines() {
+        let f: Vec<&str> = line.split('\0').collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let kind = if f[0].starts_with("refs/heads/") { "branch" } else if f[0].starts_with("refs/tags/") { "tag" } else { "ref" };
+        items.push(json!({
+            "name": f[0], "shortName": f[0].trim_start_matches("refs/heads/").trim_start_matches("refs/tags/"),
+            "type": kind, "sha": f[1],
+            "peeledSha": if f[2].is_empty() { Value::Null } else { json!(f[2]) },
+            "objectType": f[3],
+        }));
+    }
+    Ok(json!({"items": items, "defaultBranch": repo.default_branch}))
+}
+
+fn protection_list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    e.require_session(p, "git.protection.list", Some(PERM_READ))?;
+    let repo = find_repo(e, &repo_ident(p)?)?;
+    let items: Vec<Value> = protections(e, &repo.id).iter().map(|r| json!({
+        "pattern": r.pattern, "allowDirectPush": r.allow_direct_push,
+        "allowForce": r.allow_force, "allowDelete": r.allow_delete,
+        "operatorDirectPush": false,
+    })).collect();
+    Ok(json!({"items": items, "note": "Operator can never direct-push a protected branch, even fast-forward."}))
+}
+
+fn protection_set(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = e.require_session(p, "git.protection.set", Some(PERM_ADMIN))?;
+    let repo = find_repo(e, &repo_ident(p)?)?;
+    let pattern = req(p, "pattern")?;
+    if !valid_pattern(&pattern) {
+        return Err(ApiError::validation("pattern invalid"));
+    }
+    if p.get("remove").and_then(|v| v.as_bool()).unwrap_or(false) {
+        e.conn.execute("DELETE FROM git_protected_branches WHERE repo_id=?1 AND pattern=?2",
+            params![repo.id, pattern]).map_err(ApiError::from)?;
+    } else {
+        let allow = s(p, "allowDirectPush").unwrap_or_else(|| "admin".to_string());
+        if !matches!(allow.as_str(), "admin" | "none") {
+            return Err(ApiError::validation("allowDirectPush must be admin|none (Operator never)"));
+        }
+        let force = p.get("allowForce").and_then(|v| v.as_bool()).unwrap_or(false) as i64;
+        let delete = p.get("allowDelete").and_then(|v| v.as_bool()).unwrap_or(false) as i64;
+        e.conn.execute(
+            "INSERT INTO git_protected_branches(repo_id,pattern,allow_direct_push,allow_force,allow_delete) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(repo_id,pattern) DO UPDATE SET allow_direct_push=?3,allow_force=?4,allow_delete=?5",
+            params![repo.id, pattern, allow, force, delete],
+        ).map_err(ApiError::from)?;
+    }
+    emit(e, &ctx, "git.protection.changed", &repo, json!({"pattern": pattern}));
+    let _ = e.audit(&ctx.username, "git.protection.set", &repo.slug, "success", &pattern);
+    protection_list(e, &json!({"sessionId": p["sessionId"], "repoId": repo.id}))
+}
+
+fn push_operations_list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    e.require_session(p, "git.push_operations.list", Some(PERM_READ))?;
+    let limit = p.get("limit").and_then(|v| v.as_i64()).unwrap_or(50).clamp(1, 200);
+    let repo_filter = match s(p, "repoId").or_else(|| s(p, "slug")) {
+        Some(ident) => find_repo(e, &ident).map(|r| r.id).unwrap_or_default(),
+        None => String::new(),
+    };
+    let mut stmt = e.conn.prepare(
+        "SELECT id,repo_id,actor,transport,state,reserved_bytes,pack_bytes,result,reason,created_at,updated_at,deadline_at FROM git_push_operations WHERE (?1='' OR repo_id=?1) ORDER BY created_at DESC LIMIT ?2",
+    ).map_err(ApiError::from)?;
+    let rows = stmt.query_map(params![repo_filter, limit], |r| {
+        Ok(json!({
+            "id": r.get::<_, String>(0)?, "repoId": r.get::<_, String>(1)?,
+            "actor": r.get::<_, String>(2)?, "transport": r.get::<_, String>(3)?,
+            "state": r.get::<_, String>(4)?, "reservedBytes": r.get::<_, Option<i64>>(5)?,
+            "packBytes": r.get::<_, Option<i64>>(6)?, "result": r.get::<_, Option<String>>(7)?,
+            "reason": r.get::<_, Option<String>>(8)?, "createdAt": r.get::<_, String>(9)?,
+            "updatedAt": r.get::<_, String>(10)?, "deadlineAt": r.get::<_, Option<String>>(11)?,
+        }))
+    }).map_err(ApiError::from)?;
+    let mut items = Vec::new();
+    for row in rows {
+        let mut op = row.map_err(ApiError::from)?;
+        let op_id = op["id"].as_str().unwrap_or_default().to_string();
+        let mut st = e.conn.prepare(
+            "SELECT ref_name,old_sha,new_sha,forced,applied FROM git_push_ref_updates WHERE operation_id=?1",
+        ).map_err(ApiError::from)?;
+        let ups = st.query_map(params![op_id], |r| {
+            Ok(json!({"ref": r.get::<_, String>(0)?, "oldSha": r.get::<_, Option<String>>(1)?,
+                "newSha": r.get::<_, Option<String>>(2)?, "forced": r.get::<_, i64>(3)? != 0,
+                "applied": r.get::<_, i64>(4)? != 0}))
+        }).map_err(ApiError::from)?;
+        let mut ref_updates = Vec::new();
+        for u in ups {
+            ref_updates.push(u.map_err(ApiError::from)?);
+        }
+        op["refUpdates"] = json!(ref_updates);
+        items.push(op);
+    }
+    Ok(json!({"items": items}))
+}
+
+fn clone_info(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    e.require_session(p, "git.clone_info", Some(PERM_READ))?;
+    let repo = find_repo(e, &repo_ident(p)?)?;
+    let flag = http_enabled_flag();
+    Ok(json!({
+        "repo": repo.slug, "available": broker().is_ok(),
+        "httpEnabled": false, "transportEnabled": false, "httpFlagSet": flag,
+        "cloneUrl": Value::Null,
+        "message": "HTTP transport not enabled (S1 core; token contract #34 lands before smart HTTP in S2). Browse and consumer commits are available via RPC/GUI.",
+        "instructions": "Clone/push over HTTP is not enabled yet. No session-cookie or anonymous git access exists.",
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Push operations: state machine, quota reservation, reconcile
+// ---------------------------------------------------------------------------
+
+fn op_transition(e: &Engine, op_id: &str, state: &str, result: Option<&str>, reason: Option<&str>) {
+    let _ = e.conn.execute(
+        "UPDATE git_push_operations SET state=?1,result=COALESCE(?2,result),reason=COALESCE(?3,reason),updated_at=?4 WHERE id=?5",
+        params![state, result, reason, now_str(), op_id],
+    );
+}
+
+fn total_cap() -> i64 {
+    std::env::var("MOLECULE_GIT_MAX_TOTAL_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(CAP_TOTAL_BYTES)
+}
+
+/// Reserve quota; expired reservations are reaped first. Concurrent
+/// pushes cannot jointly overrun per-repo or total caps.
+fn reserve_quota(e: &Engine, op_id: &str, repo: &Repo, bytes: i64) -> Result<(), ApiError> {
+    let _ = e.conn.execute(
+        "DELETE FROM git_quota_reservations WHERE expires_at < ?1",
+        params![now_str()],
+    );
+    if bytes > CAP_PUSH_BYTES {
+        return Err(ApiError::validation("push exceeds 100 MiB pack cap (rejected-quota)"));
+    }
+    let repo_reserved: i64 = e.conn.query_row(
+        "SELECT COALESCE(SUM(bytes),0) FROM git_quota_reservations WHERE repo_id=?1",
+        params![repo.id], |r| r.get(0)).unwrap_or(0);
+    if quota_exceeded(repo.size_bytes.unwrap_or(0), repo_reserved, bytes, CAP_REPO_BYTES) {
+        return Err(ApiError::validation("per-repo quota exceeded (rejected-quota)"));
+    }
+    let total_size: i64 = e.conn.query_row(
+        "SELECT COALESCE(SUM(COALESCE(size_bytes,0)),0) FROM git_repos WHERE state != 'quarantined'",
+        [], |r| r.get(0)).unwrap_or(0);
+    let total_reserved: i64 = e.conn.query_row(
+        "SELECT COALESCE(SUM(bytes),0) FROM git_quota_reservations", [], |r| r.get(0)).unwrap_or(0);
+    if quota_exceeded(total_size, total_reserved, bytes, total_cap()) {
+        return Err(ApiError::validation("total git quota exceeded (rejected-quota)"));
+    }
+    let expires = (chrono::Utc::now() + chrono::Duration::seconds(PUSH_TIMEOUT_SECS as i64 + 60))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    e.conn.execute(
+        "INSERT INTO git_quota_reservations(operation_id,repo_id,bytes,expires_at) VALUES (?1,?2,?3,?4)",
+        params![op_id, repo.id, bytes, expires],
+    ).map_err(ApiError::from)?;
+    Ok(())
+}
+
+fn release_reservation(e: &Engine, op_id: &str) {
+    let _ = e.conn.execute("DELETE FROM git_quota_reservations WHERE operation_id=?1", params![op_id]);
+}
+
+/// Reconcile non-terminal push operations against actual refs.
+/// refs at new sha -> finish (audited/completed); refs at old sha
+/// and no quarantine -> rejected/failed, reservation released;
+/// mixed/unknown -> ambiguous (pushes to that repo then refused by
+/// consumer commit until resolved — never silent).
+pub fn reconcile(e: &Engine) -> Result<Value, ApiError> {
+    let b = broker()?;
+    let _ = e.conn.execute("DELETE FROM git_quota_reservations WHERE expires_at < ?1", params![now_str()]);
+    let mut stmt = e.conn.prepare(
+        "SELECT id,repo_id,actor,state FROM git_push_operations WHERE state IN ('received','quarantined','validated','refs_moved','audited','ambiguous') ORDER BY created_at ASC LIMIT 200",
+    ).map_err(ApiError::from)?;
+    let ops: Vec<(String, String, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(ApiError::from)?
+        .flatten()
+        .collect();
+    drop(stmt);
+    let mut results = Vec::new();
+    for (op_id, repo_id, actor, _state) in ops {
+        let Ok(repo) = find_repo(e, &repo_id) else { continue };
+        let mut st = e.conn.prepare(
+            "SELECT ref_name,old_sha,new_sha FROM git_push_ref_updates WHERE operation_id=?1",
+        ).map_err(ApiError::from)?;
+        let updates: Vec<(String, Option<String>, Option<String>)> = st
+            .query_map(params![op_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(ApiError::from)?.flatten().collect();
+        drop(st);
+        let repo_path = b.repo_path(&repo.id)?;
+        let mut all_new = !updates.is_empty();
+        let mut all_old = true;
+        for (ref_name, old, new) in &updates {
+            let actual = b.try_text(&repo_path, &["rev-parse", "--verify", &format!("{ref_name}^{{commit}}")])
+                .unwrap_or_else(|| ZERO_SHA.to_string());
+            if Some(&actual) != new.as_ref() {
+                all_new = false;
+            }
+            let old_sha = old.clone().unwrap_or_else(|| ZERO_SHA.to_string());
+            if actual != old_sha {
+                all_old = false;
+            }
+        }
+        let quarantine = b.root.join("receive-quarantine").join(&op_id);
+        let outcome = if all_new {
+            for (ref_name, _, _) in &updates {
+                let _ = e.conn.execute(
+                    "UPDATE git_push_ref_updates SET applied=1 WHERE operation_id=?1 AND ref_name=?2",
+                    params![op_id, ref_name]);
+            }
+            op_transition(e, &op_id, "reconciled", Some("accepted"), Some("reconcile: refs at new sha"));
+            release_reservation(e, &op_id);
+            refresh_refs_cache(e, &b, &repo);
+            "reconciled"
+        } else if all_old && !quarantine.exists() {
+            op_transition(e, &op_id, "rejected", Some("failed"), Some("reconcile: nothing applied"));
+            release_reservation(e, &op_id);
+            "rejected"
+        } else {
+            op_transition(e, &op_id, "ambiguous", None, Some("reconcile: mixed/unknown ref state; operator resolution required"));
+            "ambiguous"
+        };
+        let _ = e.audit(&actor, "git.push.reconcile", &repo.slug, "success", &format!("op {op_id} -> {outcome}"));
+        results.push(json!({"operationId": op_id, "repo": repo.slug, "outcome": outcome}));
+    }
+    Ok(json!({"reconciled": results}))
+}
+
+fn repo_has_ambiguous(e: &Engine, repo_id: &str) -> bool {
+    e.conn.query_row(
+        "SELECT COUNT(*) FROM git_push_operations WHERE repo_id=?1 AND state='ambiguous'",
+        params![repo_id], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0
+}
+
+// ---------------------------------------------------------------------------
+// Consumer commit (system/admin/operator under protection rules)
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)] // S3 consumer entry point
+pub struct ConsumerCommit {
+    pub repo_ident: String,
+    pub branch: String,
+    pub message: String,
+    pub files: Vec<Value>,
+    pub consumer_kind: Option<String>,
+    pub consumer_id: Option<String>,
+    pub source_version: Option<String>,
+}
+
+/// Internal system-actor consumer commit (S3 consumers call this;
+/// still secret/size/protection-policy checked, never exempt).
+#[allow(dead_code)] // S3 consumer entry point
+pub fn consumer_commit_system(e: &Engine, req: &ConsumerCommit) -> Result<Value, ApiError> {
+    let ctx = SessionCtx {
+        id: "system:git-consumer".to_string(),
+        username: "system:git-consumer".to_string(),
+        roles: vec!["system".to_string()],
+        permissions: vec![PERM_WRITE.to_string()],
+        mfa_verified: true,
+    };
+    consumer_commit_inner(e, &ctx, ActorKind::System, "consumer", req)
+}
+
+fn consumer_commit_rpc(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    // Caller needs git:write (Operator feature branch) or git:admin.
+    let ctx = e.require_any(p, "git.consumer.commit", &[PERM_WRITE, PERM_ADMIN])?;
+    let files = p.get("files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let req = ConsumerCommit {
+        repo_ident: repo_ident(p)?,
+        branch: s(p, "branch").unwrap_or_else(|| "main".to_string()),
+        message: s(p, "message").unwrap_or_else(|| "Molecule consumer commit".to_string()),
+        files,
+        consumer_kind: s(p, "consumerKind"),
+        consumer_id: s(p, "consumerId"),
+        source_version: s(p, "sourceVersion"),
+    };
+    // A caller claiming to be a consumer does not become system:
+    // actor kind comes from live permissions only. Protected main
+    // therefore still rejects Operator even with consumer fields.
+    consumer_commit_inner(e, &ctx, actor_kind(&ctx), "consumer", &req)
+}
+
+fn consumer_commit_inner(
+    e: &Engine,
+    ctx: &SessionCtx,
+    actor: ActorKind,
+    transport: &str,
+    req: &ConsumerCommit,
+) -> Result<Value, ApiError> {
+    let repo = find_repo(e, &req.repo_ident)?;
+    check_writable(e, &repo)?;
+    if repo_has_ambiguous(e, &repo.id) {
+        return Err(ApiError::conflict(
+            "repository has an ambiguous push operation; resolve it before pushing (git.push_operations.list)",
+        ));
+    }
+    if !valid_ref_name(&req.branch) || req.branch.starts_with("refs/") {
+        return Err(ApiError::validation("branch invalid"));
+    }
+    if req.message.trim().is_empty() || req.message.len() > 4096 {
+        return Err(ApiError::validation("message required (max 4096 chars)"));
+    }
+    crate::secret_scan::scan_text(&req.message)
+        .map_err(|_| ApiError::validation("commit message refused: suspected secret content"))?;
+    if req.files.is_empty() || req.files.len() > CAP_FILES_PER_PUSH {
+        return Err(ApiError::validation(format!("files must be 1..={CAP_FILES_PER_PUSH}")));
+    }
+    // Validate + policy-scan every file BEFORE any object is written.
+    struct FileOp { path: String, content: Vec<u8>, delete: bool, executable: bool }
+    let mut ops: Vec<FileOp> = Vec::new();
+    let mut total_bytes: i64 = 0;
+    for f in &req.files {
+        let path = f.get("path").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        if !valid_path(&path) {
+            return Err(ApiError::validation(format!("file path invalid: {path}")));
+        }
+        if path == ".gitmodules" || path.ends_with("/.gitmodules") {
+            return Err(ApiError::validation("submodules are rejected (.gitmodules)"));
+        }
+        let delete = f.get("delete").and_then(|v| v.as_bool()).unwrap_or(false);
+        let content: Vec<u8> = if delete {
+            Vec::new()
+        } else if let Some(b64) = f.get("contentBase64").and_then(|v| v.as_str()) {
+            data_encoding::BASE64.decode(b64.as_bytes())
+                .map_err(|_| ApiError::validation(format!("contentBase64 invalid for {path}")))?
+        } else {
+            f.get("content").and_then(|v| v.as_str()).unwrap_or_default().as_bytes().to_vec()
+        };
+        if content.len() > CAP_BLOB_BYTES {
+            return Err(ApiError::validation(format!("blob {path} exceeds 25 MiB cap (rejected-size)")));
+        }
+        if is_lfs_pointer(&content) {
+            return Err(ApiError::validation(format!("LFS pointers are rejected: {path}")));
+        }
+        if !delete {
+            // Secret-scan reject, no consumer exemption. Rule/path
+            // only in the error, never the secret itself.
+            if let Ok(text) = std::str::from_utf8(&content) {
+                if crate::secret_scan::value_looks_secret(text) {
+                    // Record the rejected operation (auditable).
+                    record_rejected(e, ctx, &repo, transport, "rejected-secret",
+                        &format!("secret scan hit in {path}"));
+                    if let (Some(kind), Some(cid)) = (&req.consumer_kind, &req.consumer_id) {
+                        upsert_pin(e, kind, cid, &repo, "", req.source_version.as_deref(), "degraded");
+                        emit(e, ctx, "git.consumer.degraded", &repo,
+                            json!({"consumerKind": kind, "consumerId": cid, "reason": "rejected-secret"}));
+                    }
+                    return Err(ApiError::validation(format!(
+                        "secret scan rejected commit: suspected secret in {path} (rejected-secret)"
+                    )));
+                }
+            }
+        }
+        total_bytes += content.len() as i64;
+        ops.push(FileOp {
+            path, content, delete,
+            executable: f.get("executable").and_then(|v| v.as_bool()).unwrap_or(false),
+        });
+    }
+    // Protection before reservation/objects.
+    let rules = protections(e, &repo.id);
+    if let Err(reason) = check_protection(&rules, &req.branch, actor, false, false) {
+        record_rejected(e, ctx, &repo, transport, "rejected-protected", &reason);
+        return Err(ApiError::denied(reason));
+    }
+
+    let b = broker()?;
+    let repo_path = b.repo_path(&repo.id)?;
+    if !repo_path.exists() {
+        return Err(ApiError::validation("repository not found"));
+    }
+    let op_id = crypto::new_uuid();
+    let _lock = acquire_lock(&b, &repo.id, &op_id)?;
+    let now = now_str();
+    let deadline = (chrono::Utc::now() + chrono::Duration::seconds(PUSH_TIMEOUT_SECS as i64))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    e.conn.execute(
+        "INSERT INTO git_push_operations(id,repo_id,actor,transport,state,reserved_bytes,pack_bytes,created_at,updated_at,deadline_at) VALUES (?1,?2,?3,?4,'received',?5,?5,?6,?6,?7)",
+        params![op_id, repo.id, ctx.username, transport, total_bytes, now, deadline],
+    ).map_err(ApiError::from)?;
+    if let Err(err) = reserve_quota(e, &op_id, &repo, total_bytes) {
+        op_transition(e, &op_id, "rejected", Some("rejected-quota"), Some(&err.message));
+        emit(e, ctx, "git.push.rejected", &repo, json!({"operationId": op_id, "result": "rejected-quota"}));
+        return Err(err);
+    }
+    op_transition(e, &op_id, "quarantined", None, None);
+
+    let ref_name = format!("refs/heads/{}", req.branch);
+    let old_sha = b.try_text(&repo_path, &["rev-parse", "--verify", &format!("{ref_name}^{{commit}}")])
+        .filter(|x| valid_full_sha(x));
+    // Parent: branch head, else default-branch head (feature branch
+    // from main), else none (first commit).
+    let parent = old_sha.clone().or_else(|| head_sha(&b, &repo));
+
+    let result = (|| -> Result<String, ApiError> {
+        let scratch = b.root.join("tmp").join(&op_id);
+        std::fs::create_dir_all(&scratch).map_err(ApiError::from)?;
+        let index = scratch.join("index");
+        let index_str = index.to_string_lossy().to_string();
+        let env: [(&str, &str); 1] = [("GIT_INDEX_FILE", &index_str)];
+        let run_idx = |args: &[&str], stdin: Option<&[u8]>| -> Result<Vec<u8>, ApiError> {
+            let (ok, out) = b.run(Some(&repo_path), args, stdin, &env, 120, 4 * 1024 * 1024)?;
+            if ok { Ok(out) } else { Err(ApiError::validation("git plumbing failed")) }
+        };
+        if let Some(parent_sha) = &parent {
+            run_idx(&["read-tree", parent_sha], None)?;
+        } else {
+            run_idx(&["read-tree", "--empty"], None)?;
+        }
+        for op in &ops {
+            if op.delete {
+                run_idx(&["update-index", "--force-remove", "--", &op.path], None)?;
+            } else {
+                let sha = String::from_utf8_lossy(&run_idx(&["hash-object", "-w", "--stdin"], Some(&op.content))?)
+                    .trim().to_string();
+                if !valid_full_sha(&sha) {
+                    return Err(ApiError::unknown("hash-object failed"));
+                }
+                let mode = if op.executable { "100755" } else { "100644" };
+                let cacheinfo = format!("{mode},{sha},{}", op.path);
+                run_idx(&["update-index", "--add", "--cacheinfo", &cacheinfo], None)?;
+            }
+        }
+        let tree = String::from_utf8_lossy(&run_idx(&["write-tree"], None)?).trim().to_string();
+        if !valid_full_sha(&tree) {
+            return Err(ApiError::unknown("write-tree failed"));
+        }
+        // No-change: tree equals parent tree -> pin/return parent.
+        if let Some(parent_sha) = &parent {
+            if let Some(parent_tree) = b.try_text(&repo_path, &["rev-parse", &format!("{parent_sha}^{{tree}}")]) {
+                if parent_tree == tree && old_sha.is_some() {
+                    let _ = std::fs::remove_dir_all(&scratch);
+                    return Ok(parent_sha.clone());
+                }
+            }
+        }
+        op_transition(e, &op_id, "validated", None, None);
+        let mut commit_args: Vec<&str> = vec!["commit-tree", &tree];
+        if let Some(parent_sha) = &parent {
+            commit_args.push("-p");
+            commit_args.push(parent_sha);
+        }
+        commit_args.push("-m");
+        commit_args.push(&req.message);
+        let author_env = [
+            ("GIT_AUTHOR_NAME", ctx.username.as_str()),
+            ("GIT_COMMITTER_NAME", ctx.username.as_str()),
+        ];
+        let (ok, out) = b.run(Some(&repo_path), &commit_args, None, &author_env, 60, 65536)?;
+        if !ok {
+            return Err(ApiError::unknown("commit-tree failed"));
+        }
+        let new_sha = String::from_utf8_lossy(&out).trim().to_string();
+        if !valid_full_sha(&new_sha) {
+            return Err(ApiError::unknown("commit-tree failed"));
+        }
+        // Record ref update BEFORE refs move.
+        let _ = e.conn.execute(
+            "INSERT OR REPLACE INTO git_push_ref_updates(operation_id,ref_name,old_sha,new_sha,forced,applied) VALUES (?1,?2,?3,?4,0,0)",
+            params![op_id, ref_name, old_sha.clone().unwrap_or_else(|| ZERO_SHA.to_string()), new_sha],
+        );
+        // CAS update-ref: old value must still match.
+        let old_arg = old_sha.clone().unwrap_or_else(|| ZERO_SHA.to_string());
+        let (ok, _) = b.run(Some(&repo_path), &["update-ref", &ref_name, &new_sha, &old_arg], None, &[], 60, 65536)?;
+        if !ok {
+            op_transition(e, &op_id, "ambiguous", None, Some("update-ref CAS failed"));
+            emit(e, ctx, "git.push.ambiguous", &repo, json!({"operationId": op_id}));
+            return Err(ApiError::conflict("branch moved concurrently; operation marked ambiguous for reconcile"));
+        }
+        let _ = e.conn.execute(
+            "UPDATE git_push_ref_updates SET applied=1 WHERE operation_id=?1 AND ref_name=?2",
+            params![op_id, ref_name]);
+        op_transition(e, &op_id, "refs_moved", None, None);
+        let _ = std::fs::remove_dir_all(&scratch);
+        Ok(new_sha)
+    })();
+
+    match result {
+        Ok(new_sha) => {
+            refresh_refs_cache(e, &b, &repo);
+            let size = dir_size(&repo_path);
+            let _ = e.conn.execute(
+                "UPDATE git_repos SET size_bytes=?1,updated_at=?2 WHERE id=?3",
+                params![size, now_str(), repo.id]);
+            op_transition(e, &op_id, "audited", Some("accepted"), None);
+            let _ = e.audit(&ctx.username, "git.consumer.commit", &repo.slug, "success",
+                &format!("op {op_id} {} -> {}", req.branch, &new_sha[..12.min(new_sha.len())]));
+            emit(e, ctx, "git.push.completed", &repo, json!({
+                "operationId": op_id, "ref": ref_name, "newSha": new_sha,
+                "oldSha": old_sha.clone().unwrap_or_else(|| ZERO_SHA.to_string()),
+            }));
+            if let (Some(kind), Some(cid)) = (&req.consumer_kind, &req.consumer_id) {
+                upsert_pin(e, kind, cid, &repo, &new_sha, req.source_version.as_deref(), "mirrored");
+                emit(e, ctx, "git.consumer.mirrored", &repo, json!({
+                    "consumerKind": kind, "consumerId": cid, "pinnedCommit": new_sha,
+                }));
+            }
+            release_reservation(e, &op_id);
+            op_transition(e, &op_id, "completed", Some("accepted"), None);
+            Ok(json!({
+                "operationId": op_id, "repo": repo.slug, "branch": req.branch,
+                "commit": new_sha, "sha": new_sha, "state": "completed", "result": "accepted",
+            }))
+        }
+        Err(err) => {
+            // Ambiguous stays ambiguous for reconcile; other failures
+            // are terminal rejected/failed with reservation released.
+            let state: String = e.conn.query_row(
+                "SELECT state FROM git_push_operations WHERE id=?1", params![op_id], |r| r.get(0))
+                .unwrap_or_default();
+            if state != "ambiguous" {
+                op_transition(e, &op_id, "rejected", Some("failed"), Some(&err.message));
+                release_reservation(e, &op_id);
+                emit(e, ctx, "git.push.rejected", &repo, json!({"operationId": op_id, "result": "failed"}));
+            }
+            Err(err)
+        }
+    }
+}
+
+fn record_rejected(e: &Engine, ctx: &SessionCtx, repo: &Repo, transport: &str, result: &str, reason: &str) {
+    let op_id = crypto::new_uuid();
+    let now = now_str();
+    let _ = e.conn.execute(
+        "INSERT INTO git_push_operations(id,repo_id,actor,transport,state,result,reason,created_at,updated_at) VALUES (?1,?2,?3,?4,'rejected',?5,?6,?7,?7)",
+        params![op_id, repo.id, ctx.username, transport, result, reason, now],
+    );
+    emit(e, ctx, "git.push.rejected", repo, json!({"operationId": op_id, "result": result}));
+    let _ = e.audit(&ctx.username, "git.push.rejected", &repo.slug, "denied", reason);
+}
+
+fn upsert_pin(e: &Engine, kind: &str, cid: &str, repo: &Repo, commit: &str, source_version: Option<&str>, state: &str) {
+    // Degraded keeps any previous pin (never overwrites with empty).
+    if state == "degraded" {
+        let existing: Option<String> = e.conn.query_row(
+            "SELECT pinned_commit FROM git_consumer_pins WHERE consumer_kind=?1 AND consumer_id=?2",
+            params![kind, cid], |r| r.get(0)).optional().ok().flatten();
+        if let Some(prev) = existing {
+            let _ = e.conn.execute(
+                "UPDATE git_consumer_pins SET state='degraded',updated_at=?1 WHERE consumer_kind=?2 AND consumer_id=?3",
+                params![now_str(), kind, cid]);
+            let _ = prev;
+            return;
+        }
+    }
+    let _ = e.conn.execute(
+        "INSERT INTO git_consumer_pins(consumer_kind,consumer_id,repo_id,pinned_commit,source_version,state,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(consumer_kind,consumer_id) DO UPDATE SET repo_id=?3,pinned_commit=?4,source_version=?5,state=?6,updated_at=?7",
+        params![kind, cid, repo.id, commit, source_version, state, now_str()],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Backup foundation: bundle-per-repo under lock + manifest + journal
+// ---------------------------------------------------------------------------
+
+fn backup_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = e.require_session(p, "git.backup.create", Some(PERM_ADMIN))?;
+    let b = broker()?;
+    let repos: Vec<Repo> = match s(p, "repoId").or_else(|| s(p, "slug")) {
+        Some(ident) => vec![find_repo(e, &ident)?],
+        None => {
+            let mut stmt = e.conn.prepare(&format!(
+                "SELECT {REPO_COLS} FROM git_repos WHERE state != 'quarantined' ORDER BY slug"))
+                .map_err(ApiError::from)?;
+            let rows = stmt.query_map([], repo_from_row).map_err(ApiError::from)?;
+            rows.flatten().collect()
+        }
+    };
+    let journal_id = crypto::new_uuid();
+    let now = now_str();
+    e.conn.execute(
+        "INSERT INTO git_backup_journal(id,kind,state,created_at,updated_at) VALUES (?1,'backup','started',?2,?2)",
+        params![journal_id, now],
+    ).map_err(ApiError::from)?;
+    let set_dir = b.root.join("bundles").join(&journal_id);
+    let outcome = (|| -> Result<Value, ApiError> {
+        std::fs::create_dir_all(&set_dir).map_err(ApiError::from)?;
+        let _ = std::fs::set_permissions(&set_dir, std::fs::Permissions::from_mode(0o700));
+        let mut manifest_repos = Vec::new();
+        for repo in &repos {
+            let _lock = acquire_lock(&b, &repo.id, &journal_id)?;
+            let repo_path = b.repo_path(&repo.id)?;
+            let refs = refresh_refs_cache(e, &b, repo);
+            let ref_map: serde_json::Map<String, Value> = refs.iter()
+                .map(|(n, sha)| (n.clone(), json!(sha))).collect();
+            if refs.is_empty() {
+                manifest_repos.push(json!({
+                    "repoId": repo.id, "slug": repo.slug, "state": repo.state,
+                    "bundle": Value::Null, "empty": true, "refs": ref_map,
+                }));
+                continue;
+            }
+            // fsck before bundling; a corrupt repo fails the backup.
+            let (fsck_ok, _) = b.run(Some(&repo_path), &["fsck", "--full"], None, &[], 300, 1024 * 1024)?;
+            if !fsck_ok {
+                return Err(ApiError::validation(format!("fsck failed for repository {}", repo.slug)));
+            }
+            let bundle_name = format!("{}.bundle", repo.id);
+            let bundle_path = set_dir.join(&bundle_name);
+            let bundle_str = bundle_path.to_string_lossy().to_string();
+            let (ok, _) = b.run(Some(&repo_path), &["bundle", "create", &bundle_str, "--all"], None, &[], 300, 1024 * 1024)?;
+            if !ok {
+                return Err(ApiError::unknown(format!("bundle create failed for {}", repo.slug)));
+            }
+            let (verify_ok, _) = b.run(Some(&repo_path), &["bundle", "verify", &bundle_str], None, &[], 300, 1024 * 1024)?;
+            if !verify_ok {
+                return Err(ApiError::validation(format!("bundle verify failed for {}", repo.slug)));
+            }
+            let sha = sha256_file(&bundle_path)?;
+            let size = std::fs::metadata(&bundle_path).map(|m| m.len() as i64).unwrap_or(0);
+            let protection: Vec<Value> = protections(e, &repo.id).iter().map(|r| json!({
+                "pattern": r.pattern, "allowDirectPush": r.allow_direct_push,
+                "allowForce": r.allow_force, "allowDelete": r.allow_delete,
+            })).collect();
+            let mut pins = Vec::new();
+            if let Ok(mut stmt) = e.conn.prepare(
+                "SELECT consumer_kind,consumer_id,pinned_commit,source_version,state FROM git_consumer_pins WHERE repo_id=?1") {
+                if let Ok(rows) = stmt.query_map(params![repo.id], |r| {
+                    Ok(json!({"consumerKind": r.get::<_, String>(0)?, "consumerId": r.get::<_, String>(1)?,
+                        "pinnedCommit": r.get::<_, String>(2)?, "sourceVersion": r.get::<_, Option<String>>(3)?,
+                        "state": r.get::<_, String>(4)?}))
+                }) {
+                    pins = rows.flatten().collect();
+                }
+            }
+            manifest_repos.push(json!({
+                "repoId": repo.id, "slug": repo.slug, "state": repo.state,
+                "defaultBranch": repo.default_branch, "bundle": bundle_name,
+                "bundleSha256": sha, "sizeBytes": size, "refs": ref_map,
+                "protection": protection, "consumerPins": pins,
+            }));
+        }
+        let _ = e.conn.execute(
+            "UPDATE git_backup_journal SET state='bundled',updated_at=?1 WHERE id=?2",
+            params![now_str(), journal_id]);
+        let manifest = json!({
+            "format": "molecule-git-backup/1", "journalId": journal_id,
+            "createdAt": now, "schemaVersion": e.schema_version,
+            "repos": manifest_repos,
+        });
+        let manifest_text = serde_json::to_string_pretty(&manifest).unwrap_or_default();
+        let manifest_path = set_dir.join("manifest.json");
+        std::fs::write(&manifest_path, &manifest_text).map_err(ApiError::from)?;
+        let manifest_sha = sha256_bytes(manifest_text.as_bytes());
+        let _ = e.conn.execute(
+            "UPDATE git_backup_journal SET state='manifest_written',manifest_path=?1,manifest_sha256=?2,updated_at=?3 WHERE id=?4",
+            params![manifest_path.to_string_lossy(), manifest_sha, now_str(), journal_id]);
+        // Verify: re-hash manifest + every bundle against manifest.
+        if sha256_file(&manifest_path)? != manifest_sha {
+            return Err(ApiError::validation("manifest hash mismatch after write"));
+        }
+        for r in manifest["repos"].as_array().cloned().unwrap_or_default() {
+            if let (Some(bundle), Some(expect)) = (r["bundle"].as_str(), r["bundleSha256"].as_str()) {
+                if sha256_file(&set_dir.join(bundle))? != expect {
+                    return Err(ApiError::validation("bundle hash mismatch after write"));
+                }
+            }
+        }
+        let _ = e.conn.execute(
+            "UPDATE git_backup_journal SET state='verified',updated_at=?1 WHERE id=?2",
+            params![now_str(), journal_id]);
+        Ok(manifest)
+    })();
+    match outcome {
+        Ok(manifest) => {
+            let _ = e.conn.execute(
+                "UPDATE git_backup_journal SET state='completed',updated_at=?1 WHERE id=?2",
+                params![now_str(), journal_id]);
+            let _ = e.audit(&ctx.username, "git.backup.create", &journal_id, "success",
+                &format!("{} repo(s)", repos.len()));
+            Ok(json!({
+                "journalId": journal_id, "state": "completed",
+                "manifestSha256": sha256_bytes(serde_json::to_string_pretty(&manifest).unwrap_or_default().as_bytes()),
+                "repos": manifest["repos"],
+            }))
+        }
+        Err(err) => {
+            let _ = e.conn.execute(
+                "UPDATE git_backup_journal SET state='failed',detail=?1,updated_at=?2 WHERE id=?3",
+                params![err.message, now_str(), journal_id]);
+            Err(err)
+        }
+    }
+}
+
+fn backup_list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    e.require_session(p, "git.backup.list", Some(PERM_ADMIN))?;
+    let limit = p.get("limit").and_then(|v| v.as_i64()).unwrap_or(50).clamp(1, 200);
+    let mut stmt = e.conn.prepare(
+        "SELECT id,kind,state,manifest_sha256,detail,created_at,updated_at FROM git_backup_journal ORDER BY created_at DESC LIMIT ?1",
+    ).map_err(ApiError::from)?;
+    let rows = stmt.query_map(params![limit], |r| {
+        Ok(json!({"id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?,
+            "state": r.get::<_, String>(2)?, "manifestSha256": r.get::<_, Option<String>>(3)?,
+            "detail": r.get::<_, Option<String>>(4)?, "createdAt": r.get::<_, String>(5)?,
+            "updatedAt": r.get::<_, String>(6)?}))
+    }).map_err(ApiError::from)?;
+    let mut items = Vec::new();
+    for r in rows {
+        items.push(r.map_err(ApiError::from)?);
+    }
+    Ok(json!({"items": items}))
+}
+
+// ---------------------------------------------------------------------------
+// Search names-only projection (§9): slug/display/description/ref names.
+// Never file contents, commit messages or diffs. Consumed by search.rs.
+// ---------------------------------------------------------------------------
+
+pub fn search_names(conn: &rusqlite::Connection, repo_id: &str) -> Option<(String, String, String, String, String)> {
+    // (slug, display_name, description, state, ref-names-joined)
+    let row: Option<(String, String, Option<String>, String)> = conn.query_row(
+        "SELECT slug,display_name,description,state FROM git_repos WHERE id=?1 AND state != 'quarantined'",
+        params![repo_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).optional().ok().flatten();
+    let (slug, display, desc, state) = row?;
+    let mut names = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT ref_name FROM git_refs_cache WHERE repo_id=?1 ORDER BY ref_name") {
+        if let Ok(rows) = stmt.query_map(params![repo_id], |r| r.get::<_, String>(0)) {
+            for n in rows.flatten() {
+                names.push(n.trim_start_matches("refs/heads/").trim_start_matches("refs/tags/").to_string());
+            }
+        }
+    }
+    Some((slug, display, desc.unwrap_or_default(), state, names.join(" ")))
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> {
+    match method {
+        "git.repo.list" => repo_list(e, p),
+        "git.repo.get" => repo_get(e, p),
+        "git.repo.create" => repo_create(e, p),
+        "git.repo.update" => repo_update(e, p),
+        "git.repo.archive" => repo_archive(e, p, true),
+        "git.repo.unarchive" => repo_archive(e, p, false),
+        "git.repo.delete" => repo_delete(e, p),
+        "git.tree.list" => tree_list(e, p),
+        "git.file.get" => file_get(e, p),
+        "git.commit.list" => commit_list(e, p),
+        "git.commit.get" => commit_get(e, p),
+        "git.diff.get" => diff_get(e, p),
+        "git.ref.list" => ref_list(e, p),
+        "git.protection.list" => protection_list(e, p),
+        "git.protection.set" => protection_set(e, p),
+        "git.push_operations.list" => push_operations_list(e, p),
+        "git.clone_info" => clone_info(e, p),
+        "git.consumer.commit" => consumer_commit_rpc(e, p),
+        "git.backup.create" => backup_create(e, p),
+        "git.backup.list" => backup_list(e, p),
+        "git.reconcile" => {
+            e.require_session(p, method, Some(PERM_ADMIN))?;
+            reconcile(e)
+        }
+        _ => Err(ApiError::validation("unknown git method")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn slug_ref_path_validation() {
+        assert!(valid_slug("workflows"));
+        assert!(valid_slug("a1"));
+        assert!(!valid_slug("a"));
+        assert!(!valid_slug("-bad"));
+        assert!(!valid_slug("Bad"));
+        assert!(!valid_slug("a..b"));
+        assert!(!valid_slug("x.git"));
+        assert!(valid_ref_name("feature/x-1"));
+        assert!(!valid_ref_name("../etc"));
+        assert!(!valid_ref_name("a.lock"));
+        assert!(!valid_ref_name("-x"));
+        assert!(valid_path("a/b.txt"));
+        assert!(!valid_path("../x"));
+        assert!(!valid_path("/abs"));
+        assert!(!valid_path("a\\b"));
+        assert!(valid_full_sha("0123456789abcdef0123456789abcdef01234567"));
+        assert!(!valid_full_sha("main"));
+    }
+    #[test]
+    fn protection_operator_main_rejected() {
+        let rules = vec![Protection { pattern: "main".into(), allow_direct_push: "admin".into(), allow_force: false, allow_delete: false }];
+        assert!(check_protection(&rules, "main", ActorKind::Operator, false, false).is_err());
+        assert!(check_protection(&rules, "main", ActorKind::Admin, false, false).is_ok());
+        assert!(check_protection(&rules, "main", ActorKind::System, false, false).is_ok());
+        assert!(check_protection(&rules, "feature/x", ActorKind::Operator, false, false).is_ok());
+        assert!(check_protection(&rules, "main", ActorKind::Admin, true, false).is_err());
+        assert!(check_protection(&rules, "main", ActorKind::Admin, false, true).is_err());
+        let none = vec![Protection { pattern: "release/*".into(), allow_direct_push: "none".into(), allow_force: false, allow_delete: false }];
+        assert!(check_protection(&none, "release/1.0", ActorKind::Admin, false, false).is_err());
+        assert!(check_protection(&none, "release/1.0", ActorKind::System, false, false).is_ok());
+    }
+    #[test]
+    fn quota_arithmetic() {
+        assert!(!quota_exceeded(100, 100, 100, 300));
+        assert!(quota_exceeded(100, 100, 101, 300));
+        assert!(quota_exceeded(i64::MAX - 1, 10, 10, i64::MAX));
+    }
+    #[test]
+    fn caps_defaults() {
+        assert_eq!(CAP_REPO_BYTES, 1024 * 1024 * 1024);
+        assert_eq!(CAP_TOTAL_BYTES, 10 * 1024 * 1024 * 1024);
+        assert_eq!(CAP_BLOB_BYTES, 25 * 1024 * 1024);
+        assert_eq!(CAP_PUSH_BYTES, 100 * 1024 * 1024);
+        assert!(is_lfs_pointer(b"version https://git-lfs.github.com/spec/v1\noid sha256:x"));
+    }
+}

@@ -152,6 +152,6 @@ fn assurance_intent_checks_e2e(){
  assert_eq!(exp["format"],"molecule-assurance/1");
  // catalogue check.run
  let cat=rpc.ok("workflow.catalog.get",json!({"sessionId":admin}));
- assert_eq!(cat["catalogueVersion"],7);
+ assert_eq!(cat["catalogueVersion"],8);
  assert!(cat["actions"].as_array().unwrap().iter().any(|a|a["type"]=="check.run"));
 }

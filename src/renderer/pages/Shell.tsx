@@ -85,6 +85,7 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/app/studio/approvals", label: "Approvals", icon: "checkCircle", permission: "workflow:read" },
       { path: "/app/studio/runs", label: "Runs", icon: "play", permission: "workflow:read" },
       { path: "/app/scripts", label: "Scripts", icon: "bolt", permission: "qapp:read" },
+      { path: "/app/git", label: "Git", icon: "branch", permission: "git:read" },
     ],
   },
   {
@@ -179,6 +180,10 @@ function titleForRoute(rawRoute: string): string {
   if (route.startsWith("/app/changes/") && route !== "/app/changes/calendar") {
     return `Change ${decodeURIComponent(route.slice("/app/changes/".length))}`;
   }
+  // Git repo detail: /app/git/<slug>
+  if (route.startsWith("/app/git/")) {
+    return `Git · ${decodeURIComponent(route.slice("/app/git/".length))}`;
+  }
   // Unknown shell route: the page shows the not-found state, so the
   // topbar must say so instead of the generic product name.
   if (route.startsWith("/app/")) return "Page not found";
@@ -214,7 +219,7 @@ export function patternForRoute(rawRoute: string): PagePattern {
   if (route === "/app/studio" || route.startsWith("/app/studio/")) return "studio";
   if (/^\/app\/(overview|tacacs|radius|health|sla|intelligence)$/.test(route)) return "dashboard";
   if (/^\/app\/(incidents|problems|requests|catalog|cmdb|knowledge|changes)\/.+/.test(route) && route !== "/app/changes/calendar") return "split";
-  if (/^\/app\/(search|checks|relay|events|outbox)(\/|$)/.test(route)) return "split";
+  if (/^\/app\/(search|checks|relay|events|outbox|git)(\/|$)/.test(route)) return "split";
   if (/^\/app\/(auth-policies|tacacs-config|radius-config|server-groups|aaa-policies|mfa|settings|custom-fields|integrations|eca-rules|change-templates|secrets|vault)$/.test(route)) return "config";
   return "table-drawer";
 }

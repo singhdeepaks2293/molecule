@@ -163,6 +163,8 @@ pub const WORKFLOW_PERMISSIONS: &[&str] = &[
     // publish, deprecate, or apply a Qapp (NEVER list below).
     "qapp:run",
     "assurance:run",
+    // Git #78: pinned read only; never git write/create/delete.
+    "git:read",
 ];
 
 /// Default step lease: a step that holds its lease longer than this
@@ -285,6 +287,8 @@ pub const SUPPORTED_ACTION_TYPES: &[&str] = &[
     "qapp.run",
     // #82 assurance: intent check gate pre/post.
     "check.run",
+    // #78 git: pinned-commit read only.
+    "git.read",
 ];
 
 /// Verify-loop check-run step action types (D-V3/U4).
@@ -307,6 +311,9 @@ pub const CHECKS_POLL_DEFAULT_SECS: i64 = 30;
 /// the save-time check). A denied attempt is audited with the rule
 /// named (`workflow.never-list`).
 pub const NEVER_ACTION_TYPES: &[&str] = &[
+    "git.write",
+    "git.repo.create",
+    "git.repo.delete",
     "itsm.change.approve",
     "itsm.change.decideApproval",
     "itsm.approval.decide",
@@ -1250,6 +1257,32 @@ fn validate_step(
             Some(Value::Number(n)) if n.as_i64().is_some_and(|v| v >= 1) => {}
             Some(Value::String(v)) if is_param_reference(v) => {}
             _ => return Err(ApiError::validation(format!("Workflow step '{key}' (check.run) needs pinned version"))),
+        }
+    }
+    if action_type == "git.read" {
+        if crate::qapp::contains_secret_ref(&params) {
+            return Err(ApiError::denied(format!("Workflow step '{key}' (git.read) contains $secretRef, refused")));
+        }
+        for k in params.as_object().map(|o| o.keys().collect::<Vec<_>>()).unwrap_or_default() {
+            if !matches!(k.as_str(), "repo" | "commit" | "path") {
+                return Err(ApiError::validation(format!(
+                    "Workflow step '{key}' (git.read) param '{k}' not allowed (repo/commit/path)"
+                )));
+            }
+        }
+        for k in ["repo", "path"] {
+            match params.get(k) {
+                Some(Value::String(v)) if !v.trim().is_empty() => {}
+                _ => return Err(ApiError::validation(format!(
+                    "Workflow step '{key}' (git.read) needs non-empty string '{k}'"
+                ))),
+            }
+        }
+        match params.get("commit") {
+            Some(Value::String(v)) if crate::git::valid_full_sha(v) || is_param_reference(v) => {}
+            _ => return Err(ApiError::validation(format!(
+                "Workflow step '{key}' (git.read) needs a pinned full commit sha (40 hex); floating refs refused"
+            ))),
         }
     }
     Ok(TreeNode {
@@ -3944,6 +3977,21 @@ fn execute_step_action(
                     error_code: if run["verdict"].as_str() == Some("unknown") { "CHECK_UNKNOWN".to_string() } else { "CHECK_FAILED".to_string() },
                     message: format!("intent check verdict {} (unknown blocks gate, never passes): {}", run["verdict"], run["results"]),
                     retryable: false },
+                Err(e) => failed_from_api(e),
+            }
+        }
+        "git.read" => {
+            if !workflow_can(crate::git::PERM_READ) {
+                return StepOutcome::Failed { error_code: "PERMISSION_DENIED".to_string(), message: "system:workflow does not hold git:read".to_string(), retryable: false };
+            }
+            if crate::qapp::contains_secret_ref(&params) {
+                return StepOutcome::Failed { error_code: "VALIDATION_FAILED".to_string(), message: "$secretRef refused in git.read params".to_string(), retryable: false };
+            }
+            let repo = params.get("repo").and_then(|v| v.as_str()).unwrap_or("");
+            let commit = params.get("commit").and_then(|v| v.as_str()).unwrap_or("");
+            let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            match crate::git::read_pinned(engine, repo, commit, path) {
+                Ok(v) => StepOutcome::Completed { detail: v.to_string() },
                 Err(e) => failed_from_api(e),
             }
         }
@@ -12593,10 +12641,10 @@ mod tests {
             "workflow.catalog.get",
             json!({"sessionId": "tok-alice-admin"}),
         );
-        assert_eq!(out["format"], json!("molecule-catalogue/7"));
-        assert_eq!(out["catalogueVersion"], json!(7));
-        assert_eq!(out["actions"].as_array().unwrap().len(), 20);
-        assert_eq!(out["neverList"].as_array().unwrap().len(), 26);
+        assert_eq!(out["format"], json!("molecule-catalogue/8"));
+        assert_eq!(out["catalogueVersion"], json!(8));
+        assert_eq!(out["actions"].as_array().unwrap().len(), 21);
+        assert_eq!(out["neverList"].as_array().unwrap().len(), 29);
         assert_eq!(out["expressionOperators"].as_array().unwrap().len(), 18);
         assert_eq!(
             out["relayCapabilities"],
@@ -12643,7 +12691,7 @@ mod tests {
         assert_eq!(out["format"], json!("molecule-flow/1"));
         // New canonical saves pin the current catalogue (v4 after
         // the verify loop, migration v30).
-        assert_eq!(out["catalogueVersion"], json!(7));
+        assert_eq!(out["catalogueVersion"], json!(8));
         assert_eq!(out["description"], json!("Phase 1 test definition"));
         assert_eq!(out["authoredBy"], json!("alice-admin"));
         assert_eq!(out["steps"][0]["actionVersion"], json!("1.0.0"));
@@ -15467,8 +15515,8 @@ mod tests {
         );
         // Current catalogue is v4 (verify loop); the v3 operator
         // set is carried forward unchanged.
-        assert_eq!(out["format"], json!("molecule-catalogue/7"));
-        assert_eq!(out["catalogueVersion"], json!(7));
+        assert_eq!(out["format"], json!("molecule-catalogue/8"));
+        assert_eq!(out["catalogueVersion"], json!(8));
         let ops = out["expressionOperators"].as_array().unwrap();
         assert_eq!(ops.len(), 18);
         for sym in [

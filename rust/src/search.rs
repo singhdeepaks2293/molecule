@@ -144,6 +144,8 @@ pub const RECORD_TYPES: &[&str] = &[
     "check_pack",
     "check_run",
     "textfsm_template",
+    // Git #78: names only (slug/display/description/ref names).
+    "git_repo",
 ];
 
 /// The `:read` permission that gates a record class in search, or
@@ -162,6 +164,7 @@ pub fn read_permission(record_type: &str) -> Option<&'static str> {
         // Step 17 (§11): check packs, check runs and TextFSM
         // template names are gated on checks:read.
         "check_pack" | "check_run" | "textfsm_template" => Some("checks:read"),
+        "git_repo" => Some("git:read"),
         _ => None,
     }
 }
@@ -1001,6 +1004,7 @@ pub fn build_document(
         "check_pack" => build_check_pack(conn, source_id, schema_version),
         "check_run" => build_check_run(conn, source_id, schema_version),
         "textfsm_template" => build_textfsm_template(conn, source_id, schema_version),
+        "git_repo" => build_git_repo(conn, source_id, schema_version),
         _ => Ok(None),
     }
 }
@@ -1990,6 +1994,44 @@ fn build_textfsm_template(
     .map(Some)
 }
 
+fn build_git_repo(
+    conn: &Connection,
+    source_id: &str,
+    schema_version: i64,
+) -> Result<Option<SearchDocument>, SearchIndexError> {
+    // Names only (§9): slug, display name, description, branch/tag
+    // names. Never file contents, commit messages or diffs.
+    let Some((slug, display, desc, state, ref_names)) = crate::git::search_names(conn, source_id)
+    else {
+        return Ok(None);
+    };
+    let (created_at, updated_at): (String, String) = conn
+        .query_row(
+            "SELECT COALESCE(created_at,''), COALESCE(updated_at,'') FROM git_repos WHERE id=?1",
+            params![source_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or_default();
+    finish_doc(
+        source_id.to_string(),
+        source_id,
+        "git_repo",
+        None,
+        Some(slug.clone()),
+        &display,
+        &format!("{slug} {desc} {ref_names}"),
+        Some(state),
+        None,
+        None,
+        Some("git".to_string()),
+        json!({}).to_string(),
+        created_at,
+        updated_at,
+        schema_version,
+    )
+    .map(Some)
+}
+
 // ---------------------------------------------------------------------------
 // Index writes (single writer: the indexer. Companion + FTS5 rows are
 // written in one savepoint transaction so the two can never diverge
@@ -2251,6 +2293,7 @@ fn route_event(row: &OutboxRow) -> Option<(&'static str, String)> {
         "role" => Some(("role", entity_id)),
         "secret" => Some(("secret", entity_id)),
         "aaa-client" => Some(("device", entity_id)),
+        "git_repo" => Some(("git_repo", entity_id)),
         _ => None,
     }
 }
@@ -2535,6 +2578,7 @@ fn backfill_total(conn: &Connection) -> Result<i64, SearchIndexError> {
     total += count("SELECT COUNT(*) FROM check_packs")?;
     total += count("SELECT COUNT(*) FROM check_runs")?;
     total += count("SELECT COUNT(*) FROM textfsm_templates")?;
+    total += count("SELECT COUNT(*) FROM git_repos WHERE state != 'quarantined'")?;
     Ok(total)
 }
 
@@ -2622,7 +2666,8 @@ fn backfill_union_sql() -> String {
      UNION ALL SELECT 'role', name FROM roles WHERE name NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'role') \
      UNION ALL SELECT 'check_pack', id FROM check_packs WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'check_pack') \
      UNION ALL SELECT 'check_run', id FROM check_runs WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'check_run') \
-     UNION ALL SELECT 'textfsm_template', id FROM textfsm_templates WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'textfsm_template')"
+     UNION ALL SELECT 'textfsm_template', id FROM textfsm_templates WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'textfsm_template') \
+     UNION ALL SELECT 'git_repo', id FROM git_repos WHERE state != 'quarantined' AND id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'git_repo')"
         .to_string()
 }
 
@@ -3088,6 +3133,13 @@ pub(crate) fn authoritative_ids(
             conn,
             "textfsm_template",
             "SELECT id FROM textfsm_templates ORDER BY id ASC",
+        )?;
+    }
+    if want("git_repo") {
+        push(
+            conn,
+            "git_repo",
+            "SELECT id FROM git_repos WHERE state != 'quarantined' ORDER BY id ASC",
         )?;
     }
     Ok(out)
@@ -3756,6 +3808,7 @@ fn known_fields(record_type: &str) -> &'static [&'static str] {
             "evidence_ids_json",
         ],
         "textfsm_template" => &["name", "platform", "command", "scope", "created_at", "body"],
+        "git_repo" => &["slug", "display_name", "description", "ref_names", "state", "created_at", "file_contents", "commit_messages", "diffs"],
         _ => &[],
     }
 }

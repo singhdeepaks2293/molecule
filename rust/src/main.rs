@@ -16,6 +16,7 @@ mod elasticsearch;
 mod engine;
 mod error;
 mod events;
+mod git;
 mod handlers;
 mod inventory;
 mod itsm;

@@ -112,6 +112,11 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "assurance:author",
     "assurance:run",
     "assurance:admin",
+    // Git module #78 S1: Admin all; Operator read+write (never
+    // direct-push protected main); Read-Only read; Approver none.
+    "git:read",
+    "git:write",
+    "git:admin",
 ];
 
 /// Built-in roles: (name, permissions, description).
@@ -161,6 +166,8 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "assurance:read",
             "assurance:author",
             "assurance:run",
+            "git:read",
+            "git:write",
         ],
         "Builds and requests network changes; no user/role administration, no self-approval. Writes ITSM incidents (D-01) and changes (Step 3: read/write/execute/verify, NOT approve). Step 4 decision (matrix OPEN-2 option (a) recommendation — needs user confirmation): Operator also writes problems, requests, CIs, and knowledge, and reads the catalog and SLA policies; catalog write and SLA management stay Admin-only. Step 7 decision (needs user confirmation): Operator holds `itsm.sync:manage` (configure/run sync, resolve conflicts) but NOT `integration:admin` (instance/credential administration stays Admin-only).",
     ),
@@ -185,6 +192,7 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             // ITSM Step 17 (§10): Read-Only reads checks.
             "checks:read",
             "qapp:read",
+            "git:read",
         ],
         "Read-only access to intents, audit, backups, and ITSM incidents, changes, problems, requests, CMDB, catalog, SLA policies, and knowledge (D-01; Step 4 reads added).",
     ),
