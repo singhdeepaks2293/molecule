@@ -29,8 +29,12 @@
  *    updater sidecar, then the run request {operationId} only.
  *    Returns immediately (accepted / alreadyRunning / structured
  *    unavailable); the UI polls update.status. The session token is
- *    forwarded once for the sidecar's own auth.me verification over
- *    the internal channel; it is never stored or logged here.
+ *    forwarded for the sidecar's own auth.me verification over the
+ *    internal channel (and held memory-only by the #80 continuation
+ *    backup loop until it settles); it is never persisted or
+ *    logged here. The sidecar's persisted signed continuation
+ *    authorization is what completes approval+run across the
+ *    updater self-swap if this process does not survive it.
  *  - app.operatorRecover — evidence-bound operator recovery,
  *    update:admin verified, explicit acknowledgement required.
  *  - app.updaterStatus — availability probe: auth.me-verified, then
@@ -86,6 +90,11 @@ const RPC_TIMEOUT_MS = 20_000;
 const HEALTH_TIMEOUT_MS = 5_000;
 const CONNECT_TIMEOUT_MS = 3_000;
 const SIDECAR_TIMEOUT_MS = 15_000;
+// Operator recovery runs evidence proofs incl. a 180s health poll
+// in the sidecar (#80: bootstrap-promoted applied but the proxy
+// timed out first and reported failure). Recovery calls get a
+// budget that covers the proof, never the 15s status budget.
+const SIDECAR_OPERATOR_TIMEOUT_MS = 600_000;
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 
 const UPDATER_UNAVAILABLE_REASON =
@@ -279,7 +288,7 @@ async function verifyUpdateAdmin(sessionId) {
  * sidecar is unreachable (not running / profile disabled / network
  * error / timeout) — the caller renders structured unavailable.
  */
-async function sidecarCall(method, path, payload) {
+async function sidecarCall(method, path, payload, timeoutMs = SIDECAR_TIMEOUT_MS) {
   if (!UPDATER_URL) return null;
   let res;
   try {
@@ -287,7 +296,7 @@ async function sidecarCall(method, path, payload) {
       method,
       headers: payload ? { "content-type": "application/json" } : undefined,
       body: payload ? JSON.stringify(payload) : undefined,
-      signal: AbortSignal.timeout(SIDECAR_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch {
     return null;
@@ -432,7 +441,7 @@ async function handleOperatorRecover(params) {
         ? statusRes.body.selfswap.operationId : null);
   if (stuckId) {
     const cancel = await sidecarCall("POST", "/operator/cancel-stuck",
-      { operationId: stuckId, sessionToken: sessionId });
+      { operationId: stuckId, sessionToken: sessionId }, SIDECAR_OPERATOR_TIMEOUT_MS);
     if (cancel && cancel.status < 400 && (cancel.body?.cancelled || cancel.body?.alreadyTerminal)) {
       if (!cancel.body.gatePresent) {
         return apiOk({ recovered: true, ...cancel.body });
@@ -445,15 +454,15 @@ async function handleOperatorRecover(params) {
   const gatePresent = statusRes.body.gatePresent === true || statusRes.body.gated === true;
   const payload = { acknowledge: true, sessionToken: sessionId };
   let res = gatePresent
-    ? await sidecarCall("POST", "/operator/reconcile-terminal-gate", payload)
-    : await sidecarCall("POST", "/operator/bootstrap-promoted", payload);
+    ? await sidecarCall("POST", "/operator/reconcile-terminal-gate", payload, SIDECAR_OPERATOR_TIMEOUT_MS)
+    : await sidecarCall("POST", "/operator/bootstrap-promoted", payload, SIDECAR_OPERATOR_TIMEOUT_MS);
   // Gate-absent stale duplicate prepare needs the reattestOnly
   // supersede path; retry once with it when the first refusal
   // names that state. Any other refusal stands.
   if (!gatePresent && res && res.status >= 400 &&
       /reattestOnly|stale|supersede/i.test(sidecarReason(res.body, ""))) {
     res = await sidecarCall("POST", "/operator/bootstrap-promoted",
-      { ...payload, reattestOnly: true });
+      { ...payload, reattestOnly: true }, SIDECAR_OPERATOR_TIMEOUT_MS);
   }
   if (!res) return apiOk({ recovered: false, ...unavailableData() });
   if (res.status >= 400) {
@@ -466,30 +475,214 @@ async function handleOperatorRecover(params) {
   return apiOk({ recovered: true, ...res.body });
 }
 
+// #80 continuation: the sidecar persists a signed continuation
+// authorization before replacing itself and periodically completes
+// approval+run from it, so completion no longer depends on this
+// process surviving. The loop below is only a same-process backup
+// while the web server that took the click is still alive. The
+// session token lives solely in this closure — never persisted,
+// never logged — and is dropped when the loop settles.
+const SELFSWAP_ACTIVE_PHASES = [
+  "pull", "build-updater", "intent-prepared", "helper-started",
+  "stop-old", "rename-old", "create-new", "start-new", "health",
+  "retag", "remove-old", "rollback",
+];
+const SELFSWAP_TERMINAL_FAILURE_PHASES = ["failed", "rolled-back", "operator-recovery"];
+// Matches the sidecar continuation authorization TTL (90m covers
+// pull+build+swap); the loop never outlives the authorization it
+// backs up.
+const CONTINUATION_DEADLINE_MS = 90 * 60 * 1000;
+const CONTINUATION_POLL_MS = 5_000;
+const CONTINUATION_MAX_BACKOFF_MS = 60_000;
+// After a run request is accepted, give /status this long to show
+// the operation running before treating acceptance as unverified
+// and retrying approval+run.
+const CONTINUATION_VERIFY_GRACE_MS = 30_000;
+
+function selfswapActive(swap) {
+  return swap?.active === true || SELFSWAP_ACTIVE_PHASES.includes(swap?.phase);
+}
+
+/**
+ * Is a persisted continuation authorization for this operation
+ * still pending, per sidecar /status? Accepts the explicit
+ * pending/continuation shapes and the selfswap state's
+ * continuationId/continuationExpiresAt. An explicit
+ * consumed/not-pending marker or a past expiry always wins over a
+ * stale continuationId left in the state file.
+ */
+function continuationPending(statusBody, operationId) {
+  if (!statusBody || typeof statusBody !== "object") return false;
+  const swap =
+    statusBody.selfswap && typeof statusBody.selfswap === "object"
+      ? statusBody.selfswap
+      : null;
+  if (
+    statusBody.continuationPending === false ||
+    swap?.continuationPending === false ||
+    statusBody.continuationConsumed === true ||
+    swap?.continuationConsumed === true
+  ) {
+    return false;
+  }
+  const unexpired = (expiresAt) => {
+    const expiry = Date.parse(expiresAt);
+    return !Number.isFinite(expiry) || expiry > Date.now();
+  };
+  for (const rec of [statusBody.continuation, swap?.continuation]) {
+    if (!rec || typeof rec !== "object") continue;
+    if (rec.operationId && rec.operationId !== operationId) continue;
+    const state = rec.state ?? rec.phase;
+    if (
+      rec.consumed === true ||
+      rec.pending === false ||
+      ["consumed", "completed", "complete", "expired", "failed"].includes(state)
+    ) {
+      return false;
+    }
+    if (rec.pending === true || state === "pending") {
+      return unexpired(rec.expiresAt ?? rec.continuationExpiresAt);
+    }
+    if (rec.authorizationId || rec.continuationId) {
+      return unexpired(rec.expiresAt ?? rec.continuationExpiresAt);
+    }
+  }
+  if (statusBody.continuationPending === true || swap?.continuationPending === true) {
+    return unexpired(swap?.continuationExpiresAt);
+  }
+  if (
+    swap?.operationId === operationId &&
+    typeof swap.continuationId === "string" &&
+    swap.continuationId
+  ) {
+    return unexpired(swap.continuationExpiresAt);
+  }
+  return false;
+}
+
 const selfSwapContinuations = new Map();
 function continueAfterSelfSwap({ operationId, candidateCommit, sessionId }) {
   if (selfSwapContinuations.has(operationId)) return;
   const task = (async () => {
-    const deadline = Date.now() + 45 * 60 * 1000;
-    while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 5000));
-      const st = await sidecarCall("GET", "/status");
-      const swap = st?.body?.selfswap;
-      if (!swap || swap.operationId !== operationId) continue;
-      if (swap.active) continue;
-      if (swap.phase !== "complete" && swap.phase !== "skipped") {
-        // Terminal-fail the operation so it cannot stick verifying.
-        await sidecarCall("POST", "/operator/cancel-stuck",
-          { operationId, sessionToken: sessionId }).catch(() => {});
-        return;
+    // Memory-only; cleared on settle. Never persisted or logged.
+    let sessionToken = sessionId;
+    try {
+      const deadline = Date.now() + CONTINUATION_DEADLINE_MS;
+      let failures = 0;
+      let nextAttemptAt = 0;
+      let cancelFailures = 0;
+      let nextCancelAt = 0;
+      // A witnessed approval is reused for /run retries until it
+      // nears expiry; only then (or when /run says it is gone) is
+      // a fresh one witnessed.
+      let approvalReadyUntil = 0;
+      const backoff = (count) =>
+        Math.min(CONTINUATION_MAX_BACKOFF_MS, CONTINUATION_POLL_MS * 2 ** Math.min(count - 1, 4));
+      while (Date.now() < deadline) {
+        await new Promise((r) =>
+          setTimeout(r, Math.min(CONTINUATION_POLL_MS, Math.max(0, deadline - Date.now()))),
+        );
+        if (Date.now() >= deadline) break;
+        const st = await sidecarCall("GET", "/status");
+        // Unreachable / erroring sidecar is expected mid-swap:
+        // transient, keep polling until the deadline.
+        if (!st || st.status >= 400 || !st.body || typeof st.body !== "object") continue;
+        // Verified running (by this loop or by the sidecar's own
+        // persisted-continuation completion): done. lastResult
+        // covers a run that finished between polls.
+        if (st.body.runningOperationId === operationId) return;
+        if (st.body.lastResult?.operationId === operationId) return;
+        const swap = st.body.selfswap;
+        if (!swap || swap.operationId !== operationId) continue;
+        if (SELFSWAP_TERMINAL_FAILURE_PHASES.includes(swap.phase)) {
+          // Terminal swap failure: cancel-stuck so the operation
+          // cannot stick verifying, retrying transient failures
+          // (sidecar restarting, another run finishing) with
+          // backoff until it lands or the deadline passes. The
+          // sidecar also terminalizes this itself; this is backup.
+          if (Date.now() < nextCancelAt) continue;
+          const cancel = await sidecarCall("POST", "/operator/cancel-stuck", {
+            operationId,
+            sessionToken,
+          });
+          if (
+            cancel &&
+            cancel.status < 400 &&
+            (cancel.body?.cancelled || cancel.body?.alreadyTerminal)
+          ) {
+            return;
+          }
+          cancelFailures += 1;
+          nextCancelAt = Date.now() + backoff(cancelFailures);
+          continue;
+        }
+        if (selfswapActive(swap)) continue;
+        if (swap.phase !== "complete" && swap.phase !== "skipped") continue;
+        // Another operation is executing; approval/run for this
+        // one would only conflict. Wait for it to clear.
+        if (st.body.runningOperationId) continue;
+        if (Date.now() < nextAttemptAt) continue;
+        if (Date.now() >= approvalReadyUntil) {
+          const approvalRes = await sidecarCall("POST", "/approval", {
+            operationId,
+            candidateCommit,
+            sessionToken,
+          });
+          if (!approvalRes || approvalRes.status >= 400) {
+            // Transient or not, never give up on one refusal: the
+            // sidecar may still complete from its persisted
+            // authorization, which the next /status poll verifies.
+            failures += 1;
+            nextAttemptAt = Date.now() + backoff(failures);
+            continue;
+          }
+          const expiresAt = Date.parse(
+            approvalRes.body?.approval?.expiresAt ?? approvalRes.body?.expiresAt,
+          );
+          approvalReadyUntil = Number.isFinite(expiresAt)
+            ? expiresAt - 60_000
+            : Date.now() + 25 * 60 * 1000;
+        }
+        const runRes = await sidecarCall("POST", "/run", { operationId });
+        const runAccepted =
+          runRes &&
+          runRes.status < 400 &&
+          runRes.body?.accepted !== false;
+        const runAlreadyOurs =
+          runRes?.body?.runningOperationId === operationId ||
+          (runRes?.body?.alreadyRunning === true &&
+            runRes?.body?.operationId === operationId);
+        if (runAccepted || runAlreadyOurs) {
+          // Acceptance alone is not proof: keep polling /status
+          // until runningOperationId (or lastResult) verifies it.
+          // If that never appears within the grace window, retry
+          // approval+run — the consumed approval must be
+          // re-witnessed first.
+          failures = 0;
+          approvalReadyUntil = 0;
+          nextAttemptAt = Date.now() + CONTINUATION_VERIFY_GRACE_MS;
+          continue;
+        }
+        // /run failed (unreachable, 5xx, conflict, refused): if it
+        // says the approval is gone, re-witness next attempt;
+        // otherwise retry /run against the same approval.
+        if (
+          runRes &&
+          /approval[^.]*\b(expired|consumed|invalid|missing|not found)\b/i.test(
+            sidecarReason(runRes.body, ""),
+          )
+        ) {
+          approvalReadyUntil = 0;
+        }
+        failures += 1;
+        nextAttemptAt = Date.now() + backoff(failures);
       }
-      const approvalRes = await sidecarCall("POST", "/approval", {
-        operationId, candidateCommit, sessionToken: sessionId });
-      if (!approvalRes || approvalRes.status >= 400) return;
-      await sidecarCall("POST", "/run", { operationId });
-      return;
+    } finally {
+      sessionToken = "";
     }
-  })().catch(() => {}).finally(() => selfSwapContinuations.delete(operationId));
+  })()
+    .catch(() => {})
+    .finally(() => selfSwapContinuations.delete(operationId));
   selfSwapContinuations.set(operationId, task);
 }
 
@@ -589,21 +782,66 @@ async function handleUpdateRun(params) {
     });
   }
 
+  // #80 retry idempotence: this operation's self-swap is already
+  // active, or finished (complete/skipped) with the sidecar's
+  // persisted continuation authorization still pending, and no run
+  // is executing yet. The sidecar completes approval+run itself
+  // from that authorization, so accept as already-running with the
+  // selfswap stage — never re-witness an approval, never re-post
+  // /selfswap. (Active/complete without a pending continuation
+  // falls through: /selfswap re-persists the authorization with
+  // this live session, recovering a swap started before it
+  // existed.) Ensure the in-process backup loop is running too.
+  const preSwap =
+    preStatus.status < 400 &&
+    preStatus.body?.selfswap &&
+    typeof preStatus.body.selfswap === "object"
+      ? preStatus.body.selfswap
+      : null;
+  if (
+    preSwap?.operationId === operationId &&
+    (!preSwap.candidateCommit || preSwap.candidateCommit === candidateCommit) &&
+    (selfswapActive(preSwap) || ["complete", "skipped"].includes(preSwap.phase)) &&
+    continuationPending(preStatus.body, operationId)
+  ) {
+    continueAfterSelfSwap({ operationId, candidateCommit, sessionId });
+    const stage = typeof preSwap.phase === "string" ? preSwap.phase : "pull";
+    return apiOk({
+      accepted: true,
+      alreadyRunning: true,
+      code: "ALREADY_RUNNING",
+      operationId,
+      candidateCommit,
+      stage,
+      state: stage,
+      selfswap: preSwap,
+      continuationPending: true,
+    });
+  }
+
   // #80: one GUI Update also pulls, rebuilds and recreates the
-  // updater itself. Ask the sidecar to self-swap first; when a swap
-  // starts, acceptance returns immediately with the phase and a
-  // background continuation (single-flight per operation) polls the
-  // (new) sidecar and then witnesses approval + run. Skipped (already
-  // at candidate) falls through to approval/run in this request.
+  // updater itself. Ask the sidecar to self-swap first (it persists
+  // a signed continuation authorization before replacing itself and
+  // completes approval+run from it afterwards); when a swap starts,
+  // acceptance returns immediately with the phase and a background
+  // continuation (single-flight per operation) backs that up while
+  // this process lives. Skipped (already at candidate) falls
+  // through to approval/run in this request.
   const swapRes = await sidecarCall("POST", "/selfswap", {
     operationId, candidateCommit, sessionToken: sessionId,
   });
   if (swapRes && swapRes.status < 400 && swapRes.body?.accepted && !swapRes.body?.skipped) {
     continueAfterSelfSwap({ operationId, candidateCommit, sessionId });
+    const stage = swapRes.body.selfswap?.phase || "pull";
     return apiOk({
       accepted: true, operationId, candidateCommit,
-      stage: swapRes.body.selfswap?.phase || "pull",
+      ...(swapRes.body.alreadyRunning === true
+        ? { alreadyRunning: true, code: "ALREADY_RUNNING" }
+        : {}),
+      stage,
+      state: stage,
       selfswap: swapRes.body.selfswap || null,
+      continuationPending: true,
     });
   }
   if (swapRes && swapRes.status >= 400) {

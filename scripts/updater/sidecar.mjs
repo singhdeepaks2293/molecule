@@ -33,7 +33,7 @@ import { readAdoption, readMarker, createAdoption, rotateKeys, recoverFromBundle
 import { reconcileDecision, recoveryByStage } from './lib/reconcile.mjs';
 import { nowISO, sha256hex } from './lib/canonical.mjs';
 import { acquireSingletonLock } from './lib/singleton.mjs';
-import { SelfSwapStarter, selfswapStatus, readSelfSwapState, writeSelfSwapState, reconcileSelfSwapJournal, boundedPrune, terminalizeSelfSwapFailure, clearOperatorRecoveryState } from './lib/selfswap.mjs';
+import { SelfSwapStarter, selfswapStatus, readSelfSwapState, writeSelfSwapState, reconcileSelfSwapJournal, boundedPrune, terminalizeSelfSwapFailure, clearOperatorRecoveryState, SELFSWAP_ACTIVE_PHASES, createSelfSwapHelper, helperSpec } from './lib/selfswap.mjs';
 
 export function buildSidecar(cfg, overrides = {}) {
   const journal = overrides.journal || new Journal(journalFile(cfg));
@@ -76,7 +76,7 @@ export function buildSidecar(cfg, overrides = {}) {
     cfg, journal, keys, docker, compose, engine, gate, approvals, retention,
     identity, adoption,
   }) : null;
-  const selfswap = new SelfSwapStarter({ cfg, journal, docker, engine });
+  const selfswap = new SelfSwapStarter({ cfg, journal, docker, engine, approvals });
   return {
     cfg, journal, journalError, adoption, marker, keys, identity,
     docker, compose, engine, gate, approvals, retention, orchestrator, selfswap,
@@ -98,9 +98,54 @@ export async function resolveOwnIdentity(sc) {
     const own = await sc.selfswap.ownContainer();
     if (!sc.cfg.updaterImageId && own?.Image) sc.cfg.updaterImageId = own.Image;
     const revision = own?.Config?.Labels?.['org.opencontainers.image.revision'];
-    if (!sc.cfg.updaterCommit && revision) sc.cfg.updaterCommit = revision;
+    // Stale revision label guard: a label is identity only when it
+    // belongs to the image this process was injected as running.
+    // Env identity wins; a mismatched image's label is never
+    // adopted as this sidecar's commit.
+    if (!sc.cfg.updaterCommit && revision &&
+        (!sc.cfg.updaterImageId || own?.Image === sc.cfg.updaterImageId)) {
+      sc.cfg.updaterCommit = revision;
+    }
   } catch { /* keep null identity; health gates decide */ }
   return sc.cfg;
+}
+
+// Is the self-swap helper for this operation actually running?
+// Discriminator for candidate/previous booting (#80 P0, Qwen): the
+// replacement sidecar starts while phase is still active
+// (health/retag/rollback) and the operation still verifying.
+// Startup reconcile used to flag that swap-bound row needsOperator,
+// so the candidate's own /status failed the helper's health gate,
+// forcing rollback — whose restored previous sidecar then flagged
+// itself the same way into operator-recovery. A running helper
+// means the swap is controlled and booting is expected; a dead
+// helper means interrupted and operator/relaunch territory.
+export async function selfSwapHelperRunning(sc, state) {
+  if (!state?.operationId || !sc.docker?.listContainers) return false;
+  try {
+    const list = await sc.docker.listContainers({ all: true });
+    const helperName = `molecule-updater-selfswap-${state.operationId.slice(0, 8)}`;
+    const helper = (list || []).find((c) =>
+      (c.Names || []).some((n) => n.replace(/^\//, '') === helperName) ||
+      (c.Name || '').replace(/^\//, '') === helperName ||
+      c.Labels?.['molecule.update.selfswap-operation'] === state.operationId);
+    return !!(helper && (helper.State === 'running' || helper.State?.Running));
+  } catch { return false; }
+}
+
+// Clearing the state-file flag must also clear the in-memory
+// needsOperator this process set at startup (#80 P0-2), or /status
+// keeps demanding an operator and acceptRun keeps refusing until
+// restart. Only clears when the recorded cause is the self-swap /
+// interrupted operation itself; an unrelated cause (helper image,
+// gate, tail) stays operator-visible.
+function clearInMemoryNeedsOperatorAfterSelfSwapClear(sc) {
+  const related = (cause) => !cause ||
+    /self-swap|selfswap|operator-recovery|nonterminal .* operation|interrupted run|stuck/i.test(cause);
+  if (sc.helperError) { clearNeedsOperator(sc); return; }
+  if (related(sc.needsOperatorCause) && related(sc.orchestrator?.needsOperatorCause)) {
+    clearNeedsOperator(sc);
+  }
 }
 
 // Safe auto-clear of a self-swap operator-recovery flag (live #80:
@@ -156,6 +201,7 @@ export async function maybeAutoClearSelfSwapOperatorRecovery(sc, { via = 'startu
       operationId: state.operationId, via, operationState: opState,
       ownContainerId: own.Id, ownImageId: own.Image || null,
       error: state.error || null });
+    clearInMemoryNeedsOperatorAfterSelfSwapClear(sc);
     return { cleared: true, operationId: state.operationId, operationState: opState, via };
   } catch (e) {
     return no(e.message);
@@ -240,11 +286,222 @@ export async function reconcileStuckSelfSwapAtStartup(sc, { via = 'startup' } = 
       operationState: terminalized ? 'failed' : opState, terminalized,
       ownContainerId: own.Id, ownImageId: own.Image || null,
       error: state.error || null });
+    clearInMemoryNeedsOperatorAfterSelfSwapClear(sc);
     return { cleared: true, terminalized, operationId: state.operationId,
       operationState: terminalized ? 'failed' : opState, phase: state.phase, via };
   } catch (e) {
     return no(e.message);
   }
+}
+
+// Proof-bound relaunch of an interrupted self-swap (#80 P0,
+// ChatGPT: no production relaunch of interrupted helper/active
+// phases — a dead helper stranded the swap until manual terminal
+// bootstrap). Runs at startup and on the periodic timer in
+// whichever sidecar is alive (old during pull/build, candidate
+// during health/retag, restored previous during rollback).
+// Proofs, all required: active phase, nothing executing, gate
+// absent, helper NOT running, operation known non-terminal,
+// canonical container running and matching the phase's expected
+// image (old pre-swap / candidate post-start / either in
+// rollback), previous container (if any) is the known old one,
+// candidate image revision exact for helper phases. Pull/build
+// resumes the starter (idempotent ff-pull/rebuild/helper-adopt);
+// later phases recreate/adopt+start the exact helper, whose
+// state machine resumes idempotently. Anything unproven: no-op.
+export async function relaunchInterruptedSelfSwap(sc, { via = 'startup' } = {}) {
+  const no = (reason) => ({ relaunched: false, reason });
+  try {
+    if (!sc.cfg?.journalDir || sc.journalError) return no('journal unavailable');
+    const state = readSelfSwapState(sc.cfg.journalDir);
+    if (!state?.operationId || !SELFSWAP_ACTIVE_PHASES.includes(state.phase)) {
+      return no('no active self-swap');
+    }
+    if (sc.orchestrator?.runningOperationId) return no('operation executing');
+    if (!sc.gate || sc.gate.gatePresent()) return no('gate present or unknown');
+    if (await selfSwapHelperRunning(sc, state)) {
+      return { relaunched: false, reason: 'helper already running', helperRunning: true };
+    }
+    if (sc.selfswap?.inFlight) return no('starter already in flight');
+    const st = sc.engine?.statusLive
+      ? await sc.engine.statusLive(state.operationId, 'verifying')
+      : await sc.engine?.status?.(state.operationId);
+    const opState = st?.operation?.state ?? st?.state ?? null;
+    if (!opState) return no('operation state unknown');
+    if (['promoted', 'rolled_back', 'recovery', 'failed', 'cancelled'].includes(opState)) {
+      return no(`operation terminal (${opState})`);
+    }
+    const own = await sc.selfswap.ownContainer();
+    const ownName = (own?.Name || '').replace(/^\//, '');
+    if (!own?.State?.Running) return no('own updater container not running');
+    if (state.containerName && ownName !== state.containerName) {
+      return no(`own container ${ownName} != canonical ${state.containerName}`);
+    }
+    const list = await sc.docker.listContainers({ all: true });
+    const nameOf = (c) => (c.Name || c.Names?.[0] || '').replace(/^\//, '');
+    const previous = state.previousName
+      ? (list || []).find((c) => nameOf(c) === state.previousName) : null;
+    if (previous && previous.Id !== state.oldContainerId &&
+        previous.ImageID !== state.oldImageId && previous.Image !== state.oldImageId) {
+      return no('previous container is not the known old updater');
+    }
+    const preSwap = ['pull', 'build-updater', 'intent-prepared', 'helper-started',
+      'stop-old', 'rename-old'];
+    const postStart = ['health', 'retag', 'remove-old'];
+    if (preSwap.includes(state.phase) && own.Image !== state.oldImageId) {
+      return no(`own image ${own.Image} != old ${state.oldImageId} in phase ${state.phase}`);
+    }
+    if (postStart.includes(state.phase) && own.Image !== state.candidateImageId) {
+      return no(`own image ${own.Image} != candidate ${state.candidateImageId} in phase ${state.phase}`);
+    }
+    if (state.phase === 'rollback' &&
+        own.Image !== state.oldImageId && own.Image !== state.candidateImageId) {
+      return no(`own image ${own.Image} matches neither old nor candidate in rollback`);
+    }
+    if (['create-new', 'start-new'].includes(state.phase)) {
+      // No sidecar should be alive mid-create/start with a stopped
+      // canonical; if one is, reality is ambiguous — do not guess.
+      return no(`phase ${state.phase} with a live sidecar is ambiguous; operator recovery`);
+    }
+    if (['pull', 'build-updater'].includes(state.phase)) {
+      if (!state.oldInspect) state.oldInspect = own;
+      const out = sc.selfswap.resumeInterrupted(state);
+      if (!out.resumed) return no(out.reason || 'resume refused');
+      sc.journal.observation('selfswap-relaunched', {
+        operationId: state.operationId, phase: state.phase, via, mode: 'starter-resume' });
+      return { relaunched: true, mode: 'starter-resume', phase: state.phase,
+        operationId: state.operationId };
+    }
+    if (!state.candidateImageId) return no('candidate image unknown');
+    const img = await sc.docker.inspectImage(state.candidateImageId).catch(() => null);
+    if (!img || img.Config?.Labels?.['org.opencontainers.image.revision'] !== state.candidateCommit) {
+      return no('candidate updater image missing or revision label mismatch');
+    }
+    const journalVolume = sc.cfg.journalVolumeName ||
+      `${sc.cfg.projectName}_molecule-updater-journal`;
+    const networks = Object.keys(state.oldInspect?.NetworkSettings?.Networks ||
+      own.NetworkSettings?.Networks || {});
+    const internalNetwork = networks.find((n) => n.includes('molecule-internal')) || null;
+    const helperName = `molecule-updater-selfswap-${state.operationId.slice(0, 8)}`;
+    const created = await createSelfSwapHelper({
+      docker: sc.docker, name: helperName, operationId: state.operationId,
+      candidateImageId: state.candidateImageId,
+      spec: helperSpec({
+        candidateImageId: state.candidateImageId, operationId: state.operationId,
+        journalVolume, projectDirectory: sc.cfg.projectDirectory,
+        socketGid: (state.oldInspect?.HostConfig?.GroupAdd || [])[0] || null,
+        internalNetwork }) });
+    if (!created.running) await sc.docker.startContainer(created.Id);
+    const fresh = readSelfSwapState(sc.cfg.journalDir) || state;
+    fresh.helperContainerId = created.Id;
+    fresh.logTail = [...(fresh.logTail || []),
+      `— ${fresh.phase}: helper relaunched by ${via} reconcile (${created.adopted ? 'adopted exact helper' : 'recreated helper'} ${created.Id})`].slice(-200);
+    writeSelfSwapState(sc.cfg.journalDir, fresh);
+    sc.journal.observation('selfswap-relaunched', {
+      operationId: state.operationId, phase: state.phase, via,
+      mode: 'helper-relaunch', helperContainerId: created.Id,
+      adopted: !!created.adopted });
+    return { relaunched: true, mode: 'helper-relaunch', phase: state.phase,
+      operationId: state.operationId, helperContainerId: created.Id };
+  } catch (e) {
+    return no(e.message);
+  }
+}
+
+// Complete a persisted self-swap continuation: swap complete/
+// skipped + signed authorization unexpired + operation still
+// verifying with unchanged manifest/deployment -> mint approval
+// and accept the run. This is what makes GUI Update survive web
+// restart/session loss (#80 P1 web continuation check/persist).
+export async function completeSelfSwapContinuation(sc, { via = 'periodic' } = {}) {
+  const no = (reason) => ({ completed: false, reason });
+  try {
+    if (!sc.cfg?.journalDir || sc.journalError || !sc.approvals || !sc.orchestrator) {
+      return no('continuation unavailable');
+    }
+    const state = readSelfSwapState(sc.cfg.journalDir);
+    if (!state?.operationId) return no('no self-swap');
+    const cont = sc.approvals.findContinuation(state.operationId, state.candidateCommit);
+    if (!cont) return no('no pending continuation authorization');
+    if (['failed', 'rolled-back', 'operator-recovery'].includes(state.phase)) {
+      sc.approvals.consumeContinuation(cont, `swap-${state.phase}`);
+      return no(`swap ${state.phase}; continuation consumed`);
+    }
+    if (!['complete', 'skipped'].includes(state.phase)) {
+      return no(`swap phase ${state.phase}`);
+    }
+    if (sc.orchestrator.runningOperationId === state.operationId) {
+      sc.approvals.consumeContinuation(cont, 'run-accepted');
+      return { completed: true, alreadyRunning: true, operationId: state.operationId };
+    }
+    if (sc.orchestrator.runningOperationId) return no('another operation executing');
+    if (!sc.reconciled || sc.needsOperator || sc.orchestrator.needsOperator) {
+      return no('sidecar not reconciled / needs operator');
+    }
+    if (!sc.gate || sc.gate.gatePresent()) return no('gate present or unknown');
+    let approval = sc.approvals.findValid(state.operationId, state.candidateCommit);
+    if (!approval) {
+      approval = await sc.approvals.witnessFromContinuation(cont, { engine: sc.engine });
+    }
+    const out = await sc.orchestrator.acceptRun(state.operationId);
+    sc.approvals.consumeContinuation(cont, 'run-accepted');
+    sc.journal.observation('selfswap-continuation-completed', {
+      operationId: state.operationId, via, approvalId: approval.approvalId });
+    return { completed: true, operationId: state.operationId, ...out };
+  } catch (e) {
+    if (e.terminalState) {
+      try {
+        const state = readSelfSwapState(sc.cfg.journalDir);
+        const cont = state && sc.approvals?.findContinuation(state.operationId, state.candidateCommit);
+        if (cont) sc.approvals.consumeContinuation(cont, `terminal-${e.terminalState}`);
+      } catch { /* journaled by caller */ }
+    }
+    return no(e.message);
+  }
+}
+
+// Periodic reconcile tick (#80 P1): startup-only reconciliation
+// stranded every state that became provable after boot (helper
+// died, operation terminalized, continuation ready, prune due).
+// One guarded tick: relaunch interrupted swap, terminalize failed
+// swap, proof-bound auto-clear/stuck reconcile, complete
+// continuation, bounded prune. Reentrancy-guarded; every step is
+// proof-bound and idempotent, so a tick with nothing to do is a
+// no-op.
+export async function periodicReconcileTick(sc, { via = 'periodic' } = {}) {
+  if (sc.periodicReconcileInFlight) return { skipped: true, reason: 'tick in flight' };
+  sc.periodicReconcileInFlight = true;
+  const out = { via };
+  try {
+    if (sc.journalError) return { ...out, skipped: true, reason: 'journal unavailable' };
+    out.relaunch = await relaunchInterruptedSelfSwap(sc, { via }).catch((e) => ({ relaunched: false, reason: e.message }));
+    const swapState = reconcileSelfSwapJournal(sc.journal, sc.cfg.journalDir);
+    out.terminalize = await terminalizeSelfSwapFailure(
+      { engine: sc.engine, journal: sc.journal, state: swapState })
+      .catch((e) => ({ terminalized: false, reason: e.message }));
+    out.autoClear = await maybeAutoClearSelfSwapOperatorRecovery(sc, { via })
+      .catch((e) => ({ cleared: false, reason: e.message }));
+    out.stuckClear = await reconcileStuckSelfSwapAtStartup(sc, { via })
+      .catch((e) => ({ cleared: false, reason: e.message }));
+    if (out.stuckClear.cleared) reconcileSelfSwapJournal(sc.journal, sc.cfg.journalDir);
+    out.continuation = await completeSelfSwapContinuation(sc, { via })
+      .catch((e) => ({ completed: false, reason: e.message }));
+    if (!sc.orchestrator?.runningOperationId) {
+      out.prune = await pruneAfterPromotion(sc).catch((e) => ({ pruned: false, reason: e.message }));
+    }
+    return out;
+  } finally {
+    sc.periodicReconcileInFlight = false;
+  }
+}
+
+export function startPeriodicReconcile(sc, { intervalMs = 60000 } = {}) {
+  const timer = setInterval(() => {
+    periodicReconcileTick(sc, { via: 'periodic' }).catch((e) =>
+      console.error(JSON.stringify({ msg: 'periodic reconcile failed', error: e.message })));
+  }, intervalMs);
+  timer.unref?.();
+  return timer;
 }
 
 // Startup reconciliation (D6): verify journal chain, compare
@@ -648,6 +905,19 @@ export async function reconcileOnStartup(sc) {
         const swapBound = !!swapState && swapState.operationId === ev.operationId &&
           (swapState.active || swapState.needsOperator ||
            ['rollback', 'rolled-back', 'operator-recovery', 'failed'].includes(swapState.phase));
+        // Candidate/previous booting under a RUNNING helper is the
+        // swap working as designed, not an interrupted run (#80 P0
+        // Qwen): flagging needsOperator here makes this sidecar's
+        // own /status fail the helper health gate, forcing rollback
+        // into the same trap. Helper dead/absent keeps the guard.
+        const helperRunning = swapBound && swapState.active
+          ? await selfSwapHelperRunning(sc, swapState) : false;
+        if (helperRunning) {
+          report.steps.push({ step: 'crash-stage-check', ok: true,
+            operationId: ev.operationId, operationState: ev.operationState,
+            swapPhase: swapState.phase,
+            note: 'sidecar booting under running self-swap helper; health gate decides, not operator' });
+        }
         let freshPreBuilding = preBuilding && !runAccepted && !swapBound && !sc.gate.gatePresent();
         if (freshPreBuilding) {
           // Fresh means fresh: a verifying row older than the
@@ -665,7 +935,10 @@ export async function reconcileOnStartup(sc) {
             }
           } catch { /* age unproven: gate/terminal guards below still apply */ }
         }
-        if (freshPreBuilding) {
+        if (helperRunning) {
+          // Controlled swap in progress: no operator flag, no
+          // terminalize; helper health/rollback decides outcome.
+        } else if (freshPreBuilding) {
           report.steps.push({ step: 'crash-stage-check', ok: true,
             operationId: ev.operationId, operationState: ev.operationState,
             note: 'fresh prepared operation, never accepted; normal' });
@@ -996,7 +1269,7 @@ async function terminalizeExecuteFailedOperation(sc, { op, att, records, running
     refuse('previous-release health proof unavailable');
   sc.orchestrator.opState = op.state;
   const health = await sc.orchestrator.pollHealth(operationId, deployedCommit,
-    new Date(Date.now() + 60000),
+    new Date(Date.now() + (sc.cfg.healthTimeoutMs ?? 180000)),
     { containerId: container.Id, imageId: container.Image,
       startedAt: container.State?.StartedAt || null });
   if (!health?.passed)
@@ -1105,7 +1378,7 @@ async function finalizeHealthyCandidate(sc, { op, att, records, runningCommit, d
     refuse('candidate health proof unavailable');
   sc.orchestrator.opState = op.state;
   const health = await sc.orchestrator.pollHealth(operationId, candidateCommit,
-    new Date(Date.now() + 60000),
+    new Date(Date.now() + (sc.cfg.healthTimeoutMs ?? 180000)),
     { containerId: container.Id, imageId: container.Image,
       startedAt: container.State?.StartedAt || null, requireCommit: true });
   if (!health?.passed)
@@ -1303,6 +1576,60 @@ export async function reconcileTerminalGate(sc, body = {}) {
     ungatedRestart, engineGate };
 }
 
+// Final health proof before bootstrapPromoted records anything
+// (#80 P0, ChatGPT: bootstrapPromoted could record promoted on
+// running-commit equality alone). The app container must be the
+// exact running release (revision label, candidate image when the
+// candidate is running, sole data writer when provable) and final
+// health must pass bound to that container/image/commit within
+// the 300s final-health budget. Unavailable proof refuses.
+async function proveBootstrapFinalHealth(sc, { op, runningCommit, candidateCommit }) {
+  const refuse = (why) => {
+    throw new Error(`bootstrap final health proof failed for ${runningCommit}: ${why}; refusing to record promotion`);
+  };
+  if (typeof sc.docker?.findAppContainer !== 'function' ||
+      typeof sc.orchestrator?.pollHealth !== 'function' || !sc.cfg) {
+    refuse('container/health proof unavailable');
+  }
+  const container = await sc.docker.findAppContainer(
+    sc.cfg.projectName, sc.cfg.service || 'molecule-web').catch((e) => refuse(e.message));
+  if (!container) refuse('app container not found');
+  if (container.State && container.State.Running === false) {
+    refuse(`app container ${container.Id} is not running`);
+  }
+  const revision = container.Config?.Labels?.['org.opencontainers.image.revision'] || null;
+  if (revision && revision !== runningCommit) {
+    refuse(`app container revision label ${revision} != running ${runningCommit}`);
+  }
+  if (candidateCommit && runningCommit === candidateCommit &&
+      typeof sc.docker.imageIdOf === 'function') {
+    const candidateImageId = await sc.docker.imageIdOf(commitTag(candidateCommit)).catch(() => null);
+    if (candidateImageId && container.Image !== candidateImageId) {
+      refuse(`app container image ${container.Image} != candidate image ${candidateImageId}`);
+    }
+  }
+  if (typeof sc.docker.assertSoleDataWriter === 'function' && sc.cfg.dataVolumeName) {
+    const writers = await sc.docker.assertSoleDataWriter(
+      sc.cfg.dataVolumeName, container.Id).catch((e) => refuse(e.message));
+    if (!Array.isArray(writers) || writers.length !== 1 || writers[0] !== container.Id) {
+      refuse(`sole data writer proof failed: writers=${JSON.stringify(writers)} app=${container.Id}`);
+    }
+  }
+  sc.orchestrator.opState = op.state;
+  const deadline = typeof sc.orchestrator.finalHealthDeadline === 'function'
+    ? sc.orchestrator.finalHealthDeadline()
+    : new Date(Date.now() + Math.max(sc.cfg.healthTimeoutMs ?? 180000, 300000));
+  const health = await sc.orchestrator.pollHealth(op.operationId, runningCommit,
+    deadline, { containerId: container.Id, imageId: container.Image,
+      startedAt: container.State?.StartedAt || null, requireCommit: true });
+  if (!health?.passed) refuse(health?.reason || 'no health report');
+  if (health.report?.commit && health.report.commit !== runningCommit) {
+    refuse(`health commit ${health.report.commit} != running ${runningCommit}`);
+  }
+  return { containerId: container.Id, imageId: container.Image,
+    healthReport: health.report ?? null };
+}
+
 // Bootstrap/manual promotion completion (#35): the operator promoted
 // a candidate outside the orchestrator (pre-adapter engine could not
 // be witnessed), so no gate clear / re-attestation ever ran and the
@@ -1456,8 +1783,14 @@ export async function bootstrapPromoted(sc, body = {}) {
     const ev = await sc.orchestrator.dbEvidence(op.operationId);
     if (ev.operationId !== op.operationId || ev.operationState !== op.state || !ev.operationTerminal)
       throw new Error(`fresh DB evidence is not terminal ${op.state}: ${JSON.stringify(ev)}`);
+    // Manual promotion records running as deployed truth: prove
+    // final health first, same as recording promoted below.
+    const manualHealth = manualPromoted
+      ? await proveBootstrapFinalHealth(sc, { op, runningCommit, candidateCommit }) : null;
     sc.journal.append('operator-acknowledge', {
       action: manualPromoted ? 'bootstrap-promoted' : 'reattest-terminal-deployed',
+      ...(manualHealth ? { healthEvidence: manualHealth.healthReport,
+        containerId: manualHealth.containerId } : {}),
       operationId: op.operationId, operationState: op.state,
       candidateCommit, runningCommit, deployedCommit,
       reason: journalTerminal?.reason ?? null,
@@ -1508,6 +1841,11 @@ export async function bootstrapPromoted(sc, body = {}) {
   if (body.reattestOnly && op.state !== 'promoted')
     throw new Error(`reattestOnly requires a promoted operation; operation is ${op.state}`);
   let state = op.state;
+  // Final health proof BEFORE recording promoted (or re-attesting
+  // a manual promotion as deployed truth): running-commit
+  // equality alone never records a promotion.
+  const finalHealth = await proveBootstrapFinalHealth(sc,
+    { op, runningCommit, candidateCommit });
   if (state !== 'promoted') {
     await sc.engine.recordOutcome(op.operationId, 'promoted', state);
     state = 'promoted';
@@ -1529,7 +1867,8 @@ export async function bootstrapPromoted(sc, body = {}) {
   }
   sc.journal.append('operator-acknowledge', {
     action: 'bootstrap-promoted', operationId: op.operationId, candidateCommit,
-    runningCommit, runningImageId,
+    runningCommit, runningImageId: runningImageId || finalHealth.imageId,
+    containerId: finalHealth.containerId, healthEvidence: finalHealth.healthReport,
   });
   // Advance the repo volume to the running commit so the next
   // update.prepare manifests previousCommit == deployed (a stale
@@ -1651,7 +1990,14 @@ export function statusReport(sc) {
       : sc.orchestrator?.liveLog?.stage ?? sc.orchestrator?.opState ?? sc.orchestrator?.stage ?? null,
     updaterImageId: sc.cfg.updaterImageId ?? null,
     updaterCommit: sc.cfg.updaterCommit ?? null,
-    selfswap,
+    selfswap: selfswap ? { ...selfswap,
+      continuation: (() => {
+        try {
+          const cont = sc.approvals?.findContinuation?.(selfswap.operationId, selfswap.candidateCommit);
+          return cont ? { pending: true, approver: cont.approver,
+            expiresAt: cont.expiresAt } : { pending: false };
+        } catch { return { pending: false }; }
+      })() } : null,
     // Live progress for the Updates panel: journal/state phase log
     // (survives refresh + sidecar swap) merged with the live run log.
     logTail: [...(selfswap?.logTail || []),
@@ -1733,8 +2079,20 @@ export function createHttpServer(sc) {
           if (swap?.active) {
             return send(res, 409, { cancelled: false, error: 'self-swap active; cancel refused' });
           }
-          const st = await sc.engine.statusLive(body.operationId, 'verifying');
-          const current = st?.operation?.state ?? st?.state ?? null;
+          let current = null; let statusError = null;
+          for (let attempt = 1; attempt <= 3 && !current; attempt++) {
+            try {
+              const st = await sc.engine.statusLive(body.operationId, 'verifying');
+              current = st?.operation?.state ?? st?.state ?? null;
+            } catch (e) { statusError = e; }
+            if (!current && attempt < 3) await new Promise((r) => setTimeout(r, 1000));
+          }
+          if (!current) {
+            // Never guess 'verifying' (#80 P1 terminalize retry):
+            // unknown state is retryable, nothing recorded.
+            return send(res, 503, { cancelled: false, retryable: true,
+              error: `operation state unknown after retries${statusError ? `: ${statusError.message}` : ''}; refusing to guess expected state` });
+          }
           // Operator-recovery clear: after manual bootstrap the
           // running sidecar is healthy again, but the state file
           // still demands an operator and blocks Check/Update.
@@ -1751,6 +2109,7 @@ export function createHttpServer(sc) {
             if (out.cleared) {
               sc.journal.observation('selfswap-operator-cleared',
                 { operationId: body.operationId, clearedBy: me.username });
+              clearInMemoryNeedsOperatorAfterSelfSwapClear(sc);
             }
             return out;
           };
@@ -1766,7 +2125,7 @@ export function createHttpServer(sc) {
           const reason = failedSwap
             ? `updater self-swap ${swap.phase}: ${swap.error || 'see updater journal'}`
             : `cancelled by ${me.username} (stuck operation recovery)`;
-          await sc.engine.recordOutcome(body.operationId, outcome, current || 'verifying', reason);
+          await sc.engine.recordOutcome(body.operationId, outcome, current, reason);
           sc.journal.append('terminal', { operationId: body.operationId, outcome, reason });
           const cleared = clearSwap();
           let gate = null;
@@ -2000,6 +2359,12 @@ export async function main(env = process.env) {
           terminalized: stuckClear.terminalized }));
         reconcileSelfSwapJournal(sc.journal, cfg.journalDir);
       }
+      await resolveOwnIdentity(sc).catch(() => {});
+      const relaunched = await relaunchInterruptedSelfSwap(sc, { via: 'startup' });
+      if (relaunched.relaunched) {
+        console.log(JSON.stringify({ msg: 'selfswap interrupted swap relaunched',
+          operationId: relaunched.operationId, phase: relaunched.phase, mode: relaunched.mode }));
+      }
       await pruneAfterPromotion(sc).catch((e) =>
         console.error(JSON.stringify({ msg: 'bounded prune failed', error: e.message })));
     }
@@ -2022,13 +2387,15 @@ export async function main(env = process.env) {
   const server = createHttpServer(sc);
   await new Promise((resolve) => server.listen(cfg.httpPort, cfg.httpHost, resolve));
   console.log(JSON.stringify({ msg: 'updater listening (internal only)', host: cfg.httpHost, port: cfg.httpPort }));
-  const pruneTimer = setInterval(() => {
-    if (!sc.journalError && !sc.orchestrator?.runningOperationId) {
-      pruneAfterPromotion(sc).catch(() => {});
-    }
-  }, 60000);
-  pruneTimer.unref?.();
-  server.on('close', () => { clearInterval(pruneTimer); singleton.release(); });
+  // Periodic reconcile (relaunch/terminalize/auto-clear/
+  // continuation/prune): states that become provable after boot
+  // must not strand until the next restart or GUI Recover.
+  const reconcileTimer = startPeriodicReconcile(sc,
+    { intervalMs: cfg.periodicReconcileMs ?? 60000 });
+  // Complete a persisted continuation promptly after boot too
+  // (swap finished while this sidecar was down).
+  periodicReconcileTick(sc, { via: 'startup' }).catch(() => {});
+  server.on('close', () => { clearInterval(reconcileTimer); singleton.release(); });
   return { sc, server, singleton };
 }
 

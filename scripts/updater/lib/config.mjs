@@ -76,6 +76,12 @@ export function loadConfig(env = process.env) {
     buildTimeoutMs: num('MOLECULE_BUILD_TIMEOUT_MS', 30 * 60 * 1000),
     drainTimeoutMs: num('MOLECULE_DRAIN_TIMEOUT_MS', 5 * 60 * 1000),
     pollMs: num('MOLECULE_POLL_MS', 2000),
+    // Health poll deadline (#80: 60s final-health expired under a
+    // busy daemon/engine and stranded a healthy promotion in
+    // operator recovery). Per-attempt probes stay short and retry
+    // idempotently inside this window.
+    healthTimeoutMs: num('MOLECULE_HEALTH_TIMEOUT_MS', 180000),
+    periodicReconcileMs: num('MOLECULE_PERIODIC_RECONCILE_MS', 60000),
     // Bounded engine-socket readiness wait after candidate start
     // (peercred ENOENT/ECONNREFUSED retries; health deadline caps).
     engineSocketMaxAttempts: num('MOLECULE_ENGINE_SOCKET_MAX_ATTEMPTS', 60),

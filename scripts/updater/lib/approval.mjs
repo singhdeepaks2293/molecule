@@ -9,6 +9,25 @@ import { verifyWithRawPublic } from './keybundle.mjs';
 import { statusLive } from './engine-rpc.mjs';
 
 export const APPROVAL_TTL_MS = 30 * 60 * 1000;
+// Self-swap continuation authorization: witnessed with the live
+// Admin session BEFORE the updater replaces itself, persisted
+// signed in the journal so approval+run can complete after the
+// swap even if the web process/session that started it is gone
+// (#80 P1: web continuation was an in-memory Map). No session
+// token is stored. 90m covers pull+build+swap; the approval it
+// mints never outlives this authorization.
+export const CONTINUATION_TTL_MS = 90 * 60 * 1000;
+const CONTINUATION_FIELDS = ['authorizationId', 'operationId', 'candidateCommit',
+  'previousCommit', 'manifestHash', 'approver', 'issuedAt', 'expiresAt'];
+export function continuationSigningBytes(rec) {
+  const picked = {};
+  for (const f of CONTINUATION_FIELDS) picked[f] = rec[f];
+  return Buffer.from('molecule-selfswap-continuation-v1\n' + canonicalJSON(picked), 'utf8');
+}
+export function verifyContinuationRecord(rec, rawPublic) {
+  if (!rec || typeof rec.signature !== 'string') return false;
+  return verifyWithRawPublic(rawPublic, continuationSigningBytes(rec), Buffer.from(rec.signature, 'hex'));
+}
 const APPROVAL_FIELDS = ['approvalId', 'operationId', 'candidateCommit', 'previousCommit',
   'manifestHash', 'approver', 'issuedAt', 'expiresAt'];
 
@@ -61,6 +80,91 @@ export class ApprovalStore {
     rec.signature = this.keys.signHex(approvalSigningBytes(rec));
     this.journal.append('approval', { operationId, ...rec });
     return rec;
+  }
+
+  async authorizeContinuation({ operationId, candidateCommit, approver, engine }) {
+    const existing = this.findContinuation(operationId, candidateCommit);
+    if (existing) return existing;
+    const status = await statusLive(engine, operationId, 'verifying');
+    const op = status.operation || status;
+    if (op.state !== 'verifying' || !op.manifest) {
+      throw new Error(`operation ${operationId} is ${op.state}${op.manifest ? '' : ' without manifest'}; refusing self-swap continuation authorization`);
+    }
+    if (op.candidateCommit !== candidateCommit || op.manifest.commit !== candidateCommit) {
+      throw new Error('candidate commit does not match operation/manifest; refusing continuation authorization');
+    }
+    const now = this.clock();
+    const rec = {
+      authorizationId: randomId('cont-'), operationId, candidateCommit,
+      previousCommit: status.deployment?.commit || op.previousCommit || op.manifest.previousCommit || null,
+      manifestHash: sha256hex(canonicalJSON(op.manifest)), approver,
+      issuedAt: nowISO(now),
+      expiresAt: nowISO(new Date(now.getTime() + CONTINUATION_TTL_MS)),
+    };
+    rec.signature = this.keys.signHex(continuationSigningBytes(rec));
+    this.journal.append('selfswap-continuation', { operationId, ...rec });
+    return rec;
+  }
+
+  findContinuation(operationId, candidateCommit = null) {
+    const recs = this.journal.find((r) => r.kind === 'selfswap-continuation' &&
+      r.operationId === operationId &&
+      (!candidateCommit || r.candidateCommit === candidateCommit));
+    if (!recs.length) return null;
+    const rec = recs[recs.length - 1];
+    const consumed = this.journal.find((x) => x.kind === 'selfswap-continuation-consumed' &&
+      x.authorizationId === rec.authorizationId).length > 0;
+    if (consumed || !verifyContinuationRecord(rec, this.keys.rawPublic)) return null;
+    if (Date.parse(rec.expiresAt) <= this.clock().getTime()) return null;
+    return rec;
+  }
+
+  // Mint the single-use approval from a persisted continuation
+  // authorization, re-proving live operation/manifest/deployment
+  // still match what the Admin authorized before the swap.
+  async witnessFromContinuation(rec, { engine }) {
+    if (!rec || !verifyContinuationRecord(rec, this.keys.rawPublic)) {
+      throw new Error('self-swap continuation authorization signature invalid; refusing approval');
+    }
+    const now = this.clock();
+    if (Date.parse(rec.expiresAt) <= now.getTime() + 60000) {
+      throw new Error('self-swap continuation authorization expired; re-confirm the update');
+    }
+    const status = await statusLive(engine, rec.operationId, 'verifying');
+    const op = status.operation || status;
+    if (op.state !== 'verifying' || !op.manifest) {
+      throw new Error(`operation ${rec.operationId} is ${op.state}; continuation approval refused`);
+    }
+    if (op.candidateCommit !== rec.candidateCommit || op.manifest.commit !== rec.candidateCommit) {
+      throw new Error('candidate commit changed since continuation authorization; refusing approval');
+    }
+    if (sha256hex(canonicalJSON(op.manifest)) !== rec.manifestHash) {
+      throw new Error('manifest changed since continuation authorization; refusing approval');
+    }
+    const livePrevious = status.deployment?.commit || op.previousCommit || null;
+    if (rec.previousCommit && livePrevious && rec.previousCommit !== livePrevious) {
+      throw new Error(`deployed commit changed since continuation authorization (${rec.previousCommit} != ${livePrevious}); refusing approval`);
+    }
+    const approval = {
+      approvalId: randomId('appr-'), operationId: rec.operationId,
+      candidateCommit: rec.candidateCommit, previousCommit: rec.previousCommit,
+      manifestHash: rec.manifestHash, approver: rec.approver,
+      issuedAt: nowISO(now),
+      expiresAt: nowISO(new Date(Math.min(now.getTime() + APPROVAL_TTL_MS,
+        Date.parse(rec.expiresAt)))),
+    };
+    approval.signature = this.keys.signHex(approvalSigningBytes(approval));
+    this.journal.append('approval', { operationId: rec.operationId,
+      viaContinuationId: rec.authorizationId, ...approval });
+    return approval;
+  }
+
+  consumeContinuation(rec, outcome = 'run-accepted') {
+    const already = this.journal.find((x) => x.kind === 'selfswap-continuation-consumed' &&
+      x.authorizationId === rec.authorizationId);
+    if (already.length) return already[already.length - 1];
+    return this.journal.append('selfswap-continuation-consumed', {
+      operationId: rec.operationId, authorizationId: rec.authorizationId, outcome });
   }
 
   latest() {

@@ -87,10 +87,18 @@ function containerName(c) { return (c?.Name || c?.Names?.[0] || '').replace(/^\/
 // rollback exactly (image excluded — that is what changes).
 export function configIdentity(inspect) {
   const cfg = inspect?.Config || {}; const host = inspect?.HostConfig || {};
-  const env = (cfg.Env || []).filter((e) => !/^MOLECULE_UPDATER_(IMAGE_ID|COMMIT)=/.test(e)).sort();
+  // Image-baked identity (MOLECULE_COMMIT env, OCI revision label,
+  // injected updater identity) changes with the image by design and
+  // must not break config identity across swap/rollback (#80 P1:
+  // replacement inherited the OLD commit env/label, so the candidate
+  // container reported a stale revision and hash comparisons were
+  // comparing identity, not configuration).
+  const env = (cfg.Env || []).filter((e) =>
+    !/^(MOLECULE_UPDATER_(IMAGE_ID|COMMIT)|MOLECULE_COMMIT)=/.test(e)).sort();
   return {
     env, labels: Object.fromEntries(Object.entries(cfg.Labels || {})
-      .filter(([k]) => k !== 'molecule.update.selfswap')),
+      .filter(([k]) => k !== 'molecule.update.selfswap' &&
+        k !== 'org.opencontainers.image.revision')),
     entrypoint: cfg.Entrypoint || null,
     cmd: cfg.Cmd || null, user: cfg.User || '',
     binds: [...(host.Binds || [])].sort(),
@@ -109,9 +117,11 @@ export const configHash = (inspect) => sha256hex(canonicalJSON(configIdentity(in
 // aliases preserved (molecule-updater DNS on the internal network).
 export function replacementSpec(oldInspect, { candidateImageId, candidateCommit }) {
   const cfg = oldInspect.Config || {}; const host = oldInspect.HostConfig || {};
-  const env = (cfg.Env || []).filter((e) => !/^MOLECULE_UPDATER_(IMAGE_ID|COMMIT)=/.test(e));
+  const env = (cfg.Env || []).filter((e) =>
+    !/^(MOLECULE_UPDATER_(IMAGE_ID|COMMIT)|MOLECULE_COMMIT)=/.test(e));
   env.push(`MOLECULE_UPDATER_IMAGE_ID=${candidateImageId}`);
   env.push(`MOLECULE_UPDATER_COMMIT=${candidateCommit}`);
+  env.push(`MOLECULE_COMMIT=${candidateCommit}`);
   const endpoints = {};
   for (const [net, ep] of Object.entries(oldInspect.NetworkSettings?.Networks || {})) {
     endpoints[net] = { Aliases: [...new Set([...(ep.Aliases || []), 'molecule-updater'])] };
@@ -119,7 +129,8 @@ export function replacementSpec(oldInspect, { candidateImageId, candidateCommit 
   return {
     Image: candidateImageId,
     Env: env,
-    Labels: { ...(cfg.Labels || {}), 'molecule.update.selfswap': 'true' },
+    Labels: { ...(cfg.Labels || {}), 'molecule.update.selfswap': 'true',
+      'org.opencontainers.image.revision': candidateCommit },
     Entrypoint: cfg.Entrypoint || undefined,
     Cmd: cfg.Cmd || undefined,
     User: cfg.User || undefined,
@@ -229,12 +240,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // retry (a late-landing first create then surfaces as 409 and is
 // adopted by the same check).
 export async function createSelfSwapHelper({ docker, name, spec, operationId, candidateImageId,
-    timeoutMs = 180000, lookupAttempts = 15, lookupPollMs = 2000, sleepFn = sleep }) {
+    timeoutMs = 180000, lookupAttempts = 45, lookupPollMs = 2000, sleepFn = sleep }) {
   const findByName = async () => {
-    const list = await docker.listContainers({ all: true });
+    // Per-attempt cap: poll by name for ~90s, never let one stalled
+    // list/inspect (generic budget now 180s) eat the whole lookup.
+    const list = await docker.listContainers({ all: true, timeoutMs: 30000 });
     const hit = (list || []).find((c) => containerName(c) === name ||
       (c.Names || []).some((n) => n.replace(/^\//, '') === name));
-    return hit ? docker.inspectContainer(hit.Id) : null;
+    return hit ? docker.inspectContainer(hit.Id, { timeoutMs: 30000 }) : null;
   };
   const problemsOf = (c) => {
     const problems = [];
@@ -302,7 +315,7 @@ export async function createSelfSwapHelper({ docker, name, spec, operationId, ca
 // kill-boundary tests can crash between every transition and resume.
 export class SelfSwapMachine {
   constructor({ docker, journalDir, healthProbe = defaultHealthProbe,
-                healthTimeoutMs = 180000, pollMs = 2000, clock = () => new Date(),
+                healthTimeoutMs = 300000, pollMs = 2000, clock = () => new Date(),
                 crashAfter = null }) {
     this.docker = docker; this.journalDir = journalDir;
     this.healthProbe = healthProbe; this.healthTimeoutMs = healthTimeoutMs;
@@ -362,6 +375,42 @@ export class SelfSwapMachine {
     }
     return null;
   }
+  // Create-new with timeout reconciliation (#80 P0, ChatGPT):
+  // a timed-out/409 create may have landed daemon-side. Poll the
+  // canonical name and adopt ONLY an exact candidate (image +
+  // selfswap label + config hash); nothing there -> one clean
+  // retry; an alien container is never adopted or deleted here
+  // (reconcile/rollback decides, fail-closed).
+  async createReplacement(state) {
+    const spec = replacementSpec(state.oldInspect, state);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const created = await this.docker.createContainer(state.containerName, spec);
+        return { Id: created.Id || created.id, adopted: false, retried: attempt > 0 };
+      } catch (e) {
+        if (!(e.timeout || /timed out/i.test(e.message || '') || e.status === 409)) throw e;
+        let found = null;
+        for (let i = 0; i < 45 && !found; i++) {
+          found = await this.byName(state.containerName).catch(() => null);
+          if (!found && this.pollMs) await sleep(Math.min(this.pollMs, 2000));
+        }
+        if (found) {
+          const problems = [];
+          if (found.Image !== state.candidateImageId) problems.push(`image ${found.Image} != candidate ${state.candidateImageId}`);
+          if ((found.Config?.Labels || {})['molecule.update.selfswap'] !== 'true') problems.push('missing selfswap label');
+          if (configHash(found) !== state.configHash) problems.push('config hash mismatch');
+          if (problems.length) {
+            throw new Error(`canonical container ${found.Id} exists after create timeout/conflict but is not the exact replacement (${problems.join('; ')}); refusing to adopt or delete it`);
+          }
+          return { Id: found.Id, adopted: true, retried: attempt > 0 };
+        }
+        if (attempt === 1) {
+          throw new Error(`replacement container create failed twice and ${state.containerName} does not exist after reconciliation (last error: ${e.message})`);
+        }
+      }
+    }
+    throw new Error('replacement container could not be created'); // unreachable
+  }
   async run() {
     let state = this.load();
     if (!state) throw new Error('no selfswap state; helper refusing');
@@ -397,10 +446,9 @@ export class SelfSwapMachine {
     canonical = await this.byName(state.containerName);
     if (!canonical) {
       this.save(state, 'create-new', `creating ${state.containerName} from candidate ${state.candidateImageId}`);
-      const created = await d.createContainer(state.containerName,
-        replacementSpec(state.oldInspect, state));
-      state.newContainerId = created.Id || created.id;
-      this.save(state, 'create-new', `created ${state.newContainerId}`);
+      const created = await this.createReplacement(state);
+      state.newContainerId = created.Id;
+      this.save(state, 'create-new', `${created.adopted ? 'adopted exact replacement after create timeout/conflict' : created.retried ? 'created on retry' : 'created'} ${state.newContainerId}`);
       canonical = await this.byName(state.containerName);
     } else if (canonical.Image !== state.candidateImageId) {
       return this.ambiguous(state, `canonical container image ${canonical.Image} is not the candidate`);
@@ -502,6 +550,11 @@ export class SelfSwapMachine {
     // non-terminal rollback phase.
     try {
       await d.tagImage(state.oldImageId, 'molecule-updater', 'current');
+      const currentId = typeof d.imageIdOf === 'function'
+        ? await d.imageIdOf('molecule-updater:current') : state.oldImageId;
+      if (currentId !== state.oldImageId) {
+        throw new Error(`molecule-updater:current resolves to ${currentId}, expected restored old ${state.oldImageId} after retag`);
+      }
     } catch (e) {
       state.previousTagWarning = e.message;
       this.save(state, 'rollback',
@@ -553,25 +606,41 @@ const TERMINAL_OP_STATES = ['promoted','rolled_back','recovery','failed','cancel
 // done here: it happens via cancel-stuck (explicit operator) or
 // the sidecar's proof-bound auto-clear (terminal operation + gate
 // absent + canonical updater running, journaled).
-export async function terminalizeSelfSwapFailure({ engine, journal = null, state }) {
+export async function terminalizeSelfSwapFailure({ engine, journal = null, state,
+    attempts = 3, retryMs = 1000, sleepFn = sleep }) {
   if (!state?.operationId || !['failed','rolled-back','operator-recovery'].includes(state.phase)) {
     return { terminalized: false, reason: 'not a failed self-swap' };
   }
   if (!engine?.recordOutcome) return { terminalized: false, reason: 'no engine' };
-  let current = null;
-  try {
-    const st = engine.statusLive ? await engine.statusLive(state.operationId, 'verifying')
-      : await engine.status?.(state.operationId);
-    current = st?.operation?.state ?? st?.state ?? null;
-  } catch { /* fall through: try verifying, the pre-swap state */ }
-  if (current && TERMINAL_OP_STATES.includes(current)) {
-    return { terminalized: false, alreadyTerminal: true, operationState: current };
-  }
   const reason = `updater self-swap ${state.phase}: ${state.error || 'see updater journal'}`;
-  const expected = current || 'verifying';
-  await engine.recordOutcome(state.operationId, 'failed', expected, reason);
-  journal?.append?.('terminal', { operationId: state.operationId, outcome: 'failed', reason });
-  return { terminalized: true, operationState: 'failed' };
+  // Never guess the expected state (#80 P1): a status failure used
+  // to fall through to recordOutcome(..., 'verifying'), which could
+  // fail against a row that had moved (or, worse, be accepted
+  // against the wrong expectation). Re-read with bounded retry;
+  // unknown state is retryable by startup/periodic reconcile, and
+  // a recordOutcome conflict re-reads once before giving up.
+  let lastError = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    let current = null;
+    try {
+      const st = engine.statusLive ? await engine.statusLive(state.operationId, 'verifying')
+        : await engine.status?.(state.operationId);
+      current = st?.operation?.state ?? st?.state ?? null;
+    } catch (e) { lastError = e; }
+    if (current && TERMINAL_OP_STATES.includes(current)) {
+      return { terminalized: false, alreadyTerminal: true, operationState: current };
+    }
+    if (current) {
+      try {
+        await engine.recordOutcome(state.operationId, 'failed', current, reason);
+        journal?.append?.('terminal', { operationId: state.operationId, outcome: 'failed', reason });
+        return { terminalized: true, operationState: 'failed' };
+      } catch (e) { lastError = e; /* state may have moved: re-read */ }
+    }
+    if (attempt < attempts && retryMs) await sleepFn(retryMs);
+  }
+  return { terminalized: false, retryable: true,
+    reason: `operation state unknown/unrecordable after ${attempts} attempts${lastError ? `: ${lastError.message}` : ''}; refusing to guess expected state` };
 }
 
 // Explicit operator clear of a terminal operator-recovery state
@@ -601,9 +670,9 @@ export function clearOperatorRecoveryState(journalDir, { operationId, clearedBy 
 // helper spawn. Returns immediately after helper start; the GUI
 // polls /status (served by whichever sidecar is canonical).
 export class SelfSwapStarter {
-  constructor({ cfg, journal, docker, engine, runner = runArgvChecked, clock = () => new Date() }) {
+  constructor({ cfg, journal, docker, engine, approvals = null, runner = runArgvChecked, clock = () => new Date() }) {
     this.cfg = cfg; this.journal = journal; this.docker = docker;
-    this.engine = engine; this.runner = runner; this.clock = clock;
+    this.engine = engine; this.approvals = approvals; this.runner = runner; this.clock = clock;
     this.inFlight = null;
   }
   state() { return readSelfSwapState(this.cfg.journalDir); }
@@ -617,14 +686,29 @@ export class SelfSwapStarter {
     }
     const existing = this.state();
     if (this.inFlight || (existing && SELFSWAP_ACTIVE_PHASES.includes(existing.phase))) {
-      if (existing?.operationId === operationId) return { accepted: true, alreadyRunning: true, selfswap: existing };
+      if (existing?.operationId === operationId) {
+        // Re-witness/persist continuation on retry with a live
+        // session, so a lost web continuation cannot strand the
+        // swap after completion.
+        if (this.approvals) await this.approvals.authorizeContinuation(
+          { operationId, candidateCommit, approver: me.username, engine: this.engine });
+        return { accepted: true, alreadyRunning: true, selfswap: existing };
+      }
       throw new Error(`updater self-swap already in flight (${existing?.phase || 'starting'})`);
+    }
+    // Persist signed continuation authorization BEFORE replacing
+    // the updater (fail closed: a swap whose approval+run cannot
+    // be completed afterwards must not start).
+    let continuation = null;
+    if (this.approvals) {
+      continuation = await this.approvals.authorizeContinuation(
+        { operationId, candidateCommit, approver: me.username, engine: this.engine });
     }
     // Pull+build runs in the background (minutes); phases/log are
     // in the state file for GUI polling. Single-flight held until
     // the helper is spawned or the attempt fails terminally.
     this.inFlight = operationId;
-    const started = await this.prepare({ operationId, candidateCommit, approver: me.username })
+    const started = await this.prepare({ operationId, candidateCommit, approver: me.username, continuation })
       .catch(async (e) => {
         this.inFlight = null;
         await terminalizeSelfSwapFailure({ engine: this.engine, journal: this.journal,
@@ -632,9 +716,13 @@ export class SelfSwapStarter {
         throw e;
       });
     if (started.skipped) { this.inFlight = null; return started; }
-    this.background = this.startInner(started.base)
+    this.background = this.launchInner(started.base, operationId);
+    return { accepted: true, selfswap: started.base };
+  }
+  launchInner(base, operationId) {
+    return this.startInner(base)
       .catch(async (e) => {
-        const st = this.state() || started.base;
+        const st = this.state() || base;
         st.phase = 'failed'; st.error = e.message;
         st.logTail = [...(st.logTail || []), scrubLogLine(`— failed: ${e.message}`)].slice(-200);
         writeSelfSwapState(this.cfg.journalDir, st);
@@ -643,18 +731,43 @@ export class SelfSwapStarter {
           .catch((err) => this.journal.observation('selfswap-terminalize-failed',
             { operationId, error: err.message }));
       })
-      .finally(() => { this.inFlight = null; });
-    return { accepted: true, selfswap: started.base };
+      .finally(() => { if (this.inFlight === operationId) this.inFlight = null; });
+  }
+  // Proof-bound resume of an interrupted pull/build (sidecar died
+  // before helper spawn): caller (sidecar startup/periodic) has
+  // proven gate absent, operation non-terminal, own container is
+  // the old canonical updater running. startInner is idempotent
+  // (ff-only pull, rebuild, intent, helper adopt).
+  resumeInterrupted(base) {
+    if (this.inFlight) return { resumed: false, reason: 'starter in flight' };
+    this.inFlight = base.operationId;
+    this.background = this.launchInner(base, base.operationId);
+    return { resumed: true, operationId: base.operationId, phase: base.phase };
   }
   async ownContainer() {
     const list = await this.docker.listContainers({ all: true, filters: {
       label: [`com.docker.compose.project=${this.cfg.projectName}`,
               'com.docker.compose.service=molecule-updater'] } });
     if (!list?.length) throw new Error('updater container not found by compose labels; refusing self-swap');
-    if (list.length > 1) throw new Error('multiple updater containers; refusing self-swap');
-    return this.docker.inspectContainer(list[0].Id);
+    // A retained previous container (retag :previous failed, kept
+    // as rollback artifact) still carries the compose labels, so
+    // label lookup alone finds two (#80 P1: every later swap /
+    // identity resolve refused "multiple updater containers").
+    // The canonical updater is the running, non-previous one;
+    // multiple RUNNING canonical containers still refuse.
+    const nameOf = (c) => (c.Names?.[0] || c.Name || '').replace(/^\//, '');
+    const isPrevious = (c) => /-previous-[0-9a-f]{8}$/.test(nameOf(c));
+    const running = list.filter((c) => c.State === 'running' || c.State?.Running);
+    const runningCanonical = running.filter((c) => !isPrevious(c));
+    if (runningCanonical.length > 1) {
+      throw new Error('multiple running updater containers; refusing self-swap');
+    }
+    const chosen = runningCanonical[0] ||
+      list.filter((c) => !isPrevious(c))[0] || null;
+    if (!chosen) throw new Error('only a retained previous updater container exists; refusing self-swap');
+    return this.docker.inspectContainer(chosen.Id);
   }
-  async prepare({ operationId, candidateCommit, approver }) {
+  async prepare({ operationId, candidateCommit, approver, continuation = null }) {
     const cfg = this.cfg;
     const old = await this.ownContainer();
     const oldRevision = old.Config?.Labels?.['org.opencontainers.image.revision'] || null;
@@ -666,8 +779,18 @@ export class SelfSwapStarter {
       newContainerId: null, candidateImageId: null, configHash: configHash(old),
       oldInspect: old, journalSeqAtIntent: null, logTail: [], error: null,
       needsOperator: false, startedAt: nowISO(this.clock()),
+      continuationExpiresAt: continuation?.expiresAt || null,
+      continuationId: continuation?.authorizationId || null,
     };
-    if (oldRevision === candidateCommit) {
+    // Skip only on exact identity, never a possibly stale revision
+    // label alone (#80 P1): label + injected identity env (when
+    // present) must all agree this container already runs the
+    // candidate. A label saying candidate while env says otherwise
+    // is stale identity — rebuild/swap, do not skip.
+    const identityAgrees = oldRevision === candidateCommit &&
+      (!this.cfg.updaterCommit || this.cfg.updaterCommit === candidateCommit) &&
+      (!this.cfg.updaterImageId || this.cfg.updaterImageId === old.Image);
+    if (identityAgrees) {
       base.phase = 'skipped';
       writeSelfSwapState(cfg.journalDir, base);
       this.journal.observation('selfswap-skipped', { operationId, candidateCommit,
@@ -757,8 +880,8 @@ export function reconcileSelfSwapJournal(journal, journalDir) {
   if (!already && state.phase !== 'skipped') {
     journal.outcome('selfswap', {
       operationId: state.operationId, phase: state.phase,
-      candidateCommit: state.candidateCommit, candidateImageId: state.candidateImageId,
-      oldImageId: state.oldImageId, newContainerId: state.newContainerId,
+      candidateCommit: state.candidateCommit ?? null, candidateImageId: state.candidateImageId ?? null,
+      oldImageId: state.oldImageId ?? null, newContainerId: state.newContainerId ?? null,
       error: state.error || null, logTail: state.logTail || [] });
   }
   return state;

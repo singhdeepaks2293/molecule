@@ -32,8 +32,20 @@ function fakeSc({ runningCommit = 'cand123', state = 'verifying', deployedCommit
         opState = outcome;
       },
     },
+    cfg: { projectName: 'molecule', service: 'molecule-web', healthTimeoutMs: 180000 },
+    docker: {
+      findAppContainer: async () => ({ Id: 'app1', Image: 'sha256:app',
+        State: { Running: true, StartedAt: '2026-12-07T00:00:00Z' },
+        Config: { Labels: { 'org.opencontainers.image.revision': runningCommit } } }),
+      imageIdOf: async () => 'sha256:app',
+    },
     orchestrator: {
       needsOperator: true,
+      pollHealth: async (operationId, commit, deadline, expected) => {
+        calls.push(['pollHealth', operationId, commit, expected]);
+        return { passed: true, report: { commit, passed: true } };
+      },
+      finalHealthDeadline: () => new Date(Date.now() + 300000),
       latestDeployedCommit: () => deployedCommit,
       dbEvidence: async (operationId) => ({
         operationId, operationState: opState, operationTerminal: terminal(),
