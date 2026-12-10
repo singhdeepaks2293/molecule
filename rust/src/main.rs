@@ -35,6 +35,7 @@ mod search;
 mod tokens;
 mod secret_scan;
 mod sot;
+mod spine;
 mod update;
 mod vault;
 mod workflow;

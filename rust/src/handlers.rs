@@ -708,6 +708,13 @@ pub const KNOWN_METHODS: &[&str] = &[
     "sot.tag.delete","sot.tag.assign","sot.tag.unassign","sot.provenance.list",
     "sot.provenance.setAuthority","sot.observed.record","sot.observed.list","sot.snapshot.create",
     "sot.snapshot.list","sot.snapshot.get","sot.export",
+    // Spine #83 T2 (18 methods; docs/schema/12-spine.md)
+    "spine.changeset.create","spine.changeset.list","spine.changeset.get",
+    "spine.changeset.plan","spine.changeset.submit","spine.changeset.approve",
+    "spine.changeset.reject","spine.changeset.cancel","spine.target.list",
+    "spine.run.start","spine.run.list","spine.run.get","spine.run.reconcile",
+    "spine.lease.list","spine.lease.release","spine.journal.list",
+    "spine.reconcile","spine.driver.list",
 ];
 
 pub fn is_known_method(method: &str) -> bool {
@@ -740,6 +747,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
     }
     if method.starts_with("sot.") {
         return crate::sot::dispatch(engine, method, params);
+    }
+    if method.starts_with("spine.") {
+        return crate::spine::dispatch(engine, method, params);
     }
     if method.starts_with("git.") {
         return crate::git::dispatch(engine, method, params);

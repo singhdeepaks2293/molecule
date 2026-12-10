@@ -12,7 +12,7 @@ info:
     wildcard/weak 422. Idempotency-Key retained-result replay 24h,
     reuse with different request 422, in-flight 409.
     Body cap 1 MiB (413). Rate 600 read/min, 120 run/min per token,
-    429 + Retry-After. T4 read resources: git/devices/scripts/checks/workflows/ITSM/events, scope per route (x-required-scope), safe-column redacted projections, events ids-only. T5 run-start writes: POST scripts/{id}/runs (qapp:run) and POST checks/runs (assurance:run + itsm.cmdb:read), published versions only, Idempotency-Key required (24h retained replay), optional If-Match vs current version. No workflow start/signal or ITSM writes in v1; git:write and sot:write (#83 T1 SoT CRUD/export/snapshots; sot:admin never grantable; natural-key 409, If-Match 428/412) are the write scopes.
+    429 + Retry-After. T4 read resources: git/devices/scripts/checks/workflows/ITSM/events, scope per route (x-required-scope), safe-column redacted projections, events ids-only. T5 run-start writes: POST scripts/{id}/runs (qapp:run) and POST checks/runs (assurance:run + itsm.cmdb:read), published versions only, Idempotency-Key required (24h retained replay), optional If-Match vs current version. No workflow start/signal or ITSM writes in v1; git:write, sot:write and spine:write (#83 T2 changeset spine; spine:approve/admin never grantable, approval is session-only; stale baseline 409) are the write scopes.
 servers:
   - url: /api/v1
 security:
@@ -1030,6 +1030,159 @@ paths:
         '403': {description: Scope denied or API disabled}
         '404': {description: Not found}
         '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/spine/changesets:
+    get:
+      summary: List changesets (spine:read)
+      x-required-scope: 'spine:read'
+      responses:
+        '200': {description: OK}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Conflict or stale baseline}
+        '412': {description: Version conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    post:
+      summary: Create changeset (draft; Idempotency-Key honored) (spine:write)
+      x-required-scope: 'spine:write'
+      responses:
+        '200': {description: OK}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Conflict or stale baseline}
+        '412': {description: Version conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/spine/changesets/{id}:
+    get:
+      summary: Get changeset with targets (spine:read)
+      x-required-scope: 'spine:read'
+      responses:
+        '200': {description: OK}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Conflict or stale baseline}
+        '412': {description: Version conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/spine/changesets/{id}/plan:
+    post:
+      summary: Freeze manifest+snapshot+baseline (spine:write)
+      x-required-scope: 'spine:write'
+      responses:
+        '200': {description: OK}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Conflict or stale baseline}
+        '412': {description: Version conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/spine/changesets/{id}/submit:
+    post:
+      summary: Submit for approval (spine:write)
+      x-required-scope: 'spine:write'
+      responses:
+        '200': {description: OK}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Conflict or stale baseline}
+        '412': {description: Version conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/spine/changesets/{id}/cancel:
+    post:
+      summary: Cancel changeset (spine:write)
+      x-required-scope: 'spine:write'
+      responses:
+        '200': {description: OK}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Conflict or stale baseline}
+        '412': {description: Version conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/spine/changesets/{id}/runs:
+    post:
+      summary: Start run (approved only; Idempotency-Key required) (spine:write)
+      x-required-scope: 'spine:write'
+      responses:
+        '200': {description: OK}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Conflict or stale baseline}
+        '412': {description: Version conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/spine/runs:
+    get:
+      summary: List runs (spine:read)
+      x-required-scope: 'spine:read'
+      responses:
+        '200': {description: OK}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Conflict or stale baseline}
+        '412': {description: Version conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/spine/runs/{id}:
+    get:
+      summary: Get run with targets (spine:read)
+      x-required-scope: 'spine:read'
+      responses:
+        '200': {description: OK}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Conflict or stale baseline}
+        '412': {description: Version conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/spine/runs/{id}/reconcile:
+    post:
+      summary: Human verdicts for unknown targets (spine:write)
+      x-required-scope: 'spine:write'
+      responses:
+        '200': {description: OK}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Conflict or stale baseline}
+        '412': {description: Version conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/spine/leases:
+    get:
+      summary: List device leases (spine:read)
+      x-required-scope: 'spine:read'
+      responses:
+        '200': {description: OK}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Conflict or stale baseline}
+        '412': {description: Version conflict}
         '422': {description: Validation failed}
         '429': {description: Rate limited}
 components:

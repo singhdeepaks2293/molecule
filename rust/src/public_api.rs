@@ -82,6 +82,17 @@ pub const ROUTES:&[Route]=&[
  Route{method:"GET",template:"/api/v1/sot/snapshots",scope:Some("sot:read"),auth:true},
  Route{method:"POST",template:"/api/v1/sot/snapshots",scope:Some("sot:write"),auth:true},
  Route{method:"GET",template:"/api/v1/sot/snapshots/{id}",scope:Some("sot:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/spine/changesets",scope:Some("spine:read"),auth:true},
+ Route{method:"POST",template:"/api/v1/spine/changesets",scope:Some("spine:write"),auth:true},
+ Route{method:"GET",template:"/api/v1/spine/changesets/{id}",scope:Some("spine:read"),auth:true},
+ Route{method:"POST",template:"/api/v1/spine/changesets/{id}/plan",scope:Some("spine:write"),auth:true},
+ Route{method:"POST",template:"/api/v1/spine/changesets/{id}/submit",scope:Some("spine:write"),auth:true},
+ Route{method:"POST",template:"/api/v1/spine/changesets/{id}/cancel",scope:Some("spine:write"),auth:true},
+ Route{method:"POST",template:"/api/v1/spine/changesets/{id}/runs",scope:Some("spine:write"),auth:true},
+ Route{method:"GET",template:"/api/v1/spine/runs",scope:Some("spine:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/spine/runs/{id}",scope:Some("spine:read"),auth:true},
+ Route{method:"POST",template:"/api/v1/spine/runs/{id}/reconcile",scope:Some("spine:write"),auth:true},
+ Route{method:"GET",template:"/api/v1/spine/leases",scope:Some("spine:read"),auth:true},
 ];
 pub const NEVER:&[&str]=&["vault","update","attestation","gate","adoption","recovery","operator","users","roles","sessions","tokens","maintenance","rpc","sql","filesystem","backup","restore","posture","secret","audit","events/manage","metrics"];
 pub const OPENAPI:&str=include_str!("../../docs/schema/openapi.yaml");
@@ -248,6 +259,9 @@ pub fn dispatch(e:&Engine,method:&str,p:&Value)->Result<Value,ApiError>{
  }
  if e.is_gated()&&http!="GET"{let mut r=err_resp(503,"ENGINE_GATED","engine gated for update",&rid);r["headers"]["retry-after"]=json!("60");return Ok(r);}
  let _=e.audit(&actor,"api.http.request",route.template,"success",&format!("requestId={rid} source={source}"));
+ if route.template.starts_with("/api/v1/spine/"){
+   return Ok(spine_http(e,route,path_id.as_deref(),p,verified.as_ref().unwrap(),&actor,&rid));
+ }
  if route.template.starts_with("/api/v1/sot/"){
    return Ok(sot_http(e,route,path_id.as_deref(),p,verified.as_ref().unwrap(),&actor,&rid));
  }
@@ -371,6 +385,56 @@ fn sot_http(e:&Engine,route:&Route,path_id:Option<&str>,p:&Value,v:&crate::token
     let _=e.audit(actor,"api.sot.request",route.template,"denied",&format!("requestId={rid} method={}",route.method));
     let m=err.message.clone(); let code=format!("{:?}",err.code);
     if m.contains("VERSION_CONFLICT"){err_resp(412,"VERSION_CONFLICT",&m,rid)}
+    else if code.contains("Conflict"){err_resp(409,"CONFLICT",&m,rid)}
+    else if code.contains("Permission"){err_resp(403,"PERMISSION_DENIED",&m,rid)}
+    else if m.contains("not found"){err_resp(404,"NOT_FOUND",&m,rid)}
+    else{err_resp(422,"VALIDATION_FAILED",&m,rid)}
+  }
+ }
+}
+
+
+/// #83 T2 spine REST: spine:read/write token scopes. Approve and
+/// reject have NO REST route (spine:approve is never grantable;
+/// approval is a session act by a different human). Run-start
+/// requires Idempotency-Key; create honors it. Stale baseline and
+/// lease conflicts surface as 409, version conflicts 412.
+fn spine_http(e:&Engine,route:&Route,path_id:Option<&str>,p:&Value,v:&crate::tokens::VerifiedToken,actor:&str,rid:&str)->Value{
+ let body=p.get("body").cloned().unwrap_or(json!({}));
+ if route.method!="GET"&&!body.is_object(){return err_resp(422,"VALIDATION_FAILED","body must be a JSON object",rid);}
+ let (method,mut params,status):(String,Value,i64)=match (route.method,route.template){
+  ("GET","/api/v1/spine/changesets")=>("spine.changeset.list".into(),json!({}),200),
+  ("POST","/api/v1/spine/changesets")=>("spine.changeset.create".into(),body.clone(),201),
+  ("GET","/api/v1/spine/changesets/{id}")=>("spine.changeset.get".into(),json!({"id":path_id}),200),
+  ("POST","/api/v1/spine/changesets/{id}/plan")=>{let mut b=body.clone();b["id"]=json!(path_id);("spine.changeset.plan".into(),b,200)},
+  ("POST","/api/v1/spine/changesets/{id}/submit")=>{let mut b=body.clone();b["id"]=json!(path_id);("spine.changeset.submit".into(),b,200)},
+  ("POST","/api/v1/spine/changesets/{id}/cancel")=>{let mut b=body.clone();b["id"]=json!(path_id);("spine.changeset.cancel".into(),b,200)},
+  ("POST","/api/v1/spine/changesets/{id}/runs")=>{let mut b=body.clone();b["changesetId"]=json!(path_id);("spine.run.start".into(),b,201)},
+  ("GET","/api/v1/spine/runs")=>("spine.run.list".into(),json!({}),200),
+  ("GET","/api/v1/spine/runs/{id}")=>("spine.run.get".into(),json!({"id":path_id}),200),
+  ("POST","/api/v1/spine/runs/{id}/reconcile")=>{let mut b=body.clone();b["runId"]=json!(path_id);("spine.run.reconcile".into(),b,200)},
+  ("GET","/api/v1/spine/leases")=>("spine.lease.list".into(),json!({}),200),
+  _=>return err_resp(405,"METHOD_NOT_ALLOWED","method not allowed",rid),
+ };
+ let idem=p.get("idempotencyKey").and_then(|x|x.as_str()).filter(|s|!s.is_empty()).map(|s|s.to_string());
+ if route.template.ends_with("/runs")&&route.method=="POST"&&idem.is_none(){
+   return err_resp(422,"IDEMPOTENCY_KEY_REQUIRED","Idempotency-Key header is required for run-start",rid);}
+ if let Some(key)=&idem{ params["idempotencyKey"]=json!(key); }
+ let ctx=crate::engine::SessionCtx{id:v.id.clone(),username:v.owner.clone(),roles:vec![],permissions:v.scopes.clone(),mfa_verified:false};
+ match crate::spine::dispatch_as(e,&method,&params,ctx){
+  Ok(out)=>{
+    let _=e.audit(actor,"api.spine.request",route.template,"success",&format!("requestId={rid} method={}",route.method));
+    let out=scrub(out);
+    let mut r=resp(status,out.clone(),rid);
+    if let Some(ver)=out.get("version").and_then(|x|x.as_i64()){r["headers"]["etag"]=json!(etag(ver));}
+    if out.get("idempotencyReplayed").and_then(|x|x.as_bool())==Some(true){r["headers"]["idempotency-replayed"]=json!("true");}
+    r
+  }
+  Err(err)=>{
+    let _=e.audit(actor,"api.spine.request",route.template,"denied",&format!("requestId={rid} method={}",route.method));
+    let m=err.message.clone(); let code=format!("{:?}",err.code);
+    if m.contains("VERSION_CONFLICT"){err_resp(412,"VERSION_CONFLICT",&m,rid)}
+    else if m.contains("IDEMPOTENCY_KEY_REUSE"){err_resp(422,"IDEMPOTENCY_KEY_REUSE",&m,rid)}
     else if code.contains("Conflict"){err_resp(409,"CONFLICT",&m,rid)}
     else if code.contains("Permission"){err_resp(403,"PERMISSION_DENIED",&m,rid)}
     else if m.contains("not found"){err_resp(404,"NOT_FOUND",&m,rid)}

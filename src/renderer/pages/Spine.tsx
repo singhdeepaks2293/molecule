@@ -1,0 +1,214 @@
+import { useCallback, useEffect, useState } from "react";
+import { Badge, Button, Card, PageHeader, Select, TextField } from "../components/primitives";
+import { EmptyState, ErrorState, LoadingState } from "../components/feedback";
+import { getApi, hasPermission } from "../lib/api";
+import { useToast } from "../lib/toast";
+
+/**
+ * #83 T2 changeset spine: draft -> plan (immutable manifest +
+ * frozen SoT snapshot + baseline) -> submit -> approve (different
+ * human, spine:approve) -> run serial waves with per-device
+ * leases/fencing and a write-ahead journal. T2 driver is noop
+ * (touches no device); unknown outcomes stay unknown until a
+ * human reconcile verdict. Engine enforces spine:* permissions.
+ */
+type Row = Record<string, any>;
+const api = () => getApi() as any;
+const call = (name: string, req?: any) => api()[name](req ?? {});
+
+function tone(status: string): any {
+  if (status === "completed" || status === "approved" || status === "succeeded") return "success";
+  if (status === "unknown" || status === "stale" || status === "pending_approval") return "warning";
+  if (status === "failed" || status === "rejected") return "danger";
+  return "muted";
+}
+
+export function SpinePage() {
+  const toast = useToast();
+  const canWrite = hasPermission("spine:write");
+  const canApprove = hasPermission("spine:approve");
+  const [rows, setRows] = useState<Row[]>([]);
+  const [devices, setDevices] = useState<Row[]>([]);
+  const [leases, setLeases] = useState<Row[]>([]);
+  const [selected, setSelected] = useState<Row | null>(null);
+  const [runs, setRuns] = useState<Row[]>([]);
+  const [journal, setJournal] = useState<Row[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [title, setTitle] = useState("");
+  const [deviceId, setDeviceId] = useState("");
+  const [wave, setWave] = useState("1");
+  const [simulate, setSimulate] = useState("ok");
+  const [maxFail, setMaxFail] = useState("0");
+
+  const load = useCallback(async () => {
+    setLoading(true); setError("");
+    const [cs, dev, ls] = await Promise.all([
+      call("spineChangesetList", { limit: 100 }),
+      call("sotDeviceList", { limit: 200 }),
+      call("spineLeaseList"),
+    ]);
+    if (!cs.ok) setError("Could not load changesets (spine:read required).");
+    else setRows(cs.data.items);
+    setDevices(dev.ok ? dev.data.items : []);
+    setLeases(ls.ok ? ls.data.items : []);
+    setLoading(false);
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+
+  const open = async (id: string) => {
+    const [cs, rn, jr] = await Promise.all([
+      call("spineChangesetGet", { id }),
+      call("spineRunList", { changesetId: id, limit: 20 }),
+      call("spineJournalList", { changesetId: id, limit: 200 }),
+    ]);
+    if (!cs.ok) { toast.error("Could not load changeset"); return; }
+    setSelected(cs.data);
+    setRuns(rn.ok ? rn.data.items : []);
+    setJournal(jr.ok ? jr.data.items : []);
+  };
+
+  const act = async (name: string, req: Row, okMsg: string) => {
+    if (busy) return;
+    setBusy(true);
+    const res = await call(name, req);
+    setBusy(false);
+    if (!res.ok) { toast.error(res.error.message || "Engine refused"); await load(); if (selected) await open(selected.id); return; }
+    toast.success(okMsg);
+    await load();
+    const id = res.data.changesetId ?? res.data.id ?? selected?.id;
+    if (id) await open(id);
+  };
+
+  const create = async () => {
+    if (!title.trim() || !deviceId) { toast.error("Title and device required"); return; }
+    await act("spineChangesetCreate", {
+      title: title.trim(), driver: "noop",
+      maxFailPercent: Number(maxFail) || 0,
+      targets: [{ deviceId, wave: Number(wave) || 1, payload: { simulate } }],
+      idempotencyKey: `gui-${Date.now()}`,
+    }, "Changeset draft created");
+    setTitle("");
+  };
+
+  const reconcile = async (run: Row, target: Row, verdict: string) => {
+    await act("spineRunReconcile",
+      { runId: run.id, verdicts: { [target.targetId]: verdict } },
+      `Target reconciled: ${verdict}`);
+  };
+
+  return (
+    <div>
+      <PageHeader title="Changesets"
+        description="Governed change spine: immutable manifest, approval by a different human, serial waves, device leases with fencing, write-ahead journal. T2 runs the noop driver only — no device is touched. Unknown stays unknown until reconciled." />
+      {error ? <ErrorState title="Could not load" description={error} /> : loading ? <LoadingState /> : (
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 380px", gap: 16, alignItems: "start" }}>
+          <div>
+            <Card>
+              <h2>Changesets ({rows.length})</h2>
+              {rows.length === 0
+                ? <EmptyState title="No changesets yet" description="Create a draft against a SoT device, plan it, submit, and have another approver approve before running." />
+                : <table className="data-table"><thead><tr><th>Title</th><th>Status</th><th>Driver</th><th>Manifest</th><th>By</th></tr></thead>
+                  <tbody>{rows.map((r) => (
+                    <tr key={r.id} onClick={() => void open(r.id)} style={{ cursor: "pointer" }}>
+                      <td>{r.title}</td>
+                      <td><Badge tone={tone(r.status)}>{r.status}</Badge></td>
+                      <td>{r.driver}</td>
+                      <td>{r.manifestHash ? <code>{r.manifestHash.slice(0, 12)}…</code> : "—"}</td>
+                      <td>{r.createdBy}</td>
+                    </tr>))}</tbody></table>}
+            </Card>
+            {selected ? (
+              <Card>
+                <h2>{selected.title} <Badge tone={tone(selected.status)}>{selected.status}</Badge></h2>
+                <p>Manifest: {selected.manifestHash ? <code>{selected.manifestHash}</code> : "not planned"}
+                  <br />Baseline: {selected.baselineHash ? <code>{selected.baselineHash.slice(0, 16)}…</code> : "—"}
+                  {" "}· Snapshot: {selected.snapshotId ? <code>{selected.snapshotId.slice(0, 8)}…</code> : "—"}
+                  {" "}· Max fail: {selected.maxFailPercent}%
+                  {selected.approvedBy ? <><br />Approved by {selected.approvedBy} (bound to manifest)</> : null}
+                  {selected.status === "stale" ? <><br /><strong>Stale:</strong> SoT changed since plan — replan and re-approve.</> : null}
+                  {selected.status === "unknown" ? <><br /><strong>Unknown outcome:</strong> lease retained; reconcile below, never blind retry.</> : null}
+                </p>
+                <table className="data-table"><thead><tr><th>Device</th><th>Wave</th><th>Status</th><th>Payload hash</th></tr></thead>
+                  <tbody>{(selected.targets ?? []).map((t: Row) => (
+                    <tr key={t.id}><td>{t.deviceName}</td><td>{t.wave}</td>
+                      <td><Badge tone={tone(t.status)}>{t.status}</Badge></td>
+                      <td><code>{t.payloadHash.slice(0, 12)}…</code></td></tr>))}</tbody></table>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
+                  {canWrite && ["draft", "stale", "rejected"].includes(selected.status)
+                    ? <Button variant="primary" loading={busy} onClick={() => act("spineChangesetPlan", { id: selected.id, expectedVersion: selected.version }, "Planned: manifest frozen")}>Plan</Button> : null}
+                  {canWrite && selected.status === "planned"
+                    ? <Button variant="primary" loading={busy} onClick={() => act("spineChangesetSubmit", { id: selected.id }, "Submitted for approval")}>Submit</Button> : null}
+                  {canApprove && selected.status === "pending_approval"
+                    ? <><Button variant="primary" loading={busy} onClick={() => act("spineChangesetApprove", { id: selected.id, manifestHash: selected.manifestHash }, "Approved")}>Approve</Button>
+                      <Button variant="danger" loading={busy} onClick={() => act("spineChangesetReject", { id: selected.id, reason: "rejected in GUI" }, "Rejected")}>Reject</Button></> : null}
+                  {canWrite && selected.status === "approved"
+                    ? <Button variant="primary" loading={busy} onClick={() => act("spineRunStart", { changesetId: selected.id, idempotencyKey: `gui-run-${selected.id}-${selected.version}` }, "Run finished")}>Run (noop)</Button> : null}
+                  {canWrite && ["draft", "planned", "pending_approval", "approved", "stale"].includes(selected.status)
+                    ? <Button loading={busy} onClick={() => act("spineChangesetCancel", { id: selected.id }, "Cancelled")}>Cancel</Button> : null}
+                </div>
+                {runs.map((run) => (
+                  <div key={run.id}>
+                    <h3>Run <Badge tone={tone(run.status)}>{run.status}</Badge>{" "}
+                      <small>{run.startedAt} by {run.startedBy}</small></h3>
+                    <table className="data-table"><thead><tr><th>Wave</th><th>Status</th><th>Fence</th><th>Message</th><th /></tr></thead>
+                      <tbody>{(run.targets ?? []).map((t: Row) => (
+                        <tr key={t.id}><td>{t.wave}</td>
+                          <td><Badge tone={tone(t.status)}>{t.status}</Badge></td>
+                          <td>{t.fencingToken ?? "—"}</td><td>{t.message ?? ""}</td>
+                          <td>{canWrite && t.status === "unknown" ? <>
+                            <Button onClick={() => reconcile(run, t, "succeeded")}>Mark succeeded</Button>{" "}
+                            <Button onClick={() => reconcile(run, t, "failed")}>Mark failed</Button>
+                          </> : null}</td></tr>))}</tbody></table>
+                  </div>
+                ))}
+                <h3>Journal ({journal.length})</h3>
+                <table className="data-table"><thead><tr><th>Phase</th><th>State</th><th>Hash</th><th>Actor</th></tr></thead>
+                  <tbody>{journal.map((j) => (
+                    <tr key={j.id}><td>{j.phase}</td><td>{j.state}</td>
+                      <td><code>{j.hash.slice(0, 12)}…</code></td><td>{j.actor}</td></tr>))}</tbody></table>
+              </Card>
+            ) : null}
+          </div>
+          <div>
+            {canWrite ? (
+              <Card>
+                <h2>New changeset (noop)</h2>
+                <TextField id="spine-title" label="Title" required value={title}
+                  onChange={(e: any) => setTitle(e.target.value)} />
+                <Select id="spine-device" label="SoT device" value={deviceId}
+                  onChange={(e: any) => setDeviceId(e.target.value)}>
+                  <option value="">—</option>
+                  {devices.map((d) => <option key={d.id} value={d.id}>{d.name} ({d.status})</option>)}
+                </Select>
+                <TextField id="spine-wave" label="Wave" type="number" value={wave}
+                  onChange={(e: any) => setWave(e.target.value)} />
+                <TextField id="spine-maxfail" label="Max fail %" type="number" value={maxFail}
+                  onChange={(e: any) => setMaxFail(e.target.value)} />
+                <Select id="spine-sim" label="Noop simulate" value={simulate}
+                  onChange={(e: any) => setSimulate(e.target.value)}>
+                  <option value="ok">ok</option><option value="fail">fail</option>
+                  <option value="unknown">unknown</option>
+                </Select>
+                <div style={{ marginTop: 12 }}>
+                  <Button variant="primary" loading={busy} onClick={create}>Create draft</Button>
+                </div>
+                <p><small>Approval needs a different user with spine:approve. Config-push / Ansible / AWX drivers arrive in later #83 slices.</small></p>
+              </Card>
+            ) : <Card><p>Read-only: spine:write is required to create changesets.</p></Card>}
+            <Card>
+              <h2>Device leases ({leases.length})</h2>
+              {leases.length === 0 ? <p>No active leases.</p>
+                : <table className="data-table"><thead><tr><th>Device</th><th>Holder</th><th>Fence</th><th>Expires</th></tr></thead>
+                  <tbody>{leases.map((l) => (
+                    <tr key={l.deviceId}><td><code>{l.deviceId.slice(0, 8)}…</code></td>
+                      <td>{l.holder}</td><td>{l.fencingToken}</td>
+                      <td>{l.expired ? "expired" : l.expiresAt}</td></tr>))}</tbody></table>}
+            </Card>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

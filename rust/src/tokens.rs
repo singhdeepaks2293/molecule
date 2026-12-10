@@ -61,6 +61,9 @@ pub const TOKEN_GRANTABLE_PERMISSIONS: &[&str] = &[
     // session-Admin only).
     "sot:read",
     "sot:write",
+    // #83 T2 spine: read+write; spine:approve/admin NEVER grantable.
+    "spine:read",
+    "spine:write",
 ];
 
 pub const DEFAULT_EXPIRY_DAYS: i64 = 90;
@@ -1207,11 +1210,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allowlist_is_exactly_23_and_excludes_dangerous() {
-        assert_eq!(TOKEN_GRANTABLE_PERMISSIONS.len(), 23);
+    fn allowlist_is_exactly_25_and_excludes_dangerous() {
+        assert_eq!(TOKEN_GRANTABLE_PERMISSIONS.len(), 25); // 23 + spine:read/write (#83 T2)
         for banned in [
             "api:admin",
             "sot:admin",
+            "spine:approve",
+            "spine:admin",
             "git:admin",
             "audit:read",
             "secret:reference:read",
@@ -1232,12 +1237,12 @@ mod tests {
                 "{scope} not in ALL_PERMISSIONS"
             );
         }
-        // git:write + sot:write are the only write exceptions.
+        // git:write + sot:write + spine:write are the only write exceptions.
         let writes: Vec<_> = TOKEN_GRANTABLE_PERMISSIONS
             .iter()
             .filter(|s| s.ends_with(":write"))
             .collect();
-        assert_eq!(writes, vec![&"git:write", &"sot:write"]);
+        assert_eq!(writes, vec![&"git:write", &"sot:write", &"spine:write"]);
     }
 
     #[test]

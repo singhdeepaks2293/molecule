@@ -722,6 +722,8 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         _ if event_type.starts_with("git.") => GIT,
         // SoT #83 T1: ids/kind/field/source/hash only, never values.
         _ if event_type.starts_with("sot.") => SOT,
+        // Spine #83 T2: ids/state/driver/hash only, never payloads.
+        _ if event_type.starts_with("spine.") => SPINE,
         _ if event_type.starts_with("itsm.integration.")
             || event_type.starts_with("itsm.sync.")
             || event_type.starts_with("itsm.webhook.") =>
@@ -748,6 +750,10 @@ const GIT: &[&str] = &[
 
 const SOT: &[&str] = &[
     "entityKind", "field", "source", "sourceSystem", "tagId", "hash",
+];
+
+const SPINE: &[&str] = &[
+    "state", "driver", "manifestHash", "runId",
 ];
 
 const INTEGRATION: &[&str] = &[

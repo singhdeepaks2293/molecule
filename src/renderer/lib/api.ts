@@ -810,6 +810,24 @@ export interface RendererApi {
   sotSnapshotList(req?: any): Promise<ApiResult<any>>;
   sotSnapshotCreate(req?: any): Promise<ApiResult<any>>;
   sotExport(req?: any): Promise<ApiResult<any>>;
+  spineChangesetCreate(req?: any): Promise<ApiResult<any>>;
+  spineChangesetList(req?: any): Promise<ApiResult<any>>;
+  spineChangesetGet(req?: any): Promise<ApiResult<any>>;
+  spineChangesetPlan(req?: any): Promise<ApiResult<any>>;
+  spineChangesetSubmit(req?: any): Promise<ApiResult<any>>;
+  spineChangesetApprove(req?: any): Promise<ApiResult<any>>;
+  spineChangesetReject(req?: any): Promise<ApiResult<any>>;
+  spineChangesetCancel(req?: any): Promise<ApiResult<any>>;
+  spineTargetList(req?: any): Promise<ApiResult<any>>;
+  spineRunStart(req?: any): Promise<ApiResult<any>>;
+  spineRunList(req?: any): Promise<ApiResult<any>>;
+  spineRunGet(req?: any): Promise<ApiResult<any>>;
+  spineRunReconcile(req?: any): Promise<ApiResult<any>>;
+  spineLeaseList(req?: any): Promise<ApiResult<any>>;
+  spineLeaseRelease(req?: any): Promise<ApiResult<any>>;
+  spineJournalList(req?: any): Promise<ApiResult<any>>;
+  spineReconcile(req?: any): Promise<ApiResult<any>>;
+  spineDriverList(req?: any): Promise<ApiResult<any>>;
   createApiToken(req?: any): Promise<ApiResult<any>>;
   listApiTokens(req?: any): Promise<ApiResult<any>>;
   revokeApiToken(req?: any): Promise<ApiResult<any>>;
@@ -3251,6 +3269,24 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     sotSnapshotList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotSnapshotList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     sotSnapshotCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotSnapshotCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     sotExport: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotExport({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineChangesetCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineChangesetCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineChangesetList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineChangesetList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineChangesetGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineChangesetGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineChangesetPlan: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineChangesetPlan({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineChangesetSubmit: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineChangesetSubmit({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineChangesetApprove: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineChangesetApprove({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineChangesetReject: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineChangesetReject({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineChangesetCancel: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineChangesetCancel({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineTargetList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineTargetList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineRunStart: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineRunStart({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineRunList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineRunList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineRunGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineRunGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineRunReconcile: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineRunReconcile({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineLeaseList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineLeaseList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineLeaseRelease: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineLeaseRelease({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineJournalList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineJournalList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineReconcile: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineReconcile({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    spineDriverList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineDriverList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     createApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).createApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listApiTokens: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listApiTokens({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     revokeApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).revokeApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

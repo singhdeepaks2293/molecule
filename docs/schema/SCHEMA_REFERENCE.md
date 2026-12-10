@@ -23,8 +23,9 @@ counting the code, not by copying a doc.
 | `07-scripts.md` | Scripts (#31) | `qapp.*` RPC, permissions, sandbox, catalogue action, events (migration v34) |
 | `08-assurance.md` | Intent checks (#82) | `assurance.*` RPC, spec shape, verdicts, schedules (schema v35, catalogue v7) |
 | `09-git.md` | Git module (#78) | `git.*` RPC (incl. transport, S3 consumers, S4 backup/restore/gc/quarantine), tables v36+v38+v39+v41, broker layout/caps, protection, push operations, smart HTTP S2 (default off), catalogue v8 `git.read`, events incl. diverged dedup, search-names-only, GUI routes incl. Backup tab |
-| `10-public-api.md` | Public API + tokens (#34) | T1 token core + T2 git transport: `api.token.*`/`api.posture.*` RPC, tables v37-v40, 23-scope Rust allowlist (incl. `sot:read/write`, #83 T1), `api:admin` (72 permissions), git smart HTTP default off, REST T3 substrate meta/health/openapi default off |
+| `10-public-api.md` | Public API + tokens (#34) | T1 token core + T2 git transport: `api.token.*`/`api.posture.*` RPC, tables v37-v40, 25-scope Rust allowlist (incl. `sot:read/write` #83 T1, `spine:read/write` #83 T2), `api:admin` (76 permissions), git smart HTTP default off, REST T3 substrate meta/health/openapi default off |
 | `11-sot.md` | Source of Truth core (#83 T1) | `sot.*` RPC (55), tables v42, `sot:read/write/admin`, natural keys 409, ETag/If-Match 428/412, canonical snapshots, CSV export, provenance/observed sidecar, inventory migration, REST `/api/v1/sot/*`, GUI `/app/sot/*` |
+| `12-spine.md` | Changeset spine (#83 T2) | `spine.*` RPC (18), tables v43, `spine:read/write/approve/admin`, immutable manifest+baseline invalidation, leases/fencing, write-ahead journal, unknown/reconcile, noop driver, REST `/api/v1/spine/*` (no approve route), GUI `/app/spine` |
 
 ## Verified inventory counts
 

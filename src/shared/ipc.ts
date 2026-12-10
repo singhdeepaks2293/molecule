@@ -1113,6 +1113,24 @@ export type MoleculeMethod =
   | "sot.snapshot.list"
   | "sot.snapshot.get"
   | "sot.export"
+  | "spine.changeset.create"
+  | "spine.changeset.list"
+  | "spine.changeset.get"
+  | "spine.changeset.plan"
+  | "spine.changeset.submit"
+  | "spine.changeset.approve"
+  | "spine.changeset.reject"
+  | "spine.changeset.cancel"
+  | "spine.target.list"
+  | "spine.run.start"
+  | "spine.run.list"
+  | "spine.run.get"
+  | "spine.run.reconcile"
+  | "spine.lease.list"
+  | "spine.lease.release"
+  | "spine.journal.list"
+  | "spine.reconcile"
+  | "spine.driver.list"
   | "git.repo.list"
   | "git.repo.get"
   | "git.repo.create"
@@ -1788,6 +1806,24 @@ export interface MoleculeApi {
   sotSnapshotList(req: any): Promise<ApiResult<any>>;
   sotSnapshotCreate(req: any): Promise<ApiResult<any>>;
   sotExport(req: any): Promise<ApiResult<any>>;
+  spineChangesetCreate(req: any): Promise<ApiResult<any>>;
+  spineChangesetList(req: any): Promise<ApiResult<any>>;
+  spineChangesetGet(req: any): Promise<ApiResult<any>>;
+  spineChangesetPlan(req: any): Promise<ApiResult<any>>;
+  spineChangesetSubmit(req: any): Promise<ApiResult<any>>;
+  spineChangesetApprove(req: any): Promise<ApiResult<any>>;
+  spineChangesetReject(req: any): Promise<ApiResult<any>>;
+  spineChangesetCancel(req: any): Promise<ApiResult<any>>;
+  spineTargetList(req: any): Promise<ApiResult<any>>;
+  spineRunStart(req: any): Promise<ApiResult<any>>;
+  spineRunList(req: any): Promise<ApiResult<any>>;
+  spineRunGet(req: any): Promise<ApiResult<any>>;
+  spineRunReconcile(req: any): Promise<ApiResult<any>>;
+  spineLeaseList(req: any): Promise<ApiResult<any>>;
+  spineLeaseRelease(req: any): Promise<ApiResult<any>>;
+  spineJournalList(req: any): Promise<ApiResult<any>>;
+  spineReconcile(req: any): Promise<ApiResult<any>>;
+  spineDriverList(req: any): Promise<ApiResult<any>>;
   getQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: { sessionId: string } & QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { sessionId: string; id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;

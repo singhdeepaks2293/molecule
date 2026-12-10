@@ -31,7 +31,7 @@ fn post(e:&E,path:&str,token:&str,body:Value,key:Option<&str>,ifm:Option<&str>)-
  // plaintext non-loopback refused, loopback ok
  assert_eq!(http(&e,"/api/v1/meta",Some(&token),"192.168.1.50")["status"],403);
  let meta=http(&e,"/api/v1/meta",Some(&token),"127.0.0.1");
- assert_eq!(meta["status"],200,"{meta}");assert_eq!(meta["body"]["schemaVersion"],42);
+ assert_eq!(meta["status"],200,"{meta}");assert_eq!(meta["body"]["schemaVersion"],43);
  assert_eq!(meta["headers"]["x-request-id"],"req-1");
  assert_eq!(http(&e,"/api/v1/meta",None,"127.0.0.1")["status"],401);
  assert_eq!(http(&e,"/api/v1/meta",Some("mol_0000000000000000_0000000000000000000000000000000000000000000000000000000000000000"),"127.0.0.1")["status"],401);

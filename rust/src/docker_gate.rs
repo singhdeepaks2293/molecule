@@ -1484,6 +1484,10 @@ pub const READ_METHODS: &[&str] = &[
     "sot.customField.get","sot.customField.listValues","sot.tag.list",
     "sot.provenance.list","sot.observed.list","sot.snapshot.list",
     "sot.snapshot.get","sot.export",
+    // Spine #83 T2 reads.
+    "spine.changeset.list","spine.changeset.get","spine.target.list",
+    "spine.run.list","spine.run.get","spine.lease.list",
+    "spine.journal.list","spine.driver.list",
     "app.ping",
     "app.getStatus",
     "health.list",
@@ -1674,6 +1678,11 @@ pub const WRITE_METHODS: &[&str] = &[
     "sot.customField.setValue","sot.tag.create","sot.tag.delete",
     "sot.tag.assign","sot.tag.unassign","sot.provenance.setAuthority",
     "sot.observed.record","sot.snapshot.create",
+    // Spine #83 T2 writes (fail closed while gated).
+    "spine.changeset.create","spine.changeset.plan","spine.changeset.submit",
+    "spine.changeset.approve","spine.changeset.reject","spine.changeset.cancel",
+    "spine.run.start","spine.run.reconcile","spine.lease.release",
+    "spine.reconcile",
     "auth.setupFirstAdmin",
     "auth.login",
     "auth.mfaChallenge",
