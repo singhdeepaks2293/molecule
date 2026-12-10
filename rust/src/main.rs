@@ -31,6 +31,7 @@ mod migrations;
 mod qapp;
 mod relay;
 mod search;
+mod tokens;
 mod secret_scan;
 mod update;
 mod vault;

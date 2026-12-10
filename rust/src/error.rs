@@ -87,6 +87,9 @@ pub enum ErrorCode {
     /// after the update instead of losing the request silently.
     #[serde(rename = "MAINTENANCE_MODE")]
     MaintenanceMode,
+    /// #34: per-token / auth-failure rate bucket exhausted.
+    #[serde(rename = "RATE_LIMITED")]
+    RateLimited,
     #[serde(rename = "UNKNOWN")]
     Unknown,
 }

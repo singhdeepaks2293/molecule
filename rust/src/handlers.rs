@@ -685,6 +685,9 @@ pub const KNOWN_METHODS: &[&str] = &[
     "git.tree.list","git.file.get","git.commit.list","git.commit.get","git.diff.get",
     "git.ref.list","git.protection.list","git.protection.set","git.push_operations.list",
     "git.clone_info","git.consumer.commit","git.backup.create","git.backup.list","git.reconcile",
+    "api.token.create","api.token.list","api.token.revoke","api.token.revokeAll",
+    "api.token.releaseQuarantine","api.token.verify","api.token.policy.get",
+    "api.token.policy.set","api.token.sweep",
 ];
 
 pub fn is_known_method(method: &str) -> bool {
@@ -711,6 +714,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         }
     }
     if method.starts_with("inventory.") { return match method { "inventory.list"=>crate::inventory::list(engine,params),"inventory.get"=>crate::inventory::get_one(engine,params),"inventory.create"=>crate::inventory::create(engine,params),"inventory.update"=>crate::inventory::update(engine,params),"inventory.delete"=>crate::inventory::delete(engine,params),"inventory.observe"=>crate::inventory::observe(engine,params),"inventory.validateStepIo"=>crate::inventory::validate_step_io(engine,params),_=>Err(ApiError::validation("unknown inventory method")) }; }
+    if method.starts_with("api.token.") {
+        return crate::tokens::dispatch(engine, method, params);
+    }
     if method.starts_with("git.") {
         return crate::git::dispatch(engine, method, params);
     }

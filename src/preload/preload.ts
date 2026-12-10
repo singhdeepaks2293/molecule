@@ -781,6 +781,13 @@ const api: MoleculeApi = {
   setGitProtection: (req: any) => invoke<any>("git.protection.set", { ...req }),
   listGitPushOperations: (req: any) => invoke<any>("git.push_operations.list", { ...req }),
   getGitCloneInfo: (req: any) => invoke<any>("git.clone_info", { ...req }),
+  createApiToken: (req: any) => invoke<any>("api.token.create", { ...req }),
+  listApiTokens: (req: any) => invoke<any>("api.token.list", { ...req }),
+  revokeApiToken: (req: any) => invoke<any>("api.token.revoke", { ...req }),
+  revokeAllApiTokens: (req: any) => invoke<any>("api.token.revokeAll", { ...req }),
+  releaseApiTokenQuarantine: (req: any) => invoke<any>("api.token.releaseQuarantine", { ...req }),
+  getApiTokenPolicy: (req: any) => invoke<any>("api.token.policy.get", { ...req }),
+  setApiTokenPolicy: (req: any) => invoke<any>("api.token.policy.set", { ...req }),
   listWorkflowDefinitions: (req: { sessionId: string; enabled?: boolean }) =>
     invoke<WorkflowDefinition[]>("workflow.definition.list", { ...req }),
   getWorkflowDefinition: (req: { sessionId: string; id: string; version?: number }) =>

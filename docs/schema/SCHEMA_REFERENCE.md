@@ -23,6 +23,7 @@ counting the code, not by copying a doc.
 | `07-scripts.md` | Scripts (#31) | `qapp.*` RPC, permissions, sandbox, catalogue action, events (migration v34) |
 | `08-assurance.md` | Intent checks (#82) | `assurance.*` RPC, spec shape, verdicts, schedules (schema v35, catalogue v7) |
 | `09-git.md` | Git module (#78) | `git.*` RPC (17 methods), tables v36, broker layout/caps, protection, push operations, token contract (S2), catalogue v8 `git.read`, events, search-names-only, GUI routes |
+| `10-public-api.md` | Public API + tokens (#34) | T1 token core: `api.token.*` RPC, tables v37, 21-scope Rust allowlist, `api:admin` (69 permissions), no transport enabled |
 
 ## Verified inventory counts
 

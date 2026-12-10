@@ -117,6 +117,10 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "git:read",
     "git:write",
     "git:admin",
+    // API tokens #34 T1: narrow Admin-only token administration
+    // (cross-user list/revoke, service-account mint, policy,
+    // posture, quarantine release). Never token-grantable.
+    "api:admin",
 ];
 
 /// Built-in roles: (name, permissions, description).

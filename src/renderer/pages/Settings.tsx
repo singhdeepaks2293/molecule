@@ -18,6 +18,7 @@ import {
   type UpdaterStatus,
 } from "../lib/api";
 import { useToast } from "../lib/toast";
+import { ApiTokensPanel } from "./ApiTokens";
 import {
   combineValidators,
   matchesPattern,
@@ -48,6 +49,7 @@ const TABS = [
   { id: "application", label: "Application" },
   { id: "operational", label: "Operational" },
   { id: "updates", label: "Updates" },
+  { id: "api-tokens", label: "API Tokens" },
 ] as const;
 
 type TabId = (typeof TABS)[number]["id"];
@@ -96,6 +98,7 @@ const TAB_FIELDS: Record<TabId, FieldConfig[]> = {
   ],
   // The Updates tab has no settings form fields (see TAB_INITIAL).
   updates: [],
+  "api-tokens": [],
 };
 
 const TAB_INITIAL: Record<TabId, Record<string, string>> = {
@@ -104,6 +107,7 @@ const TAB_INITIAL: Record<TabId, Record<string, string>> = {
   // The Updates tab has no settings form fields; it renders its own
   // panel (self-update #35) instead of the form.
   updates: {},
+  "api-tokens": {},
 };
 
 const TAB_VALIDATORS: Record<TabId, Record<string, ReturnType<typeof wholeNumber>>> = {
@@ -114,6 +118,7 @@ const TAB_VALIDATORS: Record<TabId, Record<string, ReturnType<typeof wholeNumber
     sessionWarningMinutes: wholeNumber("Session expiry warning"),
   },
   updates: {},
+  "api-tokens": {},
 };
 
 function useSettingsTabForm(
@@ -1317,6 +1322,7 @@ export function SettingsPage() {
   // The Updates tab has no settings form; its panel renders instead
   // of a form, but the tab machinery expects a form per tab.
   const updatesForm = useSettingsTabForm("updates", () => undefined);
+  const apiTokensForm = useSettingsTabForm("api-tokens", () => undefined);
 
   // Seed the engine-stored fields from the loaded settings. A-D3:
   // re-baseline to the seeded values (same fix as AuthPolicies), so
@@ -1340,6 +1346,7 @@ export function SettingsPage() {
     application: applicationForm,
     operational: operationalForm,
     updates: updatesForm,
+    "api-tokens": apiTokensForm,
   };
   const form = forms[active];
 
@@ -1409,7 +1416,11 @@ export function SettingsPage() {
         </p>
       ) : null}
       <Tabs tabs={[...TABS]} active={active} onChange={(id) => requestTab(id as TabId)} />
-      {active === "updates" ? (
+      {active === "api-tokens" ? (
+        <Card title="API Tokens">
+          <ApiTokensPanel />
+        </Card>
+      ) : active === "updates" ? (
         <Card title="Updates">
           <UpdatesPanel appVersion={status?.appVersion ?? null} />
         </Card>

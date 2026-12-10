@@ -1,0 +1,107 @@
+# Public API + API tokens (issue #34, plan v2, schema v37)
+
+One token system, two future consumers: Git smart HTTP (#78 S2, Basic
+auth `username:mol_…`) and the public REST API `/api/v1` (Bearer).
+**T1 ships the token core only — no transport is enabled.** Git HTTP
+stays flag-off, there is no `/api/v1` listener, and the GUI says so.
+T2 = Git transport, T3 = API substrate, T4 = read resources,
+T5 = run-start writes.
+
+## Token format & storage (§6.1)
+
+`mol_<prefix>_<secret>` — prefix 16 hex chars stored clear for
+lookup/display, secret 256-bit hex shown **once** at creation, stored
+as `SHA-256(salt:secret)` with a per-token 128-bit salt,
+constant-time compare, never logged, never in a URL, never in
+audit/events (audit carries token id + prefix + scopes + expiry
+only — never secret, hash or salt).
+
+Migration **v37** (additive): `api_tokens`, `api_token_policy`
+singleton, `api_posture` (surfaces `api`/`git` seeded disabled).
+Permission `api:admin` Admin-only (68 → 69). Rollback below v37:
+tables absent, all tokens stop authenticating; re-upgrade from a
+pre-v37 backup starts with zero tokens — no resurrection.
+
+## Grantable scopes (§6.3, deny-by-default)
+
+Rust const `TOKEN_GRANTABLE_PERMISSIONS` in `rust/src/tokens.rs` —
+exactly **21** scopes, read/run plus `git:write` as the sole write
+exception:
+
+`aaa.intent:read`, `device:backup:read`, `itsm.incident:read`,
+`itsm.change:read`, `itsm.problem:read`, `itsm.request:read`,
+`itsm.cmdb:read`, `itsm.catalog:read`, `itsm.sla:read`,
+`itsm.knowledge:read`, `itsm.approval:read`, `events:read`,
+`workflow:read`, `relay:read`, `checks:read`, `qapp:read`,
+`qapp:run`, `assurance:read`, `assurance:run`, `git:read`,
+`git:write`.
+
+Anything unlisted is denied at mint (422 naming the scope) and
+treated as absent at verify — including all `*:admin`, `audit:read`,
+`secret:reference:read`, `vault:*`, `update:admin`, `git:admin`,
+`api:admin` itself, and permissions added later. Adding a scope =
+reviewed plan version + const + docs in one commit.
+
+## Lifecycle (§6.2, §6.4–6.6)
+
+- **Self-mint**: any signed-in user, session only, own tokens,
+  scopes ⊆ allowlist ∩ own live permissions. **`api:admin`** is
+  narrow: list/revoke others' tokens, mint for service accounts
+  (explicit `serviceAccount=true` attestation, created-by recorded;
+  human users self-mint), set policy (tighten-only), posture,
+  quarantine release. `api:admin` confers no data access.
+- **Expiry mandatory**: default 90 d, max 365 d (policy may shorten).
+  No never-expires. Expired/revoked/quarantined/unknown/bad-secret
+  are indistinguishable to the caller (`invalid token`).
+- **Revocation immediate.** Rotation = create-new/revoke-old.
+- **Owner-intersect at every verify**: effective scopes = stored ∩
+  allowlist ∩ owner's *live* role permissions; owner demoted ⇒
+  token shrinks; owner disabled/deleted ⇒ token dead. Approver (no
+  git permission) cannot mint a usable git token.
+- **Quarantine**: a token whose stored instance id differs from the
+  running instance (restored/cloned DB) is quarantined on verify,
+  denied, releasable only by `api:admin`. Malformed hash/salt
+  denies, never guess-verifies.
+- **Limits**: max 20 active tokens/user (policy may lower), name
+  ≤ 80 chars, repo allowlist ≤ 100. Rate substrate: in-memory
+  fixed-window buckets 600 read / 120 run / 60 git per minute per
+  token (policy may lower), auth-failure bucket per source+prefix;
+  `RATE_LIMITED` error. Restart resets buckets.
+- **Cleanup sweep** (`api.token.sweep`, api:admin): wipe hash/salt
+  of revoked/expired tokens after 30 d, purge tombstones after 1 y,
+  expire plaintext acks; aggregate-count audit.
+- Last-used tracked at minute granularity; GUI flags never-used,
+  stale (>90 d) and expiring-soon (≤14 d) tokens.
+
+## RPC surface (internal, session-only management)
+
+| Method | Who | Notes |
+|---|---|---|
+| `api.token.create` | session (self; api:admin + serviceAccount for others) | returns token once + warning |
+| `api.token.list` | session (own; `all:true` api:admin) | metadata only, grantable scopes, policy, posture |
+| `api.token.revoke` / `revokeAll` | owner or api:admin | immediate |
+| `api.token.releaseQuarantine` | api:admin | re-homes instance id |
+| `api.token.policy.get` / `set` | session / api:admin | set is tighten-only |
+| `api.token.sweep` | api:admin | §6.6 cleanup |
+| `api.token.verify` | **internal only** | see below |
+
+Token auth is refused on session surfaces by construction (a
+`mol_…` value never matches a session hash), so a token can never
+mint, manage or widen tokens. Session auth will be refused on
+`/api/v1` and git endpoints when those transports land (T2/T3).
+
+`api.token.verify` is the engine-side verification path for T2/T3
+(username binding, required-scope and repo-allowlist checks, rate
+bucket, audit actor `api-token:<id>`). In T1 it is session-gated so
+the web bridge cannot be used as a token oracle; **T2 must give the
+web tier its own internal authentication before calling verify
+without a session**, and must not expose verify on any public
+surface.
+
+## Transport posture (not enabled in T1)
+
+Defaults: API disabled, loopback bind; Git HTTP flag off. LAN use
+requires reverse-proxy HTTPS (preferred) or the expiring (≤30 d),
+per-surface, audited plaintext acknowledgement of plan §5.3 —
+tokens over plain HTTP on a LAN are sniffable by anyone on the
+segment. The GUI token panel carries this warning permanently.

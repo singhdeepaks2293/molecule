@@ -58,6 +58,7 @@ export type ErrorCode =
    *  progress) and refuses NEW workflow executions until the update
    *  is promoted, rolled back, or cancelled (#35). */
   | "MAINTENANCE_MODE"
+  | "RATE_LIMITED"
   | "UNKNOWN";
 
 export interface ApiError {
@@ -1074,6 +1075,13 @@ export type MoleculeMethod =
   | "git.protection.set"
   | "git.push_operations.list"
   | "git.clone_info"
+  | "api.token.create"
+  | "api.token.list"
+  | "api.token.revoke"
+  | "api.token.revokeAll"
+  | "api.token.releaseQuarantine"
+  | "api.token.policy.get"
+  | "api.token.policy.set"
   | "workflow.definition.list"
   | "workflow.definition.get"
   | "workflow.definition.enable"
@@ -1640,6 +1648,14 @@ export interface MoleculeApi {
   setGitProtection(req: any): Promise<ApiResult<any>>;
   listGitPushOperations(req: any): Promise<ApiResult<any>>;
   getGitCloneInfo(req: any): Promise<ApiResult<any>>;
+  // #34 API tokens T1: docs/schema/10-public-api.md (verify is internal-only, not exposed)
+  createApiToken(req: any): Promise<ApiResult<any>>;
+  listApiTokens(req: any): Promise<ApiResult<any>>;
+  revokeApiToken(req: any): Promise<ApiResult<any>>;
+  revokeAllApiTokens(req: any): Promise<ApiResult<any>>;
+  releaseApiTokenQuarantine(req: any): Promise<ApiResult<any>>;
+  getApiTokenPolicy(req: any): Promise<ApiResult<any>>;
+  setApiTokenPolicy(req: any): Promise<ApiResult<any>>;
   getQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: { sessionId: string } & QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { sessionId: string; id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
