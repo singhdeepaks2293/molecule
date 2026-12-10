@@ -380,7 +380,10 @@ test('bootstrapPromoted final health proof: unhealthy candidate never recorded p
   const dir = tmp();
   const journal = new Journal(path.join(dir, 'j.jsonl')); journal.load();
   const calls = [];
-  const sc = { cfg: { journalDir: dir, projectName: 'molecule', service: 'molecule-web' },
+  fs.writeFileSync(path.join(dir, '.env'),
+    `MOLECULE_IMAGE=molecule-web:${CAND.slice(0, 12)}\nMOLECULE_START_MAINTENANCE=0\n`);
+  const sc = { cfg: { journalDir: dir, projectName: 'molecule', service: 'molecule-web',
+      projectDirectory: dir },
     journal, journalError: null, needsOperator: true,
     gate: { gatePresent: () => false,
       readAttestation: () => ({ attestationSeq: 1, gateState: 'absent' }),

@@ -353,6 +353,14 @@ export class DockerClient {
       { timeoutMs: CONTAINER_CREATE_TIMEOUT_MS });
     return created.Id;
   }
+  // Update a container's restart policy in place (POST
+  // /containers/{id}/update). Used to arm an adopted self-swap
+  // helper created under the old RestartPolicy=no with the
+  // unless-stopped policy before (re)starting it (#80 round 2).
+  updateRestartPolicy(id, restartPolicy) {
+    return this.request('POST', `/containers/${encodeURIComponent(id)}/update`,
+      { RestartPolicy: restartPolicy });
+  }
   startContainer(id) {
     return this.lifecycle(id, 'POST', `/containers/${encodeURIComponent(id)}/start`,
       (c) => !!c?.State?.Running);

@@ -23,6 +23,22 @@ export const SELFSWAP_ACTIVE_PHASES = ['pull', 'build-updater', 'intent-prepared
   'helper-started', 'stop-old', 'rename-old', 'create-new', 'start-new',
   'health', 'retag', 'remove-old', 'rollback'];
 export const SELFSWAP_TERMINAL_PHASES = ['complete', 'rolled-back', 'failed', 'operator-recovery', 'skipped'];
+// Helper restart policy (#80 round 2, ChatGPT+Qwen reconciled):
+// unless-stopped, so a daemon/host restart while the helper was
+// running resumes the swap even when no sidecar is alive to
+// relaunch it (mid stop-old/create-new) — on-failure does not
+// guarantee that. The loop hazard of unless-stopped (it restarts
+// on ANY exit, including terminal exit 0) is removed by the
+// helper itself: before exiting on a terminal phase it disarms
+// its own policy to 'no' via the Docker API
+// (disarmHelperRestartPolicy), then exits 0. If disarm fails, the
+// restart simply re-reads the terminal state and retries the
+// disarm — no Docker mutations re-run. Non-terminal exceptions
+// exit non-zero and resume; the helper bounds repeated
+// exceptions (attempt counter in the journal dir, disarm after
+// 5) so a crash loop terminates instead of spinning.
+export const HELPER_RESTART_POLICY = { Name: 'unless-stopped' };
+export const HELPER_MAX_EXCEPTION_ATTEMPTS = 5;
 export const CHECKSUM_KEYS = ['DOCKER_CLI_SHA256', 'COMPOSE_CLI_SHA256'];
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const COMMIT_RE = /^[0-9a-f]{40}$/;
@@ -85,7 +101,7 @@ function containerName(c) { return (c?.Name || c?.Names?.[0] || '').replace(/^\/
 
 // Normalized config identity: the fields that must survive a swap /
 // rollback exactly (image excluded — that is what changes).
-export function configIdentity(inspect) {
+export function configIdentity(inspect, { imageEnv = [], imageLabels = {} } = {}) {
   const cfg = inspect?.Config || {}; const host = inspect?.HostConfig || {};
   // Image-baked identity (MOLECULE_COMMIT env, OCI revision label,
   // injected updater identity) changes with the image by design and
@@ -93,12 +109,24 @@ export function configIdentity(inspect) {
   // replacement inherited the OLD commit env/label, so the candidate
   // container reported a stale revision and hash comparisons were
   // comparing identity, not configuration).
+  // Base-image env/labels are subtracted the same way (#80 round 2
+  // P2, Qwen): bases are tag-pinned (node:24-bookworm-slim), so a
+  // base refresh between the old build and the candidate changes
+  // inherited NODE_VERSION/PATH/etc. in the candidate container's
+  // merged Config.Env — hashing those rolled back a healthy
+  // candidate on config-hash mismatch. Only exact entries the
+  // container's own image declares are subtracted; operator/compose
+  // env (not in the image, or overridden to a different value)
+  // still hashes exactly.
+  const inheritedEnv = new Set(imageEnv || []);
   const env = (cfg.Env || []).filter((e) =>
+    !inheritedEnv.has(e) &&
     !/^(MOLECULE_UPDATER_(IMAGE_ID|COMMIT)|MOLECULE_COMMIT)=/.test(e)).sort();
   return {
     env, labels: Object.fromEntries(Object.entries(cfg.Labels || {})
-      .filter(([k]) => k !== 'molecule.update.selfswap' &&
-        k !== 'org.opencontainers.image.revision')),
+      .filter(([k, v]) => k !== 'molecule.update.selfswap' &&
+        k !== 'org.opencontainers.image.revision' &&
+        !(k in (imageLabels || {}) && imageLabels[k] === v))),
     entrypoint: cfg.Entrypoint || null,
     cmd: cfg.Cmd || null, user: cfg.User || '',
     binds: [...(host.Binds || [])].sort(),
@@ -110,15 +138,25 @@ export function configIdentity(inspect) {
     networks: Object.keys(inspect?.NetworkSettings?.Networks || {}).sort(),
   };
 }
-export const configHash = (inspect) => sha256hex(canonicalJSON(configIdentity(inspect)));
+export const configHash = (inspect, opts) => sha256hex(canonicalJSON(configIdentity(inspect, opts)));
 
 // Create-spec for the replacement updater: old container's exact
 // config, candidate image, identity env for the health gate, network
 // aliases preserved (molecule-updater DNS on the internal network).
-export function replacementSpec(oldInspect, { candidateImageId, candidateCommit }) {
+export function replacementSpec(oldInspect, { candidateImageId, candidateCommit,
+    oldImageEnv = [], oldImageLabels = {} }) {
   const cfg = oldInspect.Config || {}; const host = oldInspect.HostConfig || {};
+  // Drop env/labels inherited from the OLD image (#80 round 2 P2):
+  // copying them into the spec would pin stale base values
+  // (NODE_VERSION etc.) over the candidate image's own defaults.
+  // Operator/compose entries survive; candidate image defaults
+  // merge in at create.
+  const inheritedEnv = new Set(oldImageEnv || []);
   const env = (cfg.Env || []).filter((e) =>
+    !inheritedEnv.has(e) &&
     !/^(MOLECULE_UPDATER_(IMAGE_ID|COMMIT)|MOLECULE_COMMIT)=/.test(e));
+  const labels = Object.fromEntries(Object.entries(cfg.Labels || {})
+    .filter(([k, v]) => !(k in (oldImageLabels || {}) && oldImageLabels[k] === v)));
   env.push(`MOLECULE_UPDATER_IMAGE_ID=${candidateImageId}`);
   env.push(`MOLECULE_UPDATER_COMMIT=${candidateCommit}`);
   env.push(`MOLECULE_COMMIT=${candidateCommit}`);
@@ -129,7 +167,7 @@ export function replacementSpec(oldInspect, { candidateImageId, candidateCommit 
   return {
     Image: candidateImageId,
     Env: env,
-    Labels: { ...(cfg.Labels || {}), 'molecule.update.selfswap': 'true',
+    Labels: { ...labels, 'molecule.update.selfswap': 'true',
       'org.opencontainers.image.revision': candidateCommit },
     Entrypoint: cfg.Entrypoint || undefined,
     Cmd: cfg.Cmd || undefined,
@@ -173,10 +211,34 @@ export function helperSpec({ candidateImageId, operationId, journalVolume, proje
       SecurityOpt: ['no-new-privileges:true'],
       ReadonlyRootfs: true,
       Tmpfs: { '/tmp': 'rw,noexec,nosuid,size=64m' },
-      RestartPolicy: { Name: 'no' },
+      RestartPolicy: { ...HELPER_RESTART_POLICY },
       NetworkMode: internalNetwork || undefined,
     },
   };
+}
+
+// Arm the bounded on-failure policy on an adopted helper created
+// under the old RestartPolicy=no before (re)starting it, so a
+// later kill/daemon restart resumes it instead of stranding the
+// swap (#80 round 2). Best-effort when the client cannot update:
+// the relaunch path remains the backstop.
+export async function armHelperRestartPolicy(docker, helperId) {
+  if (!helperId || typeof docker?.updateRestartPolicy !== 'function') {
+    return { armed: false, reason: 'updateRestartPolicy unavailable' };
+  }
+  await docker.updateRestartPolicy(helperId, { ...HELPER_RESTART_POLICY });
+  return { armed: true };
+}
+
+// Disarm before terminal exit: unless-stopped would otherwise
+// restart a finished helper forever. Called by the helper on
+// itself (hostname = container ID) for every terminal phase.
+export async function disarmHelperRestartPolicy(docker, helperId) {
+  if (!helperId || typeof docker?.updateRestartPolicy !== 'function') {
+    return { disarmed: false, reason: 'updateRestartPolicy unavailable' };
+  }
+  await docker.updateRestartPolicy(helperId, { Name: 'no' });
+  return { disarmed: true };
 }
 
 async function defaultHealthProbe({ expectedImageId, expectedCommit, journalSeqAtIntent,
@@ -331,11 +393,27 @@ export class SelfSwapMachine {
     if (this.crashAfter === phase) throw new Error(`simulated crash after ${phase}`);
     return state;
   }
-  async byName(name) {
-    const list = await this.docker.listContainers({ all: true });
+  async byName(name, { timeoutMs = null } = {}) {
+    const opts = timeoutMs ? { timeoutMs } : {};
+    const list = await this.docker.listContainers({ all: true, ...opts });
     const hit = (list || []).find((c) => containerName(c) === name ||
       (c.Names || []).some((n) => n.replace(/^\//, '') === name));
-    return hit ? this.docker.inspectContainer(hit.Id) : null;
+    return hit ? this.docker.inspectContainer(hit.Id, opts) : null;
+  }
+  // Config hash with the container's OWN image env/labels
+  // subtracted (#80 round 2 P2): state.configHash was computed the
+  // same way from the old container + old image, so a base-image
+  // refresh between builds cannot mismatch a healthy candidate,
+  // and the restored previous hashes against the old image again.
+  // Legacy states without recorded image env hash unsubtracted on
+  // both sides (configEnvSubtracted !== true).
+  hashFor(state, inspect) {
+    if (state.configEnvSubtracted !== true) return configHash(inspect);
+    const isCandidate = inspect?.Image && inspect.Image === state.candidateImageId;
+    return configHash(inspect, {
+      imageEnv: isCandidate ? (state.candidateImageEnv || []) : (state.oldImageEnv || []),
+      imageLabels: isCandidate ? (state.candidateImageLabels || {}) : (state.oldImageLabels || {}),
+    });
   }
   async waitHealth(state, imageId, commit, opts = {}) {
     const deadline = Date.now() + this.healthTimeoutMs;
@@ -385,20 +463,29 @@ export class SelfSwapMachine {
     const spec = replacementSpec(state.oldInspect, state);
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const created = await this.docker.createContainer(state.containerName, spec);
+        const created = await this.docker.createContainer(state.containerName, spec,
+          { timeoutMs: 180000 });
         return { Id: created.Id || created.id, adopted: false, retried: attempt > 0 };
       } catch (e) {
         if (!(e.timeout || /timed out/i.test(e.message || '') || e.status === 409)) throw e;
+        // Per-attempt cap + overall lookup deadline (#80 round 2
+        // P2): each list/inspect is capped at 30s (generic budget
+        // is 180s) and the whole reconciliation at ~90s, so a
+        // stalled daemon cannot stretch adoption polling for
+        // 45 x 180s while the canonical name is in limbo.
         let found = null;
-        for (let i = 0; i < 45 && !found; i++) {
-          found = await this.byName(state.containerName).catch(() => null);
+        const lookupDeadline = Date.now() + 90000;
+        for (let i = 0; i < 45 && !found && Date.now() < lookupDeadline; i++) {
+          const remaining = lookupDeadline - Date.now();
+          found = await this.byName(state.containerName,
+            { timeoutMs: Math.min(30000, Math.max(1, remaining)) }).catch(() => null);
           if (!found && this.pollMs) await sleep(Math.min(this.pollMs, 2000));
         }
         if (found) {
           const problems = [];
           if (found.Image !== state.candidateImageId) problems.push(`image ${found.Image} != candidate ${state.candidateImageId}`);
           if ((found.Config?.Labels || {})['molecule.update.selfswap'] !== 'true') problems.push('missing selfswap label');
-          if (configHash(found) !== state.configHash) problems.push('config hash mismatch');
+          if (this.hashFor(state, found) !== state.configHash) problems.push('config hash mismatch');
           if (problems.length) {
             throw new Error(`canonical container ${found.Id} exists after create timeout/conflict but is not the exact replacement (${problems.join('; ')}); refusing to adopt or delete it`);
           }
@@ -454,7 +541,7 @@ export class SelfSwapMachine {
       return this.ambiguous(state, `canonical container image ${canonical.Image} is not the candidate`);
     }
     state.newContainerId = canonical.Id;
-    if (configHash(canonical) !== state.configHash) {
+    if (this.hashFor(state, canonical) !== state.configHash) {
       throw new Error('new updater config does not match the old config snapshot');
     }
     if (!canonical.State?.Running) {
@@ -531,7 +618,7 @@ export class SelfSwapMachine {
     if (restored.Image !== state.oldImageId) {
       return this.ambiguous(state, `restored container image ${restored.Image} != old ${state.oldImageId}`);
     }
-    if (configHash(restored) !== state.configHash) {
+    if (this.hashFor(state, restored) !== state.configHash) {
       return this.ambiguous(state, 'restored updater config differs from the snapshot');
     }
     if (!restored.State?.Running) await d.startContainer(restored.Id);
@@ -756,27 +843,55 @@ export class SelfSwapStarter {
     // The canonical updater is the running, non-previous one;
     // multiple RUNNING canonical containers still refuse.
     const nameOf = (c) => (c.Names?.[0] || c.Name || '').replace(/^\//, '');
-    const isPrevious = (c) => /-previous-[0-9a-f]{8}$/.test(nameOf(c));
+    // Previous suffix is `-previous-<operationId slice>`; operation
+    // IDs are not hex-only (e.g. op-12345), so the old
+    // -previous-[0-9a-f]{8} pattern missed retained containers and
+    // a stopped canonical lookup could pick the previous one
+    // (#80 round 2 P2). Any `-previous-<suffix>` tail is previous;
+    // the canonical compose name never carries it.
+    const isPrevious = (c) => /-previous-[^/]+$/.test(nameOf(c));
     const running = list.filter((c) => c.State === 'running' || c.State?.Running);
     const runningCanonical = running.filter((c) => !isPrevious(c));
     if (runningCanonical.length > 1) {
       throw new Error('multiple running updater containers; refusing self-swap');
     }
-    const chosen = runningCanonical[0] ||
-      list.filter((c) => !isPrevious(c))[0] || null;
+    if (runningCanonical.length === 1) {
+      return this.docker.inspectContainer(runningCanonical[0].Id);
+    }
+    const stoppedCanonical = list.filter((c) => !isPrevious(c));
+    if (stoppedCanonical.length > 1) {
+      throw new Error('multiple stopped updater containers; refusing self-swap');
+    }
+    const chosen = stoppedCanonical[0] || null;
     if (!chosen) throw new Error('only a retained previous updater container exists; refusing self-swap');
     return this.docker.inspectContainer(chosen.Id);
   }
   async prepare({ operationId, candidateCommit, approver, continuation = null }) {
     const cfg = this.cfg;
     const old = await this.ownContainer();
+    // Old image env/labels for config-identity subtraction (#80
+    // round 2 P2). Unavailable image inspect = unsubtracted hash
+    // on both sides (legacy behaviour), never a guessed subtraction.
+    let oldImageEnv = null; let oldImageLabels = null;
+    if (typeof this.docker.inspectImage === 'function' && old.Image) {
+      const oldImg = await this.docker.inspectImage(old.Image).catch(() => null);
+      if (oldImg) {
+        oldImageEnv = oldImg.Config?.Env || [];
+        oldImageLabels = oldImg.Config?.Labels || {};
+      }
+    }
     const oldRevision = old.Config?.Labels?.['org.opencontainers.image.revision'] || null;
     const base = {
       operationId, candidateCommit, approver, phase: 'pull',
       containerName: containerName(old),
       previousName: `${containerName(old)}-previous-${operationId.slice(0, 8)}`,
       oldContainerId: old.Id, oldImageId: old.Image, oldCommit: oldRevision,
-      newContainerId: null, candidateImageId: null, configHash: configHash(old),
+      newContainerId: null, candidateImageId: null,
+      configHash: configHash(old, { imageEnv: oldImageEnv || [],
+        imageLabels: oldImageLabels || {} }),
+      configEnvSubtracted: oldImageEnv !== null,
+      oldImageEnv: oldImageEnv || [], oldImageLabels: oldImageLabels || {},
+      candidateImageEnv: [], candidateImageLabels: {},
       oldInspect: old, journalSeqAtIntent: null, logTail: [], error: null,
       needsOperator: false, startedAt: nowISO(this.clock()),
       continuationExpiresAt: continuation?.expiresAt || null,
@@ -843,6 +958,8 @@ export class SelfSwapStarter {
       throw new Error('candidate updater image revision label mismatch; refusing swap');
     }
     base.candidateImageId = img.Id;
+    base.candidateImageEnv = img.Config?.Env || [];
+    base.candidateImageLabels = img.Config?.Labels || {};
     const intent = this.journal.intent('selfswap', {
       operationId, candidateCommit, candidateImageId: img.Id,
       oldContainerId: old.Id, oldImageId: old.Image,
@@ -865,6 +982,7 @@ export class SelfSwapStarter {
     base.helperContainerId = created.Id;
     save('helper-started', `helper ${base.helperContainerId} `
       + `${created.adopted ? 'adopted after create timeout/conflict' : created.retried ? 'created on retry' : 'created'}; starting`);
+    await armHelperRestartPolicy(this.docker, base.helperContainerId).catch(() => {});
     if (!created.running) await this.docker.startContainer(base.helperContainerId);
     return { accepted: true, selfswap: base };
   }

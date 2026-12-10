@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { bootstrapPromoted } from '../sidecar.mjs';
+import { commitTag } from '../lib/retention.mjs';
 
 // Regression (#35 live): bootstrap promotion health-passed but never
 // re-attested, so the candidate engine started gated-inconsistent
@@ -32,7 +36,13 @@ function fakeSc({ runningCommit = 'cand123', state = 'verifying', deployedCommit
         opState = outcome;
       },
     },
-    cfg: { projectName: 'molecule', service: 'molecule-web', healthTimeoutMs: 180000 },
+    cfg: { projectName: 'molecule', service: 'molecule-web', healthTimeoutMs: 180000,
+      projectDirectory: (() => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bootstrap-env-'));
+        fs.writeFileSync(path.join(dir, '.env'),
+          `MOLECULE_IMAGE=${commitTag(runningCommit)}\nMOLECULE_START_MAINTENANCE=0\n`);
+        return dir;
+      })() },
     docker: {
       findAppContainer: async () => ({ Id: 'app1', Image: 'sha256:app',
         State: { Running: true, StartedAt: '2026-12-07T00:00:00Z' },
@@ -209,8 +219,11 @@ test('bootstrapPromoted requires acknowledgement', async () => {
 test('reattestOnly journals running commit as deployed + advances repo', async () => {
   const { sc, calls } = fakeSc({ runningCommit: 'newer456', state: 'promoted' });
   sc.orchestrator.advanceRepoVolume = async (op, commit) => calls.push(['advanceRepo', op, commit]);
-  sc.docker = { findAppContainer: async () => ({ Image: 'sha256:img-newer' }) };
-  sc.cfg = { projectName: 'molecule', service: 'molecule-web' };
+  sc.docker = { findAppContainer: async () => ({ Id: 'app1', Image: 'sha256:img-newer',
+      State: { Running: true },
+      Config: { Labels: { 'org.opencontainers.image.revision': 'newer456' } } }),
+    imageIdOf: async () => 'sha256:img-newer' };
+  sc.cfg = { ...sc.cfg, projectName: 'molecule', service: 'molecule-web' };
   // No operationId: routes on the DB latest operation (op1 from
   // signed status), NOT the attested older operation.
   sc.gate.readAttestation = () => ({ attestationSeq: 3, gateState: 'absent', operationId: 'opOld' });

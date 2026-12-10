@@ -33,7 +33,7 @@ import { readAdoption, readMarker, createAdoption, rotateKeys, recoverFromBundle
 import { reconcileDecision, recoveryByStage } from './lib/reconcile.mjs';
 import { nowISO, sha256hex } from './lib/canonical.mjs';
 import { acquireSingletonLock } from './lib/singleton.mjs';
-import { SelfSwapStarter, selfswapStatus, readSelfSwapState, writeSelfSwapState, reconcileSelfSwapJournal, boundedPrune, terminalizeSelfSwapFailure, clearOperatorRecoveryState, SELFSWAP_ACTIVE_PHASES, createSelfSwapHelper, helperSpec } from './lib/selfswap.mjs';
+import { SelfSwapStarter, selfswapStatus, readSelfSwapState, writeSelfSwapState, reconcileSelfSwapJournal, boundedPrune, terminalizeSelfSwapFailure, clearOperatorRecoveryState, SELFSWAP_ACTIVE_PHASES, createSelfSwapHelper, helperSpec, armHelperRestartPolicy } from './lib/selfswap.mjs';
 
 export function buildSidecar(cfg, overrides = {}) {
   const journal = overrides.journal || new Journal(journalFile(cfg));
@@ -120,17 +120,34 @@ export async function resolveOwnIdentity(sc) {
 // itself the same way into operator-recovery. A running helper
 // means the swap is controlled and booting is expected; a dead
 // helper means interrupted and operator/relaunch territory.
-export async function selfSwapHelperRunning(sc, state) {
-  if (!state?.operationId || !sc.docker?.listContainers) return false;
+// Three-state helper probe (#80 round 2 P1, ChatGPT): 'running'
+// (controlled swap, booting sidecar is expected), 'not-running'
+// (list succeeded; helper absent or exited — interrupted, relaunch
+// / operator territory), 'unknown' (no Docker client or list
+// failed — reality unproven). Collapsing unknown into false let
+// startup flag a candidate booting under a live helper when the
+// list call merely stalled, and let relaunch race a helper it
+// could not see. Callers must treat unknown fail-closed: no
+// health-gate exemption, no relaunch, operator-visible.
+export async function selfSwapHelperState(sc, state) {
+  if (!state?.operationId) return 'not-running';
+  if (!sc.docker?.listContainers) return 'unknown';
   try {
     const list = await sc.docker.listContainers({ all: true });
+    if (!Array.isArray(list)) return 'unknown';
     const helperName = `molecule-updater-selfswap-${state.operationId.slice(0, 8)}`;
-    const helper = (list || []).find((c) =>
+    const helpers = list.filter((c) =>
       (c.Names || []).some((n) => n.replace(/^\//, '') === helperName) ||
       (c.Name || '').replace(/^\//, '') === helperName ||
-      c.Labels?.['molecule.update.selfswap-operation'] === state.operationId);
-    return !!(helper && (helper.State === 'running' || helper.State?.Running));
-  } catch { return false; }
+      (c.Labels?.['molecule.update.selfswap-helper'] === 'true' &&
+       c.Labels?.['molecule.update.selfswap-operation'] === state.operationId));
+    if (helpers.some((h) => h.State === 'running' || h.State?.Running)) return 'running';
+    return 'not-running';
+  } catch { return 'unknown'; }
+}
+
+export async function selfSwapHelperRunning(sc, state) {
+  return (await selfSwapHelperState(sc, state)) === 'running';
 }
 
 // Clearing the state-file flag must also clear the in-memory
@@ -140,13 +157,34 @@ export async function selfSwapHelperRunning(sc, state) {
 // interrupted operation itself; an unrelated cause (helper image,
 // gate, tail) stays operator-visible.
 function clearInMemoryNeedsOperatorAfterSelfSwapClear(sc) {
-  const related = (cause) => !cause ||
+  // Origin tracking (#80 round 2 P1, ChatGPT): a null cause used to
+  // count as "related", so clearing a self-swap also cleared an
+  // unrelated needsOperator set without a cause (orphan cleanup,
+  // retention breach, orchestrator tail). Now each side clears
+  // only on positive evidence it belongs to the self-swap: origin
+  // 'selfswap', or (legacy, no origin recorded) a non-null related
+  // cause. Unknown origin + null cause is preserved exactly.
+  const related = (cause) => !!cause &&
     /self-swap|selfswap|operator-recovery|nonterminal .* operation|interrupted run|stuck/i.test(cause);
-  if (sc.helperError) { clearNeedsOperator(sc); return; }
-  if (related(sc.needsOperatorCause) && related(sc.orchestrator?.needsOperatorCause)) {
-    clearNeedsOperator(sc);
-  }
+  const clearOne = (t) => {
+    if (!t) return;
+    if (sc.helperError) {
+      t.needsOperator = true;
+      t.needsOperatorCause = `helper: ${sc.helperError}`;
+      t.needsOperatorOrigin = 'helper';
+      return;
+    }
+    if (t.needsOperatorOrigin === 'selfswap' ||
+        (!t.needsOperatorOrigin && related(t.needsOperatorCause))) {
+      t.needsOperator = false;
+      t.needsOperatorCause = null;
+      t.needsOperatorOrigin = null;
+    }
+  };
+  clearOne(sc);
+  clearOne(sc.orchestrator);
 }
+export { clearInMemoryNeedsOperatorAfterSelfSwapClear };
 
 // Safe auto-clear of a self-swap operator-recovery flag (live #80:
 // the deployed old renderer/web Recover flow only calls
@@ -319,8 +357,14 @@ export async function relaunchInterruptedSelfSwap(sc, { via = 'startup' } = {}) 
     }
     if (sc.orchestrator?.runningOperationId) return no('operation executing');
     if (!sc.gate || sc.gate.gatePresent()) return no('gate present or unknown');
-    if (await selfSwapHelperRunning(sc, state)) {
+    const helperState = await selfSwapHelperState(sc, state);
+    if (helperState === 'running') {
       return { relaunched: false, reason: 'helper already running', helperRunning: true };
+    }
+    if (helperState === 'unknown') {
+      // Cannot prove the helper is dead; relaunching could race a
+      // live helper. Fail closed, retry on the next tick.
+      return { relaunched: false, reason: 'helper state unknown (container list unavailable); refusing relaunch', helperState };
     }
     if (sc.selfswap?.inFlight) return no('starter already in flight');
     const st = sc.engine?.statusLive
@@ -391,6 +435,7 @@ export async function relaunchInterruptedSelfSwap(sc, { via = 'startup' } = {}) 
         journalVolume, projectDirectory: sc.cfg.projectDirectory,
         socketGid: (state.oldInspect?.HostConfig?.GroupAdd || [])[0] || null,
         internalNetwork }) });
+    await armHelperRestartPolicy(sc.docker, created.Id).catch(() => {});
     if (!created.running) await sc.docker.startContainer(created.Id);
     const fresh = readSelfSwapState(sc.cfg.journalDir) || state;
     fresh.helperContainerId = created.Id;
@@ -528,7 +573,13 @@ export async function ensureHelperImage(sc) {
     // needsOperator set until a later ensure succeeds.
     sc.helperError = e.message;
     sc.needsOperator = true;
-    if (sc.orchestrator) sc.orchestrator.needsOperator = true;
+    sc.needsOperatorOrigin = 'helper';
+    sc.needsOperatorCause = `helper: ${e.message}`;
+    if (sc.orchestrator) {
+      sc.orchestrator.needsOperator = true;
+      sc.orchestrator.needsOperatorOrigin = 'helper';
+      sc.orchestrator.needsOperatorCause = sc.needsOperatorCause;
+    }
     throw e;
   }
 }
@@ -589,17 +640,21 @@ async function ensureHelperImageInner(sc) {
 function clearNeedsOperator(sc) {
   sc.needsOperator = !!sc.helperError;
   sc.needsOperatorCause = sc.helperError ? `helper: ${sc.helperError}` : null;
+  sc.needsOperatorOrigin = sc.helperError ? 'helper' : null;
   if (sc.orchestrator) {
     sc.orchestrator.needsOperator = !!sc.helperError;
     sc.orchestrator.needsOperatorCause = sc.needsOperatorCause;
+    sc.orchestrator.needsOperatorOrigin = sc.needsOperatorOrigin;
   }
 }
 
-function setNeedsOperator(sc, cause) {
+function setNeedsOperator(sc, cause, origin = 'recovery') {
   sc.needsOperator = true;
+  sc.needsOperatorOrigin = origin;
   if (cause) sc.needsOperatorCause = cause;
   if (sc.orchestrator) {
     sc.orchestrator.needsOperator = true;
+    sc.orchestrator.needsOperatorOrigin = origin;
     if (cause) sc.orchestrator.needsOperatorCause = cause;
   }
 }
@@ -744,10 +799,26 @@ export async function reconcileOnStartup(sc) {
     if (sc.helperError) report.helperError = sc.helperError;
     sc.reconciled = true;
     sc.needsOperator = needsOperator;
+    // Origin tracking: preserve a specific origin set during
+    // reconcile (selfswap crash-stage, helper); any other
+    // needsOperator from reconcile is origin 'reconcile' so a
+    // later self-swap clear cannot mask it. Cleared state drops
+    // origin/cause so stale evidence cannot clear a future flag.
+    if (!needsOperator) {
+      sc.needsOperatorOrigin = null;
+      sc.needsOperatorCause = null;
+    } else if (sc.helperError) {
+      sc.needsOperatorOrigin = 'helper';
+      sc.needsOperatorCause = `helper: ${sc.helperError}`;
+    } else if (!sc.needsOperatorOrigin) {
+      sc.needsOperatorOrigin = 'reconcile';
+    }
     sc.reconcileReport = report;
     if (sc.orchestrator) {
       sc.orchestrator.reconciled = true;
       sc.orchestrator.needsOperator = needsOperator;
+      sc.orchestrator.needsOperatorOrigin = sc.needsOperatorOrigin;
+      if (sc.needsOperatorCause || !needsOperator) sc.orchestrator.needsOperatorCause = sc.needsOperatorCause ?? null;
       sc.orchestrator.reconcileReport = report;
     }
     return report;
@@ -910,13 +981,24 @@ export async function reconcileOnStartup(sc) {
         // Qwen): flagging needsOperator here makes this sidecar's
         // own /status fail the helper health gate, forcing rollback
         // into the same trap. Helper dead/absent keeps the guard.
-        const helperRunning = swapBound && swapState.active
-          ? await selfSwapHelperRunning(sc, swapState) : false;
+        const helperState = swapBound && swapState.active
+          ? await selfSwapHelperState(sc, swapState) : 'not-running';
+        const helperRunning = helperState === 'running';
         if (helperRunning) {
           report.steps.push({ step: 'crash-stage-check', ok: true,
             operationId: ev.operationId, operationState: ev.operationState,
             swapPhase: swapState.phase,
             note: 'sidecar booting under running self-swap helper; health gate decides, not operator' });
+        } else if (helperState === 'unknown') {
+          // Unproven helper reality: no exemption (a live helper's
+          // candidate would fail health on needsOperator, but
+          // guessing 'running' could mask an interrupted swap) —
+          // operator-visible with the exact reason, origin selfswap
+          // so a later proof-bound clear can clear it.
+          report.steps.push({ step: 'crash-stage-check', ok: false,
+            operationId: ev.operationId, operationState: ev.operationState,
+            swapPhase: swapState.phase, helperState,
+            error: 'self-swap helper state unknown (container list unavailable); refusing to assume controlled swap' });
         }
         let freshPreBuilding = preBuilding && !runAccepted && !swapBound && !sc.gate.gatePresent();
         if (freshPreBuilding) {
@@ -988,9 +1070,14 @@ export async function reconcileOnStartup(sc) {
           const operatorAction = sc.gate.gatePresent()
             ? 'operator-reconcile-terminal-gate'
             : 'operator-bootstrap-promoted';
-          sc.needsOperatorCause =
-            `nonterminal ${ev.operationState} operation ${ev.operationId} from an interrupted run; ${operatorAction} required`;
-          if (sc.orchestrator) sc.orchestrator.needsOperatorCause = sc.needsOperatorCause;
+          sc.needsOperatorCause = helperState === 'unknown'
+            ? `nonterminal ${ev.operationState} operation ${ev.operationId} bound to active self-swap ${swapState.phase} but helper state unknown; ${operatorAction} required`
+            : `nonterminal ${ev.operationState} operation ${ev.operationId} from an interrupted run; ${operatorAction} required`;
+          sc.needsOperatorOrigin = swapBound ? 'selfswap' : 'reconcile';
+          if (sc.orchestrator) {
+            sc.orchestrator.needsOperatorCause = sc.needsOperatorCause;
+            sc.orchestrator.needsOperatorOrigin = sc.needsOperatorOrigin;
+          }
           sc.journal.observation('startup-crash-stage', {
             operationId: ev.operationId, operationState: ev.operationState,
             gatePresent: sc.gate.gatePresent(), runAccepted, recovery, operatorAction,
@@ -1587,26 +1674,66 @@ async function proveBootstrapFinalHealth(sc, { op, runningCommit, candidateCommi
   const refuse = (why) => {
     throw new Error(`bootstrap final health proof failed for ${runningCommit}: ${why}; refusing to record promotion`);
   };
+  // Fail-closed on every element (#80 round 2 P0, ChatGPT): a
+  // missing revision label, unresolvable candidate/running image,
+  // or missing/wrong .env MOLECULE_IMAGE / maintenance!=0 used to
+  // pass by absence. Recording promoted/deployed truth requires
+  // positive proof of each; unavailable proof refuses.
+  if (!runningCommit) refuse('running commit unknown');
   if (typeof sc.docker?.findAppContainer !== 'function' ||
+      typeof sc.docker?.imageIdOf !== 'function' ||
       typeof sc.orchestrator?.pollHealth !== 'function' || !sc.cfg) {
     refuse('container/health proof unavailable');
   }
   const container = await sc.docker.findAppContainer(
     sc.cfg.projectName, sc.cfg.service || 'molecule-web').catch((e) => refuse(e.message));
   if (!container) refuse('app container not found');
+  if (!container.Id) refuse('app container ID unknown');
+  if (!container.Image) refuse(`app container ${container.Id} image unknown`);
   if (container.State && container.State.Running === false) {
     refuse(`app container ${container.Id} is not running`);
   }
   const revision = container.Config?.Labels?.['org.opencontainers.image.revision'] || null;
-  if (revision && revision !== runningCommit) {
+  if (!revision) refuse(`app container ${container.Id} has no revision label`);
+  if (revision !== runningCommit) {
     refuse(`app container revision label ${revision} != running ${runningCommit}`);
   }
-  if (candidateCommit && runningCommit === candidateCommit &&
-      typeof sc.docker.imageIdOf === 'function') {
+  // Candidate image (when the candidate is the running release)
+  // and running-release image must both resolve and be exactly
+  // the app container's image. Manual promotion over a terminal
+  // operation: candidateCommit is the old operation candidate, so
+  // the binding image is commitTag(runningCommit).
+  const runningImageId = await sc.docker.imageIdOf(commitTag(runningCommit)).catch(() => null);
+  if (!runningImageId) refuse(`running release image ${commitTag(runningCommit)} does not resolve`);
+  if (container.Image !== runningImageId) {
+    refuse(`app container image ${container.Image} != running release image ${runningImageId}`);
+  }
+  if (candidateCommit && runningCommit === candidateCommit) {
     const candidateImageId = await sc.docker.imageIdOf(commitTag(candidateCommit)).catch(() => null);
-    if (candidateImageId && container.Image !== candidateImageId) {
+    if (!candidateImageId) refuse(`candidate image ${commitTag(candidateCommit)} does not resolve`);
+    if (container.Image !== candidateImageId) {
       refuse(`app container image ${container.Image} != candidate image ${candidateImageId}`);
     }
+  }
+  // .env proof: MOLECULE_IMAGE present, resolving to exactly the
+  // running container image, and maintenance exactly 0 (a
+  // provisional maintenance=1 candidate is not finalized, and a
+  // missing key proves nothing about the next recreate).
+  if (!sc.cfg.projectDirectory) refuse('project directory unknown; .env proof unavailable');
+  const envPath = envFilePath(sc.cfg);
+  if (!fs.existsSync(envPath)) refuse(`.env not found at ${envPath}`);
+  const managed = parseManaged(fs.readFileSync(envPath, 'utf8'));
+  if (!managed.MOLECULE_IMAGE) refuse('.env MOLECULE_IMAGE unset');
+  if (managed.MOLECULE_START_MAINTENANCE !== '0') {
+    refuse(`.env MOLECULE_START_MAINTENANCE=${managed.MOLECULE_START_MAINTENANCE ?? null} != 0`);
+  }
+  const envImageId = await sc.docker.imageIdOf(managed.MOLECULE_IMAGE).catch(() => null);
+  if (!envImageId) refuse(`.env MOLECULE_IMAGE=${managed.MOLECULE_IMAGE} does not resolve`);
+  if (envImageId !== container.Image) {
+    refuse(`.env MOLECULE_IMAGE=${managed.MOLECULE_IMAGE} (${envImageId}) != app container image ${container.Image}`);
+  }
+  if (sc.cfg.dataVolumeName && typeof sc.docker.assertSoleDataWriter !== 'function') {
+    refuse('sole data writer proof unavailable');
   }
   if (typeof sc.docker.assertSoleDataWriter === 'function' && sc.cfg.dataVolumeName) {
     const writers = await sc.docker.assertSoleDataWriter(
@@ -1623,11 +1750,12 @@ async function proveBootstrapFinalHealth(sc, { op, runningCommit, candidateCommi
     deadline, { containerId: container.Id, imageId: container.Image,
       startedAt: container.State?.StartedAt || null, requireCommit: true });
   if (!health?.passed) refuse(health?.reason || 'no health report');
-  if (health.report?.commit && health.report.commit !== runningCommit) {
+  if (!health.report?.commit) refuse('health report commit missing');
+  if (health.report.commit !== runningCommit) {
     refuse(`health commit ${health.report.commit} != running ${runningCommit}`);
   }
   return { containerId: container.Id, imageId: container.Image,
-    healthReport: health.report ?? null };
+    envImage: managed.MOLECULE_IMAGE, healthReport: health.report ?? null };
 }
 
 // Bootstrap/manual promotion completion (#35): the operator promoted
@@ -1678,7 +1806,13 @@ export async function bootstrapPromoted(sc, body = {}) {
       att.operationState !== 'recovery');
     if (!proven) {
       sc.needsOperator = true;
-      if (sc.orchestrator) sc.orchestrator.needsOperator = true;
+      sc.needsOperatorOrigin = 'gate';
+      sc.needsOperatorCause = 'ambiguous gate loss; operator terminal-gate reconcile required';
+      if (sc.orchestrator) {
+        sc.orchestrator.needsOperator = true;
+        sc.orchestrator.needsOperatorOrigin = 'gate';
+        sc.orchestrator.needsOperatorCause = sc.needsOperatorCause;
+      }
       if (sc.gate.enterRecovery) {
         await sc.gate.enterRecovery(att.operationId,
           'gate absent with gateState:set attestation and no durable gate-cleared proof (ambiguous gate loss)',
@@ -2113,10 +2247,48 @@ export function createHttpServer(sc) {
             }
             return out;
           };
+          // Gate-absent re-attestation (#80 round 2 P1, Qwen):
+          // terminalizing/clearing here used to leave the
+          // attestation binding an older operation, so the engine
+          // stayed gated-inconsistent until the next startup/GUI
+          // Recover bootstrap. Re-attest the terminal operation
+          // against the deployed running release in the same call
+          // (evidence-bound bootstrapPromoted terminal branch).
+          // Failure is reported, not hidden: cancelled/terminal
+          // stands, reattested=false + reason, and the web layer
+          // must not claim recovered. An unrelated needsOperator
+          // origin survives the bootstrap clear.
+          const reattestGateAbsent = async () => {
+            if (!sc.gate || sc.gate.gatePresent()) {
+              return { reattested: false, reattestError: 'gate present or unknown' };
+            }
+            const snapshot = [sc, sc.orchestrator].filter(Boolean).map((t) => ({
+              t, needsOperator: t.needsOperator, cause: t.needsOperatorCause ?? null,
+              origin: t.needsOperatorOrigin ?? null }));
+            try {
+              const out = await bootstrapPromoted(sc, {
+                acknowledge: true, operationId: body.operationId,
+                sessionToken: body.sessionToken });
+              for (const snap of snapshot) {
+                if (snap.origin && !['selfswap', 'gate', 'recovery'].includes(snap.origin)) {
+                  snap.t.needsOperator = snap.needsOperator;
+                  snap.t.needsOperatorCause = snap.cause;
+                  snap.t.needsOperatorOrigin = snap.origin;
+                }
+              }
+              return { reattested: true, attestationSeq: out.attestationSeq ?? null,
+                engineGate: out.engineGate ?? null,
+                reattestedTerminalDeployed: !!out.reattestedTerminalDeployed };
+            } catch (e) {
+              return { reattested: false, reattestError: e.message };
+            }
+          };
           if (['promoted','rolled_back','recovery','failed','cancelled'].includes(current)) {
             const cleared = clearSwap();
+            const reattest = await reattestGateAbsent();
             return send(res, 200, { cancelled: false, alreadyTerminal: true,
               operationState: current, selfswapCleared: cleared.cleared,
+              ...reattest,
               gatePresent: sc.gate ? sc.gate.gatePresent() : null });
           }
           const failedSwap = swap?.operationId === body.operationId &&
@@ -2129,12 +2301,16 @@ export function createHttpServer(sc) {
           sc.journal.append('terminal', { operationId: body.operationId, outcome, reason });
           const cleared = clearSwap();
           let gate = null;
+          let reattest = { reattested: false, reattestError: 'gate present' };
           if (sc.gate?.gatePresent()) {
             gate = await reconcileTerminalGate(sc, { operationId: body.operationId })
               .catch((e) => ({ cleared: false, error: e.message }));
+          } else {
+            reattest = await reattestGateAbsent();
           }
           return send(res, 200, { cancelled: true, operationId: body.operationId,
             operationState: outcome, selfswapCleared: cleared.cleared,
+            ...reattest,
             gatePresent: sc.gate ? sc.gate.gatePresent() : null, gate });
         }
         case '/run': {
@@ -2273,7 +2449,13 @@ export async function cleanupOrphanContainers(sc) {
       if (running.length > 1) {
         problems.push(`multiple running app containers: ${running.map((c) => c.Id).join(',')}`);
         sc.needsOperator = true;
-        if (sc.orchestrator) sc.orchestrator.needsOperator = true;
+        sc.needsOperatorOrigin = 'orphan-cleanup';
+        sc.needsOperatorCause = `multiple running app containers: ${running.map((c) => c.Id).join(',')}`;
+        if (sc.orchestrator) {
+          sc.orchestrator.needsOperator = true;
+          sc.orchestrator.needsOperatorOrigin = 'orphan-cleanup';
+          sc.orchestrator.needsOperatorCause = sc.needsOperatorCause;
+        }
       } else {
         for (const c of apps || []) {
           if (c.State === 'running') continue;
@@ -2376,7 +2558,13 @@ export async function main(env = process.env) {
     report = await reconcileOnStartup(sc);
   } catch (e) {
     sc.needsOperator = true;
-    if (sc.orchestrator) sc.orchestrator.needsOperator = true;
+    sc.needsOperatorOrigin = 'reconcile';
+    sc.needsOperatorCause = `startup reconciliation failed: ${e.message}`;
+    if (sc.orchestrator) {
+      sc.orchestrator.needsOperator = true;
+      sc.orchestrator.needsOperatorOrigin = 'reconcile';
+      sc.orchestrator.needsOperatorCause = sc.needsOperatorCause;
+    }
     report = { at: nowISO(), needsOperator: true,
       steps: [{ step: 'reconcile', ok: false, error: e.message }] };
     sc.reconcileReport = report;

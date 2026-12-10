@@ -439,11 +439,19 @@ async function handleOperatorRecover(params) {
     ? params.operationId
     : (["failed", "rolled-back", "operator-recovery"].includes(statusRes.body.selfswap?.phase)
         ? statusRes.body.selfswap.operationId : null);
+  let cancelBody = null;
   if (stuckId) {
     const cancel = await sidecarCall("POST", "/operator/cancel-stuck",
       { operationId: stuckId, sessionToken: sessionId }, SIDECAR_OPERATOR_TIMEOUT_MS);
     if (cancel && cancel.status < 400 && (cancel.body?.cancelled || cancel.body?.alreadyTerminal)) {
-      if (!cancel.body.gatePresent) {
+      cancelBody = cancel.body;
+      // No early return on gate-absent cancel alone (#80 round 2
+      // P1, Qwen): terminalizing the row does not re-bind the
+      // attestation, so the engine can stay gated-inconsistent
+      // while the GUI claims recovered. Only a cancel that also
+      // re-attested (sidecar reattested=true) completes recovery
+      // here; otherwise fall through to bootstrap-promoted below.
+      if (!cancel.body.gatePresent && cancel.body.reattested === true) {
         return apiOk({ recovered: true, ...cancel.body });
       }
     } else if (cancel && cancel.status >= 400 && params.operationId) {
@@ -451,7 +459,9 @@ async function handleOperatorRecover(params) {
         reason: sidecarReason(cancel.body, "Cancel of stuck operation was refused.") });
     }
   }
-  const gatePresent = statusRes.body.gatePresent === true || statusRes.body.gated === true;
+  const gatePresent = cancelBody && typeof cancelBody.gatePresent === "boolean"
+    ? cancelBody.gatePresent
+    : statusRes.body.gatePresent === true || statusRes.body.gated === true;
   const payload = { acknowledge: true, sessionToken: sessionId };
   let res = gatePresent
     ? await sidecarCall("POST", "/operator/reconcile-terminal-gate", payload, SIDECAR_OPERATOR_TIMEOUT_MS)
@@ -469,10 +479,17 @@ async function handleOperatorRecover(params) {
     return apiOk({
       recovered: false,
       code: "RECOVERY_REFUSED",
+      ...(cancelBody ? { cancelled: !!cancelBody.cancelled,
+        alreadyTerminal: !!cancelBody.alreadyTerminal,
+        operationState: cancelBody.operationState ?? null,
+        reattested: cancelBody.reattested === true } : {}),
       reason: sidecarReason(res.body, "Operator recovery was refused; see updater journal."),
     });
   }
-  return apiOk({ recovered: true, ...res.body });
+  return apiOk({ recovered: true, ...(cancelBody ? {
+    cancelled: !!cancelBody.cancelled,
+    alreadyTerminal: !!cancelBody.alreadyTerminal,
+  } : {}), ...res.body });
 }
 
 // #80 continuation: the sidecar persists a signed continuation
