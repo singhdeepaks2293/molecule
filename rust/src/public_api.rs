@@ -93,6 +93,8 @@ pub const ROUTES:&[Route]=&[
  Route{method:"GET",template:"/api/v1/spine/runs/{id}",scope:Some("spine:read"),auth:true},
  Route{method:"POST",template:"/api/v1/spine/runs/{id}/reconcile",scope:Some("spine:write"),auth:true},
  Route{method:"GET",template:"/api/v1/spine/leases",scope:Some("spine:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/adapters",scope:Some("adapter:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/adapters/{id}",scope:Some("adapter:read"),auth:true},
 ];
 pub const NEVER:&[&str]=&["vault","update","attestation","gate","adoption","recovery","operator","users","roles","sessions","tokens","maintenance","rpc","sql","filesystem","backup","restore","posture","secret","audit","events/manage","metrics"];
 pub const OPENAPI:&str=include_str!("../../docs/schema/openapi.yaml");
@@ -259,6 +261,9 @@ pub fn dispatch(e:&Engine,method:&str,p:&Value)->Result<Value,ApiError>{
  }
  if e.is_gated()&&http!="GET"{let mut r=err_resp(503,"ENGINE_GATED","engine gated for update",&rid);r["headers"]["retry-after"]=json!("60");return Ok(r);}
  let _=e.audit(&actor,"api.http.request",route.template,"success",&format!("requestId={rid} source={source}"));
+ if route.template.starts_with("/api/v1/adapters"){
+   return Ok(adapter_http(e,route,path_id.as_deref(),verified.as_ref().unwrap(),&actor,&rid));
+ }
  if route.template.starts_with("/api/v1/spine/"){
    return Ok(spine_http(e,route,path_id.as_deref(),p,verified.as_ref().unwrap(),&actor,&rid));
  }
@@ -438,6 +443,31 @@ fn spine_http(e:&Engine,route:&Route,path_id:Option<&str>,p:&Value,v:&crate::tok
     else if code.contains("Conflict"){err_resp(409,"CONFLICT",&m,rid)}
     else if code.contains("Permission"){err_resp(403,"PERMISSION_DENIED",&m,rid)}
     else if m.contains("not found"){err_resp(404,"NOT_FOUND",&m,rid)}
+    else{err_resp(422,"VALIDATION_FAILED",&m,rid)}
+  }
+ }
+}
+
+/// #83 T3 adapters REST: read-only (adapter:read). Write/sync/
+/// health stay session-only — a token must never trigger outbound
+/// requests. vaultRef is a reference id, never a value.
+fn adapter_http(e:&Engine,route:&Route,path_id:Option<&str>,v:&crate::tokens::VerifiedToken,actor:&str,rid:&str)->Value{
+ let (method,params)=match path_id{
+  None=>("adapter.list",json!({"limit":200})),
+  Some(id)=>("adapter.get",json!({"id":id})),
+ };
+ let ctx=crate::engine::SessionCtx{id:v.id.clone(),username:v.owner.clone(),roles:vec![],permissions:v.scopes.clone(),mfa_verified:false};
+ match crate::adapters::dispatch_as(e,method,&params,ctx){
+  Ok(out)=>{
+    let _=e.audit(actor,"api.adapter.request",route.template,"success",&format!("requestId={rid}"));
+    let out=scrub(out);
+    let mut r=resp(200,out.clone(),rid);
+    if let Some(ver)=out.get("version").and_then(|x|x.as_i64()){r["headers"]["etag"]=json!(etag(ver));}
+    r
+  }
+  Err(err)=>{
+    let m=err.message.clone();
+    if m.contains("not found"){err_resp(404,"NOT_FOUND",&m,rid)}
     else{err_resp(422,"VALIDATION_FAILED",&m,rid)}
   }
  }

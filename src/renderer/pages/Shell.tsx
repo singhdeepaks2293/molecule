@@ -111,6 +111,7 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/app/sot/snapshots", label: "SoT Snapshots", icon: "clock", permission: "sot:read" },
       { path: "/app/sot/conflicts", label: "SoT Conflicts", icon: "alert", permission: "sot:read" },
       { path: "/app/spine", label: "Changesets", icon: "swap", permission: "spine:read" },
+      { path: "/app/adapters", label: "Adapters", icon: "link", permission: "adapter:read" },
     ],
   },
   {

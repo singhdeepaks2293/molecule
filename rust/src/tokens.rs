@@ -64,6 +64,9 @@ pub const TOKEN_GRANTABLE_PERMISSIONS: &[&str] = &[
     // #83 T2 spine: read+write; spine:approve/admin NEVER grantable.
     "spine:read",
     "spine:write",
+    // #83 T3 adapters: read ONLY grantable (write can trigger
+    // outbound requests/sync; adapter:write/admin session-only).
+    "adapter:read",
 ];
 
 pub const DEFAULT_EXPIRY_DAYS: i64 = 90;
@@ -1210,13 +1213,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allowlist_is_exactly_25_and_excludes_dangerous() {
-        assert_eq!(TOKEN_GRANTABLE_PERMISSIONS.len(), 25); // 23 + spine:read/write (#83 T2)
+    fn allowlist_is_exactly_26_and_excludes_dangerous() {
+        assert_eq!(TOKEN_GRANTABLE_PERMISSIONS.len(), 26); // 25 + adapter:read (#83 T3)
         for banned in [
             "api:admin",
             "sot:admin",
             "spine:approve",
             "spine:admin",
+            "adapter:write",
+            "adapter:admin",
             "git:admin",
             "audit:read",
             "secret:reference:read",

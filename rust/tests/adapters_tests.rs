@@ -1,0 +1,289 @@
+//! #83 T2 spine E2E gates: manifest/approval binding, self-approval
+//! refused, stale baseline, serial waves + max-fail, leases/fencing,
+//! write-ahead journal, unknown + reconcile, idempotency, REST scopes.
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::process::{Child, Command, Stdio};
+
+struct E {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    reader: BufReader<std::process::ChildStdout>,
+    id: u64,
+    dir: std::path::PathBuf,
+    api: std::path::PathBuf,
+}
+impl E {
+    fn new() -> Self {
+        let base = std::env::temp_dir().join(format!("mol-adapters-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("data")).unwrap();
+        let api = base.join("api.sock");
+        let app = base.join("app.sock");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_molecule-engine"))
+            .env("MOLECULE_DATA_DIR", base.join("data"))
+            .env("MOLECULE_API_HTTP_ENABLED", "1")
+            .env("MOLECULE_API_RPC_SOCKET", &api)
+            .env("MOLECULE_APP_RPC_SOCKET", &app)
+            .env("MOLECULE_LOG", "error")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let reader = BufReader::new(child.stdout.take().unwrap());
+        for _ in 0..100 {
+            if api.exists() && app.exists() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        E { child, stdin, reader, id: 1, dir: base, api }
+    }
+    fn raw(&mut self, m: &str, p: Value) -> Value {
+        self.id += 1;
+        writeln!(self.stdin, "{}", json!({"jsonrpc":"2.0","id":self.id,"method":m,"params":p})).unwrap();
+        self.stdin.flush().unwrap();
+        let mut l = String::new();
+        self.reader.read_line(&mut l).unwrap();
+        serde_json::from_str(&l).unwrap()
+    }
+    fn ok(&mut self, m: &str, p: Value) -> Value {
+        let r = self.raw(m, p);
+        assert_eq!(r["result"]["ok"], true, "{m}: {r}");
+        r["result"]["data"].clone()
+    }
+    fn err(&mut self, m: &str, p: Value) -> Value {
+        let r = self.raw(m, p);
+        assert_ne!(r["result"]["ok"], true, "{m} should fail: {r}");
+        r
+    }
+    fn user(&mut self, admin: &str, name: &str, role: &str) -> String {
+        self.ok("users.create", json!({"sessionId": admin, "username": name,
+            "password": "correct-horse-battery", "displayName": name, "roles": [role]}));
+        self.ok("auth.login", json!({"username": name, "password": "correct-horse-battery"}))
+            ["sessionId"].as_str().unwrap().to_string()
+    }
+    fn http(&self, method: &str, path: &str, token: &str, body: Value,
+            query: Value, if_match: Option<&str>, idem: Option<&str>) -> Value {
+        let mut s = UnixStream::connect(&self.api).unwrap();
+        writeln!(s, "{}", json!({"jsonrpc":"2.0","id":1,"method":"api.http.request",
+            "params":{"method":method,"path":path,"query":query,"body":body,"token":token,
+                      "sourceIp":"127.0.0.1","requestId":"sot-1","ifMatch":if_match,
+                      "idempotencyKey":idem}})).unwrap();
+        let mut r = BufReader::new(s);
+        let mut l = String::new();
+        r.read_line(&mut l).unwrap();
+        serde_json::from_str::<Value>(&l).unwrap()["result"]["data"].clone()
+    }
+}
+impl Drop for E {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+
+
+// Local NetBox-shaped fixture server (real HTTP on loopback).
+struct Fixture { port: u16, version: std::sync::Arc<std::sync::Mutex<i64>> }
+impl Fixture {
+    fn new() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let version = std::sync::Arc::new(std::sync::Mutex::new(1i64));
+        let v = version.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut req = String::new();
+                let mut auth_ok = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 { break; }
+                    if line.to_lowercase().starts_with("authorization: token fixture-key") {
+                        auth_ok = true;
+                    }
+                    req.push_str(&line);
+                    if line == "\r\n" { break; }
+                }
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let ver = *v.lock().unwrap();
+                let (code, body) = if path == "/health" {
+                    (200, json!({"ok": true}))
+                } else if !auth_ok {
+                    (403, json!({"detail": "bad token"}))
+                } else if path.starts_with("/api/status/") {
+                    (200, json!({"netbox-version": "4.0"}))
+                } else if path.starts_with("/api/ipam/vrfs/") {
+                    (200, json!({"count":1,"next":null,"results":[
+                        {"id":1,"name":"prod","rd":"65000:1","description":""}]}))
+                } else if path.starts_with("/api/dcim/sites/") {
+                    (200, json!({"count":1,"next":null,"results":[
+                        {"id":1,"name":if ver==1 {"Pune"} else {"Pune HQ"},"slug":"pune",
+                         "status":{"value":"active"},"region":{"name":"MH"},"description":""}]}))
+                } else if path.starts_with("/api/ipam/vlans/") {
+                    (200, json!({"count":1,"next":null,"results":[
+                        {"id":1,"vid":10,"name":"users","site":{"id":1},
+                         "status":{"value":"active"},"description":""}]}))
+                } else if path.starts_with("/api/dcim/devices/") {
+                    if path.contains("offset=1") {
+                        (200, json!({"count":1,"next":null,"results":[]}))
+                    } else {
+                        (200, json!({"count":1,
+                            "next":format!("http://127.0.0.1:{port}/api/dcim/devices/?limit=200&offset=1"),
+                            "results":[{"id":1,"name":"sw1","site":{"id":1},
+                                "role":{"name":if ver==1 {"access"} else {"core"}},
+                                "device_type":{"model":"C9300","manufacturer":{"name":"Cisco"}},
+                                "serial":"SN1","status":{"value":"active"},
+                                "primary_ip4":{"address":"10.0.0.1/24"},"description":""}]}))
+                    }
+                } else if path.starts_with("/api/dcim/interfaces/") {
+                    (200, json!({"count":1,"next":null,"results":[
+                        {"id":1,"name":"Gi1","device":{"id":1},"type":{"value":"1000base-t"},
+                         "enabled":true,"mtu":1500,"mac_address":"aa:bb:cc:dd:ee:ff",
+                         "untagged_vlan":{"id":1},"description":""}]}))
+                } else if path.starts_with("/api/ipam/prefixes/") {
+                    (200, json!({"count":1,"next":null,"results":[
+                        {"id":1,"prefix":"10.0.0.0/24","vrf":{"id":1},"site":{"id":1},
+                         "vlan":{"id":1},"role":{"name":"lan"},
+                         "status":{"value":"active"},"description":""}]}))
+                } else if path.starts_with("/api/ipam/ip-addresses/") {
+                    if ver == 1 {
+                        (200, json!({"count":1,"next":null,"results":[
+                            {"id":1,"address":"10.0.0.1/24","vrf":{"id":1},
+                             "assigned_object":{"id":1,"device":{"id":1}},
+                             "dns_name":"sw1.example","status":{"value":"active"},"description":""}]}))
+                    } else {
+                        (200, json!({"count":0,"next":null,"results":[]}))
+                    }
+                } else {
+                    (404, json!({"detail": "not found"}))
+                };
+                let text = body.to_string();
+                let _ = write!(s, "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                               text.len(), text);
+            }
+        });
+        Fixture { port, version }
+    }
+    fn base(&self) -> String { format!("http://127.0.0.1:{}", self.port) }
+}
+
+#[test]
+fn adapters_t3_e2e() {
+    let fx = Fixture::new();
+    let mut e = E::new();
+    e.ok("auth.setupFirstAdmin", json!({"username":"admin","password":"correct-horse-battery","enableMfa":false}));
+    let admin = e.ok("auth.login", json!({"username":"admin","password":"correct-horse-battery"}))
+        ["sessionId"].as_str().unwrap().to_string();
+    let op = e.user(&admin, "op1", "Network Engineer-Operator");
+    let ro = e.user(&admin, "ro1", "Read-Only");
+    let secret = e.ok("aaa.secrets.create", json!({"sessionId":admin,"name":"netbox-key",
+        "kind":"api-key","reference":"adapters/netbox","value":"fixture-key"}));
+    let secret_id = secret["id"].as_str().unwrap().to_string();
+
+    let types = e.ok("adapter.type.list", json!({"sessionId":ro}));
+    assert_eq!(types["items"].as_array().unwrap().len(), 8);
+    // SSRF + plaintext + admin-flag gates
+    e.err("adapter.create", json!({"sessionId":admin,"slug":"nb","name":"NetBox","type":"netbox",
+        "baseUrl":fx.base(),"vaultRef":secret_id}));
+    e.err("adapter.create", json!({"sessionId":op,"slug":"nb","name":"NetBox","type":"netbox",
+        "baseUrl":fx.base(),"vaultRef":secret_id,"allowPrivateNetwork":true}));
+    e.err("adapter.create", json!({"sessionId":admin,"slug":"meta","name":"Meta","type":"custom",
+        "baseUrl":"http://169.254.169.254","authScheme":"none",
+        "allowPrivateNetwork":true,"allowInsecureHttp":true}));
+    e.err("adapter.create", json!({"sessionId":admin,"slug":"plain","name":"Plain","type":"netbox",
+        "baseUrl":"http://192.168.1.18:50034","vaultRef":secret_id,"allowPrivateNetwork":true}));
+    // plaintext credential field + missing vault ref refused
+    e.err("adapter.create", json!({"sessionId":admin,"slug":"nb","name":"NetBox","type":"netbox",
+        "baseUrl":fx.base(),"password":"fixture-key","allowPrivateNetwork":true}));
+    e.err("adapter.create", json!({"sessionId":admin,"slug":"nb","name":"NetBox","type":"netbox",
+        "baseUrl":fx.base(),"vaultRef":"nope","allowPrivateNetwork":true}));
+    let nb = e.ok("adapter.create", json!({"sessionId":admin,"slug":"nb","name":"NetBox",
+        "type":"netbox","baseUrl":fx.base(),"vaultRef":secret_id,"allowPrivateNetwork":true}));
+    assert_eq!(nb["healthStatus"], "unknown");
+    assert_eq!(nb["vaultRef"], secret_id);
+    let nb_id = nb["id"].as_str().unwrap().to_string();
+    let health = e.ok("adapter.health.check", json!({"sessionId":op,"id":nb_id}));
+    assert_eq!(health["healthStatus"], "healthy", "{health}");
+    e.err("adapter.health.check", json!({"sessionId":ro,"id":nb_id}));
+
+    // custom = health only
+    e.err("adapter.create", json!({"sessionId":admin,"slug":"c1","name":"C","type":"custom",
+        "baseUrl":fx.base(),"authScheme":"none","healthPath":"/health",
+        "allowPrivateNetwork":true,"method":"POST"}));
+    let custom = e.ok("adapter.create", json!({"sessionId":admin,"slug":"c1","name":"C",
+        "type":"custom","baseUrl":fx.base(),"authScheme":"none","healthPath":"/health",
+        "allowPrivateNetwork":true}));
+    let ch = e.ok("adapter.health.check",
+                  json!({"sessionId":op,"id":custom["id"]}));
+    assert_eq!(ch["healthStatus"], "healthy");
+    e.err("adapter.sync", json!({"sessionId":op,"id":custom["id"]}));
+
+    // NetBox read sync v1: draft import + bindings + sidecar
+    let run = e.ok("adapter.sync", json!({"sessionId":op,"id":nb_id}));
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["counts"]["createdDraft"], 7, "{run}");
+    assert_eq!(run["counts"]["missing"], 0);
+    let devices = e.ok("sot.device.list", json!({"sessionId":op}));
+    let dev = &devices["items"][0];
+    assert_eq!(dev["name"], "sw1");
+    assert_eq!(dev["status"], "draft");
+    assert_eq!(dev["role"], "access");
+    let dev_id = dev["id"].as_str().unwrap().to_string();
+    let bindings = e.ok("adapter.binding.list", json!({"sessionId":ro,"adapterId":nb_id}));
+    assert_eq!(bindings["items"].as_array().unwrap().len(), 7);
+    assert!(bindings["items"].as_array().unwrap().iter().all(|b| b["state"] == "active"));
+    let observed = e.ok("sot.observed.list",
+                        json!({"sessionId":op,"entityType":"device","entityId":dev_id,"field":"role"}));
+    assert!(observed["items"].as_array().unwrap().iter()
+        .any(|o| o["source"] == "external" && o["value"] == "access"), "{observed}");
+
+    // Activate site+device, then external drift + missing IP
+    let sites = e.ok("sot.site.list", json!({"sessionId":op}));
+    let site = &sites["items"][0];
+    e.ok("sot.site.update", json!({"sessionId":op,"id":site["id"],
+        "expectedVersion":site["version"],"status":"active"}));
+    e.ok("sot.device.update", json!({"sessionId":op,"id":dev_id,
+        "expectedVersion":dev["version"],"status":"active"}));
+    *fx.version.lock().unwrap() = 2;
+    let run2 = e.ok("adapter.sync", json!({"sessionId":op,"id":nb_id}));
+    assert_eq!(run2["status"], "completed", "{run2}");
+    assert_eq!(run2["counts"]["missing"], 1, "{run2}");
+    assert!(run2["counts"]["conflicts"].as_i64().unwrap() >= 2, "{run2}");
+    // desired NOT overwritten by sync
+    let dev2 = e.ok("sot.device.get", json!({"sessionId":op,"id":dev_id}));
+    assert_eq!(dev2["role"], "access");
+    let conflicts = e.ok("adapter.conflict.list",
+                         json!({"sessionId":op,"adapterId":nb_id,"status":"open"}));
+    let items = conflicts["items"].as_array().unwrap();
+    let role_c = items.iter().find(|c| c["field"] == "role").unwrap();
+    assert_eq!(role_c["desired"], "access");
+    assert_eq!(role_c["external"], "core");
+    let name_c = items.iter().find(|c| c["field"] == "name"
+        && c["entityType"] == "site").unwrap();
+    // accept role, keep site name
+    e.ok("adapter.conflict.resolve",
+         json!({"sessionId":op,"id":role_c["id"],"resolution":"accept"}));
+    e.ok("adapter.conflict.resolve",
+         json!({"sessionId":op,"id":name_c["id"],"resolution":"keep"}));
+    let dev3 = e.ok("sot.device.get", json!({"sessionId":op,"id":dev_id}));
+    assert_eq!(dev3["role"], "core");
+    let site2 = e.ok("sot.site.get", json!({"sessionId":op,"id":site["id"]}));
+    assert_eq!(site2["name"], "Pune");
+    let bindings2 = e.ok("adapter.binding.list", json!({"sessionId":ro,"adapterId":nb_id}));
+    assert!(bindings2["items"].as_array().unwrap().iter()
+        .any(|b| b["entityType"] == "ip" && b["state"] == "missing"));
+
+    // REST read-only scope
+    e.ok("api.posture.set", json!({"sessionId":admin,"surface":"api","enabled":true}));
+    e.err("api.token.create", json!({"sessionId":admin,"name":"bad","scopes":["adapter:write"]}));
+    let tok = e.ok("api.token.create", json!({"sessionId":admin,"name":"adapters-ro",
+        "scopes":["adapter:read"]}))["token"].as_str().unwrap().to_string();
+    let list = e.http("GET", "/api/v1/adapters", &tok, json!({}), json!({}), None, None);
+    assert_eq!(list["status"], 200, "{list}");
+    assert!(list["body"]["items"].as_array().unwrap().len() >= 2);
+    let no_route = e.http("POST", &format!("/api/v1/adapters/{nb_id}/sync"),
+                          &tok, json!({}), json!({}), None, None);
+    assert_eq!(no_route["status"], 404, "{no_route}");
+}

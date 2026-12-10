@@ -34,6 +34,7 @@ mod relay;
 mod search;
 mod tokens;
 mod secret_scan;
+mod adapters;
 mod sot;
 mod spine;
 mod update;

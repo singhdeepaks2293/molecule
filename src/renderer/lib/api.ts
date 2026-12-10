@@ -828,6 +828,18 @@ export interface RendererApi {
   spineJournalList(req?: any): Promise<ApiResult<any>>;
   spineReconcile(req?: any): Promise<ApiResult<any>>;
   spineDriverList(req?: any): Promise<ApiResult<any>>;
+  adapterTypeList(req?: any): Promise<ApiResult<any>>;
+  adapterList(req?: any): Promise<ApiResult<any>>;
+  adapterGet(req?: any): Promise<ApiResult<any>>;
+  adapterCreate(req?: any): Promise<ApiResult<any>>;
+  adapterUpdate(req?: any): Promise<ApiResult<any>>;
+  adapterDelete(req?: any): Promise<ApiResult<any>>;
+  adapterHealthCheck(req?: any): Promise<ApiResult<any>>;
+  adapterSync(req?: any): Promise<ApiResult<any>>;
+  adapterBindingList(req?: any): Promise<ApiResult<any>>;
+  adapterConflictList(req?: any): Promise<ApiResult<any>>;
+  adapterConflictResolve(req?: any): Promise<ApiResult<any>>;
+  adapterSyncRunList(req?: any): Promise<ApiResult<any>>;
   createApiToken(req?: any): Promise<ApiResult<any>>;
   listApiTokens(req?: any): Promise<ApiResult<any>>;
   revokeApiToken(req?: any): Promise<ApiResult<any>>;
@@ -3287,6 +3299,18 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     spineJournalList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineJournalList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     spineReconcile: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineReconcile({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     spineDriverList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineDriverList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterTypeList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterTypeList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterDelete: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterDelete({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterHealthCheck: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterHealthCheck({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterSync: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterSync({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterBindingList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterBindingList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterConflictList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterConflictList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterConflictResolve: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterConflictResolve({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterSyncRunList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterSyncRunList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     createApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).createApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listApiTokens: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listApiTokens({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     revokeApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).revokeApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

@@ -152,10 +152,10 @@ fn token_core_e2e() {
     let prefix = created["record"]["prefix"].as_str().unwrap().to_string();
     assert!(token.contains(&prefix));
 
-    // List never re-shows secret; grantable list is 25 (+sot:read/write T1, +spine:read/write T2).
+    // List never re-shows secret; grantable list is 26 (+sot:read/write T1, +spine:read/write T2, +adapter:read T3).
     let list = rpc.ok("api.token.list", json!({"sessionId": operator}));
     assert_eq!(list["tokens"].as_array().unwrap().len(), 1);
-    assert_eq!(list["grantableScopes"].as_array().unwrap().len(), 25);
+    assert_eq!(list["grantableScopes"].as_array().unwrap().len(), 26);
     assert_eq!(list["transportEnabled"], false);
     assert!(!list.to_string().contains(token.split('_').nth(2).unwrap()));
 

@@ -1131,6 +1131,18 @@ export type MoleculeMethod =
   | "spine.journal.list"
   | "spine.reconcile"
   | "spine.driver.list"
+  | "adapter.type.list"
+  | "adapter.list"
+  | "adapter.get"
+  | "adapter.create"
+  | "adapter.update"
+  | "adapter.delete"
+  | "adapter.health.check"
+  | "adapter.sync"
+  | "adapter.binding.list"
+  | "adapter.conflict.list"
+  | "adapter.conflict.resolve"
+  | "adapter.syncRun.list"
   | "git.repo.list"
   | "git.repo.get"
   | "git.repo.create"
@@ -1824,6 +1836,18 @@ export interface MoleculeApi {
   spineJournalList(req: any): Promise<ApiResult<any>>;
   spineReconcile(req: any): Promise<ApiResult<any>>;
   spineDriverList(req: any): Promise<ApiResult<any>>;
+  adapterTypeList(req: any): Promise<ApiResult<any>>;
+  adapterList(req: any): Promise<ApiResult<any>>;
+  adapterGet(req: any): Promise<ApiResult<any>>;
+  adapterCreate(req: any): Promise<ApiResult<any>>;
+  adapterUpdate(req: any): Promise<ApiResult<any>>;
+  adapterDelete(req: any): Promise<ApiResult<any>>;
+  adapterHealthCheck(req: any): Promise<ApiResult<any>>;
+  adapterSync(req: any): Promise<ApiResult<any>>;
+  adapterBindingList(req: any): Promise<ApiResult<any>>;
+  adapterConflictList(req: any): Promise<ApiResult<any>>;
+  adapterConflictResolve(req: any): Promise<ApiResult<any>>;
+  adapterSyncRunList(req: any): Promise<ApiResult<any>>;
   getQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: { sessionId: string } & QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { sessionId: string; id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;

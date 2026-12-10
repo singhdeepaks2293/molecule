@@ -715,6 +715,11 @@ pub const KNOWN_METHODS: &[&str] = &[
     "spine.run.start","spine.run.list","spine.run.get","spine.run.reconcile",
     "spine.lease.list","spine.lease.release","spine.journal.list",
     "spine.reconcile","spine.driver.list",
+    // Adapters #83 T3 (12 methods; docs/schema/13-adapters.md)
+    "adapter.type.list","adapter.list","adapter.get","adapter.create",
+    "adapter.update","adapter.delete","adapter.health.check","adapter.sync",
+    "adapter.binding.list","adapter.conflict.list","adapter.conflict.resolve",
+    "adapter.syncRun.list",
 ];
 
 pub fn is_known_method(method: &str) -> bool {
@@ -750,6 +755,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
     }
     if method.starts_with("spine.") {
         return crate::spine::dispatch(engine, method, params);
+    }
+    if method.starts_with("adapter.") {
+        return crate::adapters::dispatch(engine, method, params);
     }
     if method.starts_with("git.") {
         return crate::git::dispatch(engine, method, params);

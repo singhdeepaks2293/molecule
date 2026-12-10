@@ -1488,6 +1488,9 @@ pub const READ_METHODS: &[&str] = &[
     "spine.changeset.list","spine.changeset.get","spine.target.list",
     "spine.run.list","spine.run.get","spine.lease.list",
     "spine.journal.list","spine.driver.list",
+    // Adapters #83 T3 reads.
+    "adapter.type.list","adapter.list","adapter.get",
+    "adapter.binding.list","adapter.conflict.list","adapter.syncRun.list",
     "app.ping",
     "app.getStatus",
     "health.list",
@@ -1683,6 +1686,9 @@ pub const WRITE_METHODS: &[&str] = &[
     "spine.changeset.approve","spine.changeset.reject","spine.changeset.cancel",
     "spine.run.start","spine.run.reconcile","spine.lease.release",
     "spine.reconcile",
+    // Adapters #83 T3 writes (health/sync do outbound requests).
+    "adapter.create","adapter.update","adapter.delete",
+    "adapter.health.check","adapter.sync","adapter.conflict.resolve",
     "auth.setupFirstAdmin",
     "auth.login",
     "auth.mfaChallenge",

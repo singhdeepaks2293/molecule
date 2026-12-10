@@ -1,0 +1,348 @@
+import { useCallback, useEffect, useState } from "react";
+import { Badge, Button, Card, PageHeader, Select, Tabs, TextField } from "../components/primitives";
+import { ConfirmDialog, EmptyState, ErrorState, LoadingState } from "../components/feedback";
+import { getApi, hasPermission } from "../lib/api";
+import { useToast } from "../lib/toast";
+
+/**
+ * #83 T3 Adapters: typed external-system connections (NetBox,
+ * Nautobot, GitHub, GitLab, Jira, ServiceNow, AWX, custom).
+ * Credentials are referenced by vault secret id only — a secret
+ * value is never entered or shown here. Health is honest:
+ * unknown stays muted, never green. Only NetBox syncs in T3;
+ * other types are health-only until their sync slice lands, and
+ * custom has no generic request execution. The engine enforces
+ * adapter:write / adapter:admin (delete, and the private-network
+ * / insecure-HTTP flags); this page only presents.
+ */
+type Row = Record<string, any>;
+const api = () => getApi() as any;
+const call = (name: string, req?: any) => api()[name](req ?? {});
+const items = (res: any): Row[] => (res?.ok ? (res.data?.items ?? res.data ?? []) : []);
+
+const TYPES = [
+  { id: "netbox", label: "NetBox" }, { id: "nautobot", label: "Nautobot" },
+  { id: "github", label: "GitHub" }, { id: "gitlab", label: "GitLab" },
+  { id: "jira", label: "Jira" }, { id: "servicenow", label: "ServiceNow" },
+  { id: "awx", label: "AWX" }, { id: "custom", label: "Custom" },
+];
+
+function healthTone(status: string): any {
+  if (status === "healthy") return "ok";
+  if (status === "unhealthy") return "danger";
+  return "muted"; // unknown is never green
+}
+function statusTone(status: string): any {
+  if (["succeeded", "completed", "ok", "resolved"].includes(status)) return "ok";
+  if (["failed", "error"].includes(status)) return "danger";
+  if (["running", "open", "pending"].includes(status)) return "warning";
+  return "muted";
+}
+const show = (v: any) => (v === null || v === undefined || v === "" ? "—" : String(v));
+const showVal = (v: any) =>
+  v === null || v === undefined ? "—" : typeof v === "object" ? JSON.stringify(v) : String(v);
+
+interface Form {
+  name: string; slug: string; baseUrl: string; vaultRef: string;
+  authScheme: string; healthPath: string;
+  allowPrivateNetwork: boolean; allowInsecureHttp: boolean; enabled: boolean;
+}
+const blankForm = (info?: Row): Form => ({
+  name: "", slug: "", baseUrl: "", vaultRef: "",
+  authScheme: info?.authSchemes?.[0] ?? "none",
+  healthPath: info?.defaultHealthPath ?? "",
+  allowPrivateNetwork: false, allowInsecureHttp: false, enabled: true,
+});
+
+export function AdaptersPage() {
+  const toast = useToast();
+  const canWrite = hasPermission("adapter:write");
+  const canAdmin = hasPermission("adapter:admin");
+  const [type, setType] = useState("netbox");
+  const [typeInfo, setTypeInfo] = useState<Row[]>([]);
+  const [rows, setRows] = useState<Row[]>([]);
+  const [selected, setSelected] = useState<Row | null>(null);
+  const [form, setForm] = useState<Form>(blankForm());
+  const [bindings, setBindings] = useState<Row[]>([]);
+  const [runs, setRuns] = useState<Row[]>([]);
+  const [conflicts, setConflicts] = useState<Row[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState(false);
+
+  const info = typeInfo.find((t) => t.type === type);
+  const typeLabel = info?.label ?? TYPES.find((t) => t.id === type)?.label ?? type;
+  const authSchemes: string[] = info?.authSchemes?.length ? info.authSchemes : [form.authScheme || "none"];
+
+  const load = useCallback(async (t: string) => {
+    setLoading(true); setError("");
+    const [ti, list] = await Promise.all([
+      call("adapterTypeList"),
+      call("adapterList", { type: t }),
+    ]);
+    if (ti.ok) setTypeInfo(items(ti));
+    if (!list.ok) setError("Could not load adapters (adapter:read required).");
+    else setRows(items(list));
+    setLoading(false);
+  }, []);
+  useEffect(() => { void load(type); }, [load, type]);
+  // Once type metadata arrives, default the form to that type's
+  // auth scheme / health path (initial form starts blank).
+  useEffect(() => {
+    if (!selected && info && !(info.authSchemes ?? []).includes(form.authScheme)) {
+      setForm((f) => ({ ...f,
+        authScheme: info.defaultAuthScheme ?? info.authSchemes?.[0] ?? "none",
+        healthPath: f.healthPath || info.defaultHealthPath || "" }));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [info, selected]);
+
+  const open = useCallback(async (id: string) => {
+    const [ad, bd, rn, cf] = await Promise.all([
+      call("adapterGet", { id }),
+      call("adapterBindingList", { adapterId: id }),
+      call("adapterSyncRunList", { adapterId: id }),
+      call("adapterConflictList", { adapterId: id }),
+    ]);
+    if (!ad.ok) { toast.error("Could not load adapter"); return; }
+    const a = ad.data;
+    setSelected(a);
+    setForm({
+      name: a.name ?? "", slug: a.slug ?? "", baseUrl: a.baseUrl ?? "",
+      vaultRef: a.vaultRef ?? "", authScheme: a.authScheme ?? "none",
+      healthPath: a.healthPath ?? "",
+      allowPrivateNetwork: !!a.allowPrivateNetwork,
+      allowInsecureHttp: !!a.allowInsecureHttp, enabled: !!a.enabled,
+    });
+    setBindings(items(bd)); setRuns(items(rn)); setConflicts(items(cf));
+  }, [toast]);
+
+  const switchType = (t: string) => {
+    setType(t); setSelected(null);
+    setBindings([]); setRuns([]); setConflicts([]);
+    setForm(blankForm(typeInfo.find((x) => x.type === t)));
+  };
+  const newAdapter = () => {
+    setSelected(null); setBindings([]); setRuns([]); setConflicts([]);
+    setForm(blankForm(info));
+  };
+
+  /** Run a mutation, toast honestly, then reload list + detail. */
+  const act = async (name: string, req: Row, okMsg: string, reopenId?: string) => {
+    if (busy) return null;
+    setBusy(true);
+    const res = await call(name, req);
+    setBusy(false);
+    if (!res.ok) {
+      toast.error(res.error?.message || "Engine refused");
+      await load(type);
+      if (selected) await open(selected.id);
+      return null;
+    }
+    toast.success(okMsg);
+    await load(type);
+    const id = reopenId ?? res.data?.id ?? selected?.id;
+    if (id) await open(id);
+    return res;
+  };
+
+  const save = async () => {
+    if (!form.name.trim() || !form.baseUrl.trim() || (!selected && !form.slug.trim())) {
+      toast.error(selected ? "Name and base URL required" : "Name, slug and base URL required");
+      return;
+    }
+    const fields: Row = {
+      name: form.name.trim(), baseUrl: form.baseUrl.trim(),
+      authScheme: form.authScheme, enabled: form.enabled,
+      allowPrivateNetwork: form.allowPrivateNetwork,
+      allowInsecureHttp: form.allowInsecureHttp,
+    };
+    // Always send (empty clears on update; backend treats "" as unset).
+    fields.vaultRef = form.vaultRef.trim();
+    fields.healthPath = form.healthPath.trim();
+    if (selected) {
+      await act("adapterUpdate",
+        { id: selected.id, expectedVersion: selected.version, ...fields },
+        "Adapter updated", selected.id);
+    } else {
+      await act("adapterCreate",
+        { type, slug: form.slug.trim(), ...fields }, "Adapter created");
+    }
+  };
+
+  const remove = async () => {
+    if (!selected) return;
+    setPendingDelete(false);
+    const res = await act("adapterDelete", { id: selected.id }, "Adapter deleted", "");
+    if (res) newAdapter();
+  };
+
+  const healthCheck = (a: Row) =>
+    act("adapterHealthCheck", { id: a.id }, `Health check done: ${a.name}`, a.id);
+  const syncNow = (a: Row) =>
+    act("adapterSync", { id: a.id }, `Sync finished: ${a.name}`, a.id);
+  const resolve = (c: Row, resolution: "accept" | "keep") =>
+    act("adapterConflictResolve", { id: c.id, resolution },
+      resolution === "accept" ? "External value accepted" : "Desired value kept",
+      selected?.id);
+
+  const set = (k: keyof Form) => (e: any) =>
+    setForm((f) => ({ ...f, [k]: e.target.type === "checkbox" ? e.target.checked : e.target.value }));
+  const check = (k: keyof Form, label: string, disabled = false) => (
+    <label style={{ display: "block", marginTop: 8 }}>
+      <input type="checkbox" checked={!!form[k]} disabled={disabled || !canWrite}
+        onChange={set(k)} /> {label}
+    </label>
+  );
+
+  return (
+    <div>
+      <PageHeader title="Adapters"
+        description="Typed connections to external systems. Credentials are vault secret references only — never values. NetBox syncs in this slice; other types report health until their sync slice. Custom is health-only: no generic request execution." />
+      <Tabs tabs={TYPES} active={type} onChange={switchType} ariaLabel="Adapter types" />
+      {info?.description ? <p><small>{info.description}
+        {info.capability ? <> · Capability: {info.capability}</> : null}
+        {" "}· Sync: {type === "netbox" ? "supported" : "later slice"}</small></p> : null}
+      {error ? <ErrorState title="Could not load" description={error} />
+        : loading ? <LoadingState /> : (
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", gap: 16, alignItems: "start" }}>
+          <div>
+            <Card>
+              <h2>{typeLabel} adapters ({rows.length})</h2>
+              {rows.length === 0
+                ? <EmptyState title={`No ${typeLabel} adapters yet`}
+                    description={canWrite ? "Create one in the connection form." : "adapter:write is required to create one."} />
+                : <table className="data-table"><thead><tr>
+                    <th>Name</th><th>Health</th><th>Last sync</th><th>Enabled</th><th />
+                  </tr></thead>
+                  <tbody>{rows.map((a) => (
+                    <tr key={a.id} onClick={() => void open(a.id)} style={{ cursor: "pointer" }}>
+                      <td>{a.name}<br /><small><code>{a.slug}</code> · {show(a.baseUrl)}</small>
+                        {a.healthMessage ? <><br /><small>{a.healthMessage}</small></> : null}</td>
+                      <td><Badge tone={healthTone(a.healthStatus)}>{a.healthStatus ?? "unknown"}</Badge>
+                        {a.healthCheckedAt ? <><br /><small>{a.healthCheckedAt}</small></> : null}</td>
+                      <td>{a.lastSyncAt ? <>{a.lastSyncAt}
+                          {a.lastSyncStatus ? <> <Badge tone={statusTone(a.lastSyncStatus)}>{a.lastSyncStatus}</Badge></> : null}</>
+                        : "never"}</td>
+                      <td>{a.enabled ? "yes" : "no"}</td>
+                      <td onClick={(e) => e.stopPropagation()}>
+                        {canWrite ? <Button loading={busy} onClick={() => void healthCheck(a)}>Health check</Button> : null}{" "}
+                        {type === "netbox"
+                          ? (canWrite ? <Button loading={busy} onClick={() => void syncNow(a)}>Sync now</Button> : null)
+                          : <small>sync later slice</small>}
+                      </td>
+                    </tr>))}</tbody></table>}
+              {canWrite ? <div style={{ marginTop: 12 }}>
+                <Button onClick={newAdapter}>New {typeLabel} adapter</Button></div> : null}
+            </Card>
+
+            {selected ? (
+              <>
+                <Card>
+                  <h2>Bindings ({bindings.length})</h2>
+                  {bindings.length === 0 ? <p>No external bindings yet{type === "netbox" ? " — run Sync now." : "."}</p>
+                    : <table className="data-table"><thead><tr>
+                        <th>External</th><th>SoT record</th><th>Status</th><th>Last seen</th>
+                      </tr></thead>
+                      <tbody>{bindings.map((b) => (
+                        <tr key={b.id}>
+                          <td>{show(b.externalType)} <code>{show(b.externalId)}</code></td>
+                          <td>{show(b.entityType)} <code>{show(b.entityId)}</code></td>
+                          <td><Badge tone={b.state === "missing" ? "warning" : "ok"}>{b.state ?? "active"}</Badge></td>
+                          <td>{show(b.lastSeenAt)}</td>
+                        </tr>))}</tbody></table>}
+                </Card>
+                <Card>
+                  <h2>Conflicts ({conflicts.length})</h2>
+                  {conflicts.length === 0 ? <p>No conflicts. Observed state never silently overwrites desired state.</p>
+                    : <table className="data-table"><thead><tr>
+                        <th>Field</th><th>Desired</th><th>External</th><th>Status</th><th />
+                      </tr></thead>
+                      <tbody>{conflicts.map((c) => {
+                        const openC = !c.status || ["open", "pending"].includes(c.status);
+                        return (
+                          <tr key={c.id}>
+                            <td>{show(c.entityType)} · {show(c.field)}</td>
+                            <td>{showVal(c.desired)}</td>
+                            <td>{showVal(c.external)}</td>
+                            <td><Badge tone={statusTone(c.status ?? "open")}>{c.status ?? "open"}</Badge></td>
+                            <td>{canWrite && openC ? <>
+                              <Button loading={busy} onClick={() => void resolve(c, "accept")}>Accept external</Button>{" "}
+                              <Button loading={busy} onClick={() => void resolve(c, "keep")}>Keep desired</Button>
+                            </> : null}</td>
+                          </tr>);
+                      })}</tbody></table>}
+                </Card>
+                <Card>
+                  <h2>Sync runs ({runs.length})</h2>
+                  {runs.length === 0 ? <p>No sync runs yet.</p>
+                    : <table className="data-table"><thead><tr>
+                        <th>Started</th><th>Status</th><th>Finished</th><th>Detail</th>
+                      </tr></thead>
+                      <tbody>{runs.map((r) => (
+                        <tr key={r.id}>
+                          <td>{show(r.startedAt ?? r.createdAt)}</td>
+                          <td><Badge tone={statusTone(r.status)}>{r.status}</Badge></td>
+                          <td>{show(r.finishedAt)}</td>
+                          <td>{show(r.message ?? r.error ??
+                            (r.counts ? JSON.stringify(r.counts) : undefined))}</td>
+                        </tr>))}</tbody></table>}
+                </Card>
+              </>
+            ) : null}
+          </div>
+
+          <Card>
+            <h2>{selected ? `${selected.name} ` : `New ${typeLabel} adapter`}
+              {selected ? <Badge tone={healthTone(selected.healthStatus)}>
+                {selected.healthStatus ?? "unknown"}</Badge> : null}</h2>
+            {type === "custom"
+              ? <p><small>Custom adapters are health-only in T3 — no generic request execution.</small></p> : null}
+            <TextField id="adapter-name" label="Name" required value={form.name}
+              disabled={!canWrite} onChange={set("name")} />
+            {!selected ? <TextField id="adapter-slug" label="Slug" required value={form.slug}
+              disabled={!canWrite} onChange={set("slug")} />
+              : <p><small>Slug: <code>{selected.slug}</code> · Type: {selected.type}
+                  {selected.capability ? <> · {selected.capability}</> : null}</small></p>}
+            <TextField id="adapter-base-url" label="Base URL" required value={form.baseUrl}
+              disabled={!canWrite} onChange={set("baseUrl")} placeholder="https://…" />
+            <TextField id="adapter-vault-ref" label="Vault secret reference" value={form.vaultRef}
+              disabled={!canWrite} onChange={set("vaultRef")}
+              hint="Secret id reference only — never paste the secret value here." />
+            <Select id="adapter-auth" label="Auth scheme" value={form.authScheme}
+              disabled={!canWrite} onChange={set("authScheme")}>
+              {authSchemes.map((s) => <option key={s} value={s}>{s}</option>)}
+            </Select>
+            <TextField id="adapter-health-path" label="Health path" value={form.healthPath}
+              disabled={!canWrite} onChange={set("healthPath")}
+              placeholder={info?.defaultHealthPath ?? ""} />
+            {check("allowPrivateNetwork", "Allow private network", !canAdmin)}
+            {check("allowInsecureHttp", "Allow insecure HTTP", !canAdmin)}
+            <p><small>Private-network and insecure-HTTP flags need adapter:admin; the engine enforces this.</small></p>
+            {check("enabled", "Enabled")}
+            {canWrite ? (
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
+                <Button variant="primary" loading={busy} onClick={() => void save()}>
+                  {selected ? "Save changes" : "Create adapter"}</Button>
+                {selected ? <Button loading={busy} onClick={() => void healthCheck(selected)}>Health check</Button> : null}
+                {selected && type === "netbox"
+                  ? <Button loading={busy} onClick={() => void syncNow(selected)}>Sync now</Button> : null}
+                {selected && canAdmin
+                  ? <Button variant="danger" loading={busy}
+                      onClick={() => setPendingDelete(true)}>Delete</Button> : null}
+              </div>
+            ) : <p><small>Read-only: adapter:write is required to change connections.</small></p>}
+            {selected?.healthMessage
+              ? <p><small>Last health: {selected.healthMessage}
+                  {selected.healthCheckedAt ? <> ({selected.healthCheckedAt})</> : null}</small></p> : null}
+          </Card>
+        </div>
+      )}
+      <ConfirmDialog open={pendingDelete} title="Delete adapter?"
+        description={selected ? `${selected.name} (${selected.slug}) and its bindings will be removed. This cannot be undone.` : ""}
+        confirmLabel="Delete" loading={busy}
+        onCancel={() => setPendingDelete(false)} onConfirm={() => void remove()} />
+    </div>
+  );
+}

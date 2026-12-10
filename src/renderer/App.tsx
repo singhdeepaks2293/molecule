@@ -54,6 +54,7 @@ import { CmdbPage } from "./pages/Cmdb";
 import { InventoryPage } from "./pages/Inventory";
 import { SotPage } from "./pages/Sot";
 import { SpinePage } from "./pages/Spine";
+import { AdaptersPage } from "./pages/Adapters";
 import { QappsPage } from "./pages/Qapps";
 import { IntentChecksPage } from "./pages/IntentChecks";
 import { CiDetailPage } from "./pages/CiDetail";
@@ -148,6 +149,7 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/sot/snapshots": () => <SotPage tab="snapshots" />,
   "/app/sot/conflicts": () => <SotPage tab="conflicts" />,
   "/app/spine": () => <SpinePage />,
+  "/app/adapters": () => <AdaptersPage />,
   "/app/scripts": () => <QappsPage />,
   "/app/git": () => <GitPage />,
   "/app/checks/pre": () => <IntentChecksPage phase="pre" />,

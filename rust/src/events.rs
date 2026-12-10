@@ -724,6 +724,8 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         _ if event_type.starts_with("sot.") => SOT,
         // Spine #83 T2: ids/state/driver/hash only, never payloads.
         _ if event_type.starts_with("spine.") => SPINE,
+        // Adapters #83 T3: ids/type/slug/state/field only.
+        _ if event_type.starts_with("adapter.") => ADAPTER,
         _ if event_type.starts_with("itsm.integration.")
             || event_type.starts_with("itsm.sync.")
             || event_type.starts_with("itsm.webhook.") =>
@@ -754,6 +756,10 @@ const SOT: &[&str] = &[
 
 const SPINE: &[&str] = &[
     "state", "driver", "manifestHash", "runId",
+];
+
+const ADAPTER: &[&str] = &[
+    "adapterType", "slug", "state", "field",
 ];
 
 const INTEGRATION: &[&str] = &[

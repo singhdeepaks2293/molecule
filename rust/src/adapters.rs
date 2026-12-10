@@ -1,0 +1,1210 @@
+//! #83 T3 adapters + NetBox read sync (3/3 agree v2): typed
+//! adapter connections (NetBox/Nautobot/GitHub/GitLab/Jira/
+//! ServiceNow/AWX/Custom), NOT a generic iPaaS. Invariants:
+//! - credentials are vault REFERENCES only (`vaultRef` = secret
+//!   id, bound to consumer `adapter:<id>`, resolved at use via
+//!   the vault, never stored/returned/logged in plaintext);
+//! - SSRF: http/https only, no URL credentials, redirects never
+//!   followed, response size capped, pagination `next` must stay
+//!   on the configured origin; private/loopback targets and
+//!   plaintext http to non-loopback need explicit adapter:admin
+//!   flags; link-local/metadata/multicast/unspecified always
+//!   refused; hostnames are resolved and every address checked
+//!   before each request (residual DNS-rebinding TOCTOU between
+//!   check and connect is documented, not hidden);
+//! - Custom adapter is HEALTH ONLY in T3 (one configured GET
+//!   health path) — no generic request execution;
+//! - NetBox sync is READ ONLY: external values land in the SoT
+//!   sidecar (`sot_observed_values` source=external) + bindings,
+//!   new entities import as `draft`, drift vs desired becomes an
+//!   explicit conflict (accept external / keep desired), missing
+//!   external objects mark the binding missing — desired state
+//!   is never silently overwritten and nothing is written back.
+
+use crate::engine::{now_str, Engine, SessionCtx};
+use crate::error::ApiError;
+use rusqlite::{params, OptionalExtension};
+use serde_json::{json, Map, Value};
+use std::net::{IpAddr, ToSocketAddrs};
+use std::time::Duration;
+
+thread_local! {
+    static ACTOR: std::cell::RefCell<Option<SessionCtx>> = const { std::cell::RefCell::new(None) };
+}
+fn require(e: &Engine, p: &Value, method: &str, perm: &str) -> Result<SessionCtx, ApiError> {
+    let actor = ACTOR.with(|a| a.borrow().clone());
+    match actor {
+        Some(ctx) => {
+            if ctx.has(perm) { Ok(ctx) } else {
+                Err(ApiError::denied(format!("{method} requires {perm}")))
+            }
+        }
+        None => e.require_session(p, method, Some(perm)),
+    }
+}
+pub fn dispatch_as(e: &Engine, method: &str, p: &Value, ctx: SessionCtx) -> Result<Value, ApiError> {
+    ACTOR.with(|a| *a.borrow_mut() = Some(ctx));
+    let out = dispatch(e, method, p);
+    ACTOR.with(|a| *a.borrow_mut() = None);
+    out
+}
+
+pub const PERM_READ: &str = "adapter:read";
+pub const PERM_WRITE: &str = "adapter:write";
+pub const PERM_ADMIN: &str = "adapter:admin";
+
+pub struct TypeInfo {
+    pub ty: &'static str,
+    pub label: &'static str,
+    pub capability: &'static str,
+    pub health_path: &'static str,
+    pub auth_schemes: &'static [&'static str],
+    pub default_auth: &'static str,
+    pub sync_supported: bool,
+    pub description: &'static str,
+}
+pub const TYPES: &[TypeInfo] = &[
+    TypeInfo { ty: "netbox", label: "NetBox", capability: "sot", health_path: "/api/status/",
+        auth_schemes: &["token", "bearer"], default_auth: "token", sync_supported: true,
+        description: "Source of truth; T3 read sync into local SoT (draft import, drift conflicts, no writeback)." },
+    TypeInfo { ty: "nautobot", label: "Nautobot", capability: "sot", health_path: "/api/status/",
+        auth_schemes: &["token", "bearer"], default_auth: "token", sync_supported: false,
+        description: "Source of truth; connection + health in T3, sync in a later slice." },
+    TypeInfo { ty: "github", label: "GitHub", capability: "git", health_path: "/rate_limit",
+        auth_schemes: &["bearer"], default_auth: "bearer", sync_supported: false,
+        description: "Git provider; connection + health in T3 (mirror/remote later)." },
+    TypeInfo { ty: "gitlab", label: "GitLab", capability: "git", health_path: "/api/v4/version",
+        auth_schemes: &["private-token", "bearer"], default_auth: "private-token", sync_supported: false,
+        description: "Git provider; connection + health in T3 (mirror/remote later)." },
+    TypeInfo { ty: "jira", label: "Jira", capability: "ticket", health_path: "/rest/api/3/myself",
+        auth_schemes: &["bearer", "basic"], default_auth: "bearer", sync_supported: false,
+        description: "Ticketing; connection + health in T3 (outbound ticket-on-event later)." },
+    TypeInfo { ty: "servicenow", label: "ServiceNow", capability: "ticket",
+        health_path: "/api/now/table/sys_user?sysparm_limit=1",
+        auth_schemes: &["bearer", "basic"], default_auth: "bearer", sync_supported: false,
+        description: "ITSM; connection + health in T3 (outbound ticket-on-event later)." },
+    TypeInfo { ty: "awx", label: "AWX", capability: "execution", health_path: "/api/v2/ping/",
+        auth_schemes: &["bearer", "basic"], default_auth: "bearer", sync_supported: false,
+        description: "External Ansible AWX; connection + health in T3 (launch/poll/cancel later slice)." },
+    TypeInfo { ty: "custom", label: "Custom API", capability: "custom", health_path: "/health",
+        auth_schemes: &["none", "bearer", "token", "api-key"], default_auth: "none", sync_supported: false,
+        description: "Constrained custom endpoint: T3 is health-only (one configured GET path), no generic request execution." },
+];
+fn type_info(ty: &str) -> Option<&'static TypeInfo> { TYPES.iter().find(|t| t.ty == ty) }
+
+fn s(p: &Value, k: &str) -> Option<String> {
+    p.get(k).and_then(|v| v.as_str()).map(|x| x.to_string())
+}
+fn req(p: &Value, k: &str) -> Result<String, ApiError> {
+    s(p, k).filter(|x| !x.trim().is_empty())
+        .ok_or_else(|| ApiError::validation(format!("{k} required")))
+}
+fn reject_unknown(p: &Value, allowed: &[&str]) -> Result<(), ApiError> {
+    if let Some(obj) = p.as_object() {
+        for k in obj.keys() {
+            if k != "sessionId" && !allowed.contains(&k.as_str()) {
+                return Err(ApiError::validation(format!("unknown field: {k}")));
+            }
+        }
+    }
+    Ok(())
+}
+fn emit(e: &Engine, ctx: &SessionCtx, event: &str, id: &str, extra: Value) {
+    let mut payload = json!({});
+    if let (Some(o), Some(x)) = (payload.as_object_mut(), extra.as_object()) {
+        for (k, v) in x { o.insert(k.clone(), v.clone()); }
+    }
+    let _ = crate::events::emit_aaa(e, event, "adapter", id, ctx, payload);
+}
+fn audit(e: &Engine, ctx: &SessionCtx, method: &str, id: &str) {
+    let _ = e.audit(&ctx.username, method, id, "success", "");
+}
+fn limit(p: &Value) -> Result<i64, ApiError> {
+    let n = p.get("limit").and_then(|v| v.as_i64()).unwrap_or(100);
+    if !(1..=500).contains(&n) { return Err(ApiError::validation("limit must be 1..=500")); }
+    Ok(n)
+}
+fn valid_slug(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 64
+        && v.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+// ---------------------------------------------------------------- SSRF
+#[derive(Clone, Debug)]
+pub struct ParsedUrl {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub base_path: String, // "" or "/prefix" (no trailing slash)
+    pub normalized: String,
+}
+impl ParsedUrl {
+    fn origin(&self) -> String {
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        format!("{}://{}:{}", self.scheme, host, self.port)
+    }
+    fn is_loopback_host(&self) -> bool {
+        self.host == "localhost"
+            || self.host.parse::<IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+    }
+}
+pub fn parse_base_url(raw: &str) -> Result<ParsedUrl, ApiError> {
+    let url = raw.trim();
+    if url.is_empty() || url.len() > 512
+        || url.chars().any(|c| c.is_control() || c == ' ' || c == '\\') {
+        return Err(ApiError::validation("baseUrl invalid"));
+    }
+    let (scheme, rest) = url.split_once("://")
+        .ok_or_else(|| ApiError::validation("baseUrl must start with http:// or https://"))?;
+    if scheme != "http" && scheme != "https" {
+        return Err(ApiError::validation("baseUrl must use http:// or https://"));
+    }
+    if rest.contains('@') {
+        return Err(ApiError::validation(
+            "baseUrl must not contain credentials; use a vault reference (vaultRef)"));
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return Err(ApiError::validation("baseUrl must not contain a query string or fragment"));
+    }
+    let (hostport, path) = match rest.split_once('/') {
+        Some((h, p)) => (h, format!("/{p}")),
+        None => (rest, String::new()),
+    };
+    let base_path = path.trim_end_matches('/').to_string();
+    if base_path.split('/').any(|seg| seg == ".." || seg == ".") {
+        return Err(ApiError::validation("baseUrl path must not contain . or .. segments"));
+    }
+    let (host, port) = if let Some(rest6) = hostport.strip_prefix('[') {
+        let (h, tail) = rest6.split_once(']')
+            .ok_or_else(|| ApiError::validation("baseUrl IPv6 host malformed"))?;
+        let port = if tail.is_empty() { None }
+            else if let Some(p) = tail.strip_prefix(':') { Some(p) }
+            else { return Err(ApiError::validation("baseUrl host malformed")); };
+        (h.to_string(), port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) =>
+                (h.to_string(), Some(p)),
+            _ => (hostport.to_string(), None),
+        }
+    };
+    if host.is_empty() {
+        return Err(ApiError::validation("baseUrl has no host"));
+    }
+    let port: u16 = match port {
+        Some(p) => p.parse().map_err(|_| ApiError::validation("baseUrl port invalid"))?,
+        None => if scheme == "https" { 443 } else { 80 },
+    };
+    if port == 0 { return Err(ApiError::validation("baseUrl port invalid")); }
+    // Host must be an IP literal or a plain DNS name.
+    if host.parse::<IpAddr>().is_err() {
+        let ok = host.len() <= 253 && host.split('.').all(|label| {
+            !label.is_empty() && label.len() <= 63
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && !label.starts_with('-') && !label.ends_with('-')
+        });
+        if !ok { return Err(ApiError::validation("baseUrl host invalid")); }
+    }
+    let host_disp = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let normalized = if port == default_port {
+        format!("{scheme}://{host_disp}{base_path}")
+    } else {
+        format!("{scheme}://{host_disp}:{port}{base_path}")
+    };
+    Ok(ParsedUrl { scheme: scheme.into(), host, port, base_path, normalized })
+}
+
+/// Always-refused address classes (no flag can allow these):
+/// unspecified, multicast, link-local (incl. cloud metadata
+/// 169.254.169.254), broadcast.
+fn ip_always_blocked(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => a.is_unspecified() || a.is_multicast()
+            || a.is_link_local() || a.is_broadcast(),
+        IpAddr::V6(a) => a.is_unspecified() || a.is_multicast()
+            || a.is_unicast_link_local(),
+    }
+}
+/// Non-public classes that need the explicit allowPrivateNetwork
+/// admin flag: loopback, RFC1918/ULA, CGNAT, documentation,
+/// reserved/benchmarking ranges.
+fn ip_needs_private_flag(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            a.is_loopback() || a.is_private() || a.is_documentation()
+                || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT
+                || o[0] == 0 || o[0] >= 240
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmarking
+        }
+        IpAddr::V6(a) => a.is_loopback() || a.is_unique_local()
+            || a.segments()[..2] == [0x2001, 0x0db8], // documentation
+    }
+}
+/// Policy check for one resolved/literal address.
+pub fn check_ip(ip: &IpAddr, allow_private: bool) -> Result<(), ApiError> {
+    // IPv6 forms embedding an IPv4 address must not bypass the
+    // IPv4 policy (e.g. ::ffff:169.254.169.254, NAT64, 6to4).
+    if let IpAddr::V6(a) = ip {
+        let s = a.segments();
+        let embedded = if s[..5] == [0, 0, 0, 0, 0] && (s[5] == 0xffff || s[5] == 0) {
+            Some((s[6], s[7]))
+        } else if s[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+            Some((s[6], s[7])) // NAT64 well-known prefix
+        } else if s[0] == 0x2002 {
+            Some((s[1], s[2])) // 6to4
+        } else { None };
+        if let Some((hi, lo)) = embedded {
+            let v4 = IpAddr::from([(hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8]);
+            return check_ip(&v4, allow_private);
+        }
+        if s[..2] == [0x2001, 0x0000] {
+            return Err(ApiError::validation(
+                "SSRF_REFUSED: Teredo addresses are always refused"));
+        }
+    }
+    if ip_always_blocked(ip) {
+        return Err(ApiError::validation(format!(
+            "SSRF_REFUSED: {ip} is link-local/multicast/unspecified and always refused")));
+    }
+    if ip_needs_private_flag(ip) && !allow_private {
+        return Err(ApiError::validation(format!(
+            "SSRF_REFUSED: {ip} is not a public address; an adapter:admin must set allowPrivateNetwork to reach it")));
+    }
+    Ok(())
+}
+/// Validate scheme/address policy. `resolve=false` skips DNS
+/// (create-time when the name may not resolve yet from here);
+/// request-time always resolves and checks EVERY address.
+fn check_url_policy(u: &ParsedUrl, allow_private: bool, allow_insecure: bool,
+                    resolve: bool) -> Result<(), ApiError> {
+    if u.scheme == "http" && !u.is_loopback_host() && !allow_insecure {
+        return Err(ApiError::validation(
+            "plaintext http to a non-loopback adapter is refused; use https or an adapter:admin sets allowInsecureHttp"));
+    }
+    if let Ok(ip) = u.host.parse::<IpAddr>() {
+        return check_ip(&ip, allow_private);
+    }
+    if u.host == "localhost" {
+        return check_ip(&IpAddr::from([127, 0, 0, 1]), allow_private);
+    }
+    if resolve {
+        let addrs: Vec<IpAddr> = (u.host.as_str(), u.port).to_socket_addrs()
+            .map_err(|_| ApiError::validation(format!("adapter host does not resolve: {}", u.host)))?
+            .map(|a| a.ip()).collect();
+        if addrs.is_empty() {
+            return Err(ApiError::validation(format!("adapter host does not resolve: {}", u.host)));
+        }
+        for ip in &addrs { check_ip(ip, allow_private)?; }
+    }
+    Ok(())
+}
+fn validate_health_path(path: &str) -> Result<String, ApiError> {
+    let p = path.trim();
+    if p.is_empty() || p.len() > 512 || !p.starts_with('/') || p.starts_with("//")
+        || p.contains('\\') || p.contains('#')
+        || p.chars().any(|c| c.is_control() || c == ' ')
+        || p.split('/').any(|seg| seg == "..") {
+        return Err(ApiError::validation(
+            "healthPath must be a relative path starting with / (no scheme, host, .. or fragment)"));
+    }
+    Ok(p.to_string())
+}
+
+// ---------------------------------------------------------------- rows
+fn adapter_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
+    e.conn.query_row(
+        "SELECT id,slug,name,type,capability,base_url,vault_ref,auth_scheme,health_path,allow_private,allow_insecure,enabled,health_status,health_checked_at,health_message,last_sync_at,last_sync_status,version,created_at,created_by,updated_at,updated_by FROM adapters WHERE id=?1 OR slug=?1",
+        params![id], |r| Ok(json!({
+            "id":r.get::<_,String>(0)?,"slug":r.get::<_,String>(1)?,"name":r.get::<_,String>(2)?,
+            "type":r.get::<_,String>(3)?,"capability":r.get::<_,String>(4)?,
+            "baseUrl":r.get::<_,String>(5)?,"vaultRef":r.get::<_,Option<String>>(6)?,
+            "authScheme":r.get::<_,String>(7)?,"healthPath":r.get::<_,Option<String>>(8)?,
+            "allowPrivateNetwork":r.get::<_,i64>(9)? != 0,
+            "allowInsecureHttp":r.get::<_,i64>(10)? != 0,
+            "enabled":r.get::<_,i64>(11)? != 0,
+            "healthStatus":r.get::<_,String>(12)?,
+            "healthCheckedAt":r.get::<_,Option<String>>(13)?,
+            "healthMessage":r.get::<_,Option<String>>(14)?,
+            "lastSyncAt":r.get::<_,Option<String>>(15)?,
+            "lastSyncStatus":r.get::<_,Option<String>>(16)?,
+            "version":r.get::<_,i64>(17)?,"createdAt":r.get::<_,String>(18)?,
+            "createdBy":r.get::<_,String>(19)?,"updatedAt":r.get::<_,String>(20)?,
+            "updatedBy":r.get::<_,String>(21)?})))
+        .map_err(|_| ApiError::validation(format!("adapter not found: {id}")))
+}
+struct AdapterCfg {
+    id: String, slug: String, ty: String, base: ParsedUrl,
+    vault_ref: Option<String>, auth_scheme: String, health_path: Option<String>,
+    allow_private: bool, allow_insecure: bool, enabled: bool,
+}
+fn adapter_cfg(e: &Engine, id: &str) -> Result<AdapterCfg, ApiError> {
+    let row = adapter_row(e, id)?;
+    Ok(AdapterCfg {
+        id: row["id"].as_str().unwrap_or_default().into(),
+        slug: row["slug"].as_str().unwrap_or_default().into(),
+        ty: row["type"].as_str().unwrap_or_default().into(),
+        base: parse_base_url(row["baseUrl"].as_str().unwrap_or_default())?,
+        vault_ref: row["vaultRef"].as_str().map(|x| x.to_string()),
+        auth_scheme: row["authScheme"].as_str().unwrap_or("none").into(),
+        health_path: row["healthPath"].as_str().map(|x| x.to_string()),
+        allow_private: row["allowPrivateNetwork"].as_bool().unwrap_or(false),
+        allow_insecure: row["allowInsecureHttp"].as_bool().unwrap_or(false),
+        enabled: row["enabled"].as_bool().unwrap_or(false),
+    })
+}
+
+// ---------------------------------------------------------------- HTTP
+/// One bounded GET. Redirects are never followed (a redirect to
+/// an internal address is the classic SSRF hop), body capped,
+/// auth header built from the vault-resolved value in memory
+/// only. Returns (status, parsed JSON or Null).
+fn http_get(e: &Engine, cfg: &AdapterCfg, path_and_query: &str,
+            timeout_secs: u64) -> Result<(u16, Value), ApiError> {
+    check_url_policy(&cfg.base, cfg.allow_private, cfg.allow_insecure, true)?;
+    let url = format!("{}{}{}", cfg.base.origin(), cfg.base.base_path, path_and_query);
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .max_redirects(0)
+        .build()
+        .new_agent();
+    let mut req = agent.get(&url).header("Accept", "application/json");
+    if cfg.auth_scheme != "none" {
+        let secret_id = cfg.vault_ref.as_deref().ok_or_else(|| ApiError::validation(
+            "adapter has no vaultRef credential configured"))?;
+        let bytes = crate::vault::resolve(e, &crate::vault::ResolveRequest {
+            principal: "system:adapter",
+            consumer_type: "adapter",
+            consumer_id: &cfg.id,
+            secret_ref: secret_id,
+            by_name: false,
+            lease_id: None,
+            production_integration: false,
+        }).map_err(|_| ApiError::validation(
+            "adapter credential could not be resolved from the vault (check vaultRef binding)"))?;
+        let value = String::from_utf8(bytes.to_vec())
+            .map_err(|_| ApiError::validation("adapter credential is not valid UTF-8 text"))?;
+        let value = value.trim().to_string();
+        req = match cfg.auth_scheme.as_str() {
+            "token" => req.header("Authorization", &format!("Token {value}")),
+            "bearer" => req.header("Authorization", &format!("Bearer {value}")),
+            "private-token" => req.header("PRIVATE-TOKEN", &value),
+            "api-key" => req.header("X-API-Key", &value),
+            "basic" => {
+                // Stored value is "user:password"; base64 in memory only.
+                use data_encoding::BASE64;
+                req.header("Authorization", &format!("Basic {}", BASE64.encode(value.as_bytes())))
+            }
+            _ => return Err(ApiError::validation("unknown authScheme")),
+        };
+    }
+    match req.call() {
+        Ok(mut res) => {
+            let status = res.status().as_u16();
+            let bytes = res.body_mut().with_config().limit(5 * 1024 * 1024)
+                .read_to_vec()
+                .map_err(|err| ApiError::validation(format!("adapter response unreadable/too large: {err}")))?;
+            let body = if bytes.is_empty() { Value::Null }
+                else { serde_json::from_slice(&bytes).unwrap_or(Value::Null) };
+            Ok((status, body))
+        }
+        Err(ureq::Error::StatusCode(code)) => Ok((code, Value::Null)),
+        Err(err) => Err(ApiError::validation(format!("adapter request failed: {err}"))),
+    }
+}
+
+// ---------------------------------------------------------------- CRUD
+const FIELDS: &[&str] = &["slug", "name", "type", "baseUrl", "vaultRef", "authScheme",
+    "healthPath", "allowPrivateNetwork", "allowInsecureHttp", "enabled", "proxyUrl", "method"];
+
+struct Validated {
+    slug: String, name: String, ty: &'static TypeInfo, base: ParsedUrl,
+    vault_ref: Option<String>, auth_scheme: String, health_path: Option<String>,
+    allow_private: bool, allow_insecure: bool, enabled: bool,
+}
+fn validate_input(e: &Engine, ctx: &SessionCtx, p: &Value,
+                  existing: Option<&Value>) -> Result<Validated, ApiError> {
+    crate::secret_scan::scan_json(p, "adapter")?;
+    if let Some(m) = s(p, "method") {
+        if m.to_uppercase() != "GET" {
+            return Err(ApiError::validation(
+                "custom adapter is health-only in T3: only GET health checks, no generic request execution"));
+        }
+    }
+    if s(p, "proxyUrl").map(|x| !x.trim().is_empty()).unwrap_or(false) {
+        return Err(ApiError::validation(
+            "proxyUrl is not supported in T3 (direct connection only); refusing to silently ignore it"));
+    }
+    let pick = |k: &str| -> Option<Value> {
+        p.get(k).cloned().filter(|v| !v.is_null())
+            .or_else(|| existing.and_then(|x| x.get(k).cloned()).filter(|v| !v.is_null()))
+    };
+    let ty_name = pick("type").and_then(|v| v.as_str().map(|x| x.to_string()))
+        .ok_or_else(|| ApiError::validation("type required"))?;
+    let ty = type_info(&ty_name).ok_or_else(|| ApiError::validation(format!(
+        "type must be one of {}", TYPES.iter().map(|t| t.ty).collect::<Vec<_>>().join("|"))))?;
+    if let Some(ex) = existing {
+        if ex["type"].as_str() != Some(ty.ty) {
+            return Err(ApiError::validation("adapter type is immutable; create a new adapter"));
+        }
+    }
+    let slug = pick("slug").and_then(|v| v.as_str().map(|x| x.to_string()))
+        .ok_or_else(|| ApiError::validation("slug required"))?;
+    if !valid_slug(&slug) {
+        return Err(ApiError::validation("slug must be lowercase slug (a-z0-9-_)"));
+    }
+    if let Some(ex) = existing {
+        if ex["slug"].as_str() != Some(slug.as_str()) {
+            return Err(ApiError::validation("adapter slug is immutable"));
+        }
+    }
+    let name = pick("name").and_then(|v| v.as_str().map(|x| x.to_string()))
+        .filter(|x| !x.trim().is_empty() && x.len() <= 200)
+        .ok_or_else(|| ApiError::validation("name required (max 200)"))?;
+    let base_raw = pick("baseUrl").and_then(|v| v.as_str().map(|x| x.to_string()))
+        .ok_or_else(|| ApiError::validation("baseUrl required"))?;
+    let base = parse_base_url(&base_raw)?;
+    let auth_scheme = pick("authScheme").and_then(|v| v.as_str().map(|x| x.to_string()))
+        .unwrap_or_else(|| ty.default_auth.into());
+    if !ty.auth_schemes.contains(&auth_scheme.as_str()) {
+        return Err(ApiError::validation(format!(
+            "authScheme for {} must be one of {}", ty.ty, ty.auth_schemes.join("|"))));
+    }
+    let vault_ref = pick("vaultRef").and_then(|v| v.as_str().map(|x| x.trim().to_string()))
+        .filter(|x| !x.is_empty());
+    if auth_scheme != "none" && vault_ref.is_none() {
+        return Err(ApiError::validation(
+            "vaultRef (vault secret id) required for this authScheme; plaintext credentials are never accepted"));
+    }
+    if let Some(secret_id) = &vault_ref {
+        let exists: i64 = e.conn.query_row(
+            "SELECT COUNT(*) FROM secrets WHERE id=?1", params![secret_id], |r| r.get(0))?;
+        if exists == 0 {
+            return Err(ApiError::validation(format!(
+                "vaultRef secret '{secret_id}' does not exist; create it via secrets.create first")));
+        }
+    }
+    let health_path = match pick("healthPath").and_then(|v| v.as_str().map(|x| x.to_string()))
+        .filter(|x| !x.trim().is_empty()) {
+        Some(hp) => Some(validate_health_path(&hp)?),
+        None => None,
+    };
+    let allow_private = pick("allowPrivateNetwork").and_then(|v| v.as_bool()).unwrap_or(false);
+    let allow_insecure = pick("allowInsecureHttp").and_then(|v| v.as_bool()).unwrap_or(false);
+    let was_private = existing.and_then(|x| x["allowPrivateNetwork"].as_bool()).unwrap_or(false);
+    let was_insecure = existing.and_then(|x| x["allowInsecureHttp"].as_bool()).unwrap_or(false);
+    if (allow_private && !was_private || allow_insecure && !was_insecure)
+        && !ctx.has(PERM_ADMIN) {
+        return Err(ApiError::denied(
+            "allowPrivateNetwork/allowInsecureHttp require adapter:admin"));
+    }
+    // Create-time policy: literal/localhost checked always; DNS
+    // names checked when they resolve here (request-time re-checks).
+    let resolve = base.host.parse::<IpAddr>().is_err() && base.host != "localhost"
+        && (base.host.as_str(), base.port).to_socket_addrs().is_ok();
+    check_url_policy(&base, allow_private, allow_insecure, resolve)?;
+    let enabled = pick("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    Ok(Validated { slug, name, ty, base, vault_ref, auth_scheme, health_path,
+                   allow_private, allow_insecure, enabled })
+}
+fn bind_vault(e: &Engine, ctx: &SessionCtx, adapter_id: &str,
+              new_ref: Option<&str>, old_ref: Option<&str>) -> Result<(), ApiError> {
+    crate::vault::check_migration_fence(&e.conn)?;
+    if let Some(secret_id) = new_ref {
+        let bound: i64 = e.conn.query_row(
+            "SELECT COUNT(*) FROM secret_bindings WHERE secret_id=?1 AND consumer_type='adapter' AND consumer_id=?2",
+            params![secret_id, adapter_id], |r| r.get(0))?;
+        if bound == 0 {
+            crate::vault::bind(e, &ctx.username, secret_id, "adapter", adapter_id)?;
+        }
+    }
+    if let Some(prev) = old_ref {
+        if Some(prev) != new_ref {
+            crate::vault::unbind(e, &ctx.username, prev, "adapter", adapter_id)?;
+        }
+    }
+    Ok(())
+}
+fn create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.create", PERM_WRITE)?;
+    reject_unknown(p, FIELDS)?;
+    let v = validate_input(e, &ctx, p, None)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    // Bind the vault ref first: if binding is refused, no adapter
+    // row (or created event) is left behind.
+    bind_vault(e, &ctx, &id, v.vault_ref.as_deref(), None)?;
+    let inserted = crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "INSERT INTO adapters(id,slug,name,type,capability,base_url,vault_ref,auth_scheme,health_path,allow_private,allow_insecure,enabled,health_status,version,created_at,created_by,updated_at,updated_by) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'unknown',1,?13,?14,?13,?14)",
+            params![id, v.slug, v.name, v.ty.ty, v.ty.capability, v.base.normalized,
+                    v.vault_ref, v.auth_scheme, v.health_path,
+                    v.allow_private as i64, v.allow_insecure as i64, v.enabled as i64,
+                    now_str(), ctx.username])
+            .map_err(|err| if err.to_string().contains("UNIQUE") {
+                ApiError::conflict("adapter slug already exists")
+            } else { ApiError::from(err) })?;
+        emit(e, &ctx, "adapter.created", &id,
+             json!({"adapterType": v.ty.ty, "slug": v.slug, "state": "unknown"}));
+        Ok(())
+    });
+    if let Err(err) = inserted {
+        if let Some(secret_id) = v.vault_ref.as_deref() {
+            let _ = crate::vault::unbind(e, &ctx.username, secret_id, "adapter", &id);
+        }
+        return Err(err);
+    }
+    audit(e, &ctx, "adapter.create", &id);
+    adapter_row(e, &id)
+}
+fn update(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.update", PERM_WRITE)?;
+    let mut allowed: Vec<&str> = FIELDS.to_vec();
+    allowed.extend(["id", "expectedVersion"]);
+    reject_unknown(p, &allowed)?;
+    let id = req(p, "id")?;
+    let cur = adapter_row(e, &id)?;
+    let real_id = cur["id"].as_str().unwrap_or_default().to_string();
+    if let Some(exp) = p.get("expectedVersion").and_then(|x| x.as_i64()) {
+        if cur["version"].as_i64() != Some(exp) {
+            return Err(ApiError::conflict("VERSION_CONFLICT: adapter version conflict; re-read"));
+        }
+    }
+    let v = validate_input(e, &ctx, p, Some(&cur))?;
+    let old_ref = cur["vaultRef"].as_str().map(|x| x.to_string());
+    // Bind the new ref before updating the row, so a refused
+    // binding never leaves the row pointing at an unbound secret.
+    bind_vault(e, &ctx, &real_id, v.vault_ref.as_deref(), None)?;
+    let updated = crate::itsm::in_tx(e, |e| {
+        let changed = e.conn.execute(
+            "UPDATE adapters SET name=?2,base_url=?3,vault_ref=?4,auth_scheme=?5,health_path=?6,allow_private=?7,allow_insecure=?8,enabled=?9,health_status='unknown',health_message=NULL,version=version+1,updated_at=?10,updated_by=?11 WHERE id=?1 AND version=?12",
+            params![real_id, v.name, v.base.normalized, v.vault_ref, v.auth_scheme,
+                    v.health_path, v.allow_private as i64, v.allow_insecure as i64,
+                    v.enabled as i64, now_str(), ctx.username, cur["version"].as_i64()])?;
+        if changed == 0 {
+            return Err(ApiError::conflict("VERSION_CONFLICT: adapter version conflict; re-read"));
+        }
+        emit(e, &ctx, "adapter.updated", &real_id,
+             json!({"adapterType": v.ty.ty, "slug": v.slug, "state": "unknown"}));
+        Ok(())
+    });
+    if let Err(err) = updated {
+        if v.vault_ref.as_deref() != old_ref.as_deref() {
+            if let Some(secret_id) = v.vault_ref.as_deref() {
+                let _ = crate::vault::unbind(e, &ctx.username, secret_id, "adapter", &real_id);
+            }
+        }
+        return Err(err);
+    }
+    // Row now points at the new ref; release the old binding.
+    if let Some(prev) = old_ref.as_deref() {
+        if Some(prev) != v.vault_ref.as_deref() {
+            let _ = crate::vault::unbind(e, &ctx.username, prev, "adapter", &real_id);
+        }
+    }
+    audit(e, &ctx, "adapter.update", &real_id);
+    adapter_row(e, &real_id)
+}
+fn delete(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.delete", PERM_ADMIN)?;
+    reject_unknown(p, &["id"])?;
+    let cur = adapter_row(e, &req(p, "id")?)?;
+    let id = cur["id"].as_str().unwrap_or_default().to_string();
+    let old_ref = cur["vaultRef"].as_str().map(|x| x.to_string());
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute("DELETE FROM adapter_conflicts WHERE adapter_id=?1", params![id])?;
+        e.conn.execute("DELETE FROM adapter_bindings WHERE adapter_id=?1", params![id])?;
+        e.conn.execute("DELETE FROM adapter_sync_runs WHERE adapter_id=?1", params![id])?;
+        e.conn.execute("DELETE FROM adapters WHERE id=?1", params![id])?;
+        emit(e, &ctx, "adapter.deleted", &id,
+             json!({"adapterType": cur["type"], "slug": cur["slug"], "state": "deleted"}));
+        Ok(())
+    })?;
+    if let Some(prev) = old_ref.as_deref() {
+        let _ = crate::vault::unbind(e, &ctx.username, prev, "adapter", &id);
+    }
+    audit(e, &ctx, "adapter.delete", &id);
+    Ok(json!({"deleted": true, "id": id}))
+}
+
+// ---------------------------------------------------------------- health
+fn health_check(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.health.check", PERM_WRITE)?;
+    reject_unknown(p, &["id"])?;
+    let cfg = adapter_cfg(e, &req(p, "id")?)?;
+    let ty = type_info(&cfg.ty).unwrap();
+    let path = cfg.health_path.clone().unwrap_or_else(|| ty.health_path.into());
+    let (status, message) = match http_get(e, &cfg, &path, 10) {
+        Ok((code, _)) if (200..300).contains(&(code as i64)) =>
+            ("healthy", format!("GET {path} -> {code}")),
+        Ok((code, _)) => ("unhealthy", format!("GET {path} -> HTTP {code}")),
+        Err(err) => ("unhealthy", err.message.clone()),
+    };
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "UPDATE adapters SET health_status=?2,health_checked_at=?3,health_message=?4,version=version+1,updated_at=?3,updated_by=?5 WHERE id=?1",
+            params![cfg.id, status, now_str(), message, ctx.username])?;
+        emit(e, &ctx, "adapter.health.checked", &cfg.id,
+             json!({"adapterType": cfg.ty, "slug": cfg.slug, "state": status}));
+        Ok(())
+    })?;
+    audit(e, &ctx, "adapter.health.check", &cfg.id);
+    adapter_row(e, &cfg.id)
+}
+
+// ---------------------------------------------------------------- NetBox sync
+fn netbox_status(v: &Value) -> Option<String> {
+    let raw = v.get("status").and_then(|x| {
+        x.as_str().map(|s| s.to_string())
+            .or_else(|| x.get("value").and_then(|s| s.as_str()).map(|s| s.to_string()))
+    })?;
+    Some(match raw.as_str() {
+        "active" => "active",
+        "maintenance" | "staged" | "planned" => "maintenance",
+        "deprecated" | "decommissioning" => "deprecated",
+        "retired" | "offline" | "failed" => "retired",
+        _ => "draft",
+    }.into())
+}
+fn ext_str(item: &Value, path: &[&str]) -> Option<String> {
+    let mut cur = item;
+    for k in path { cur = cur.get(k)?; }
+    cur.as_str().map(|x| x.trim().to_string()).filter(|x| !x.is_empty())
+}
+fn ext_id(item: &Value, path: &[&str]) -> Option<String> {
+    let mut cur = item;
+    for k in path { cur = cur.get(k)?; }
+    match cur {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(t) if !t.trim().is_empty() => Some(t.trim().into()),
+        _ => None,
+    }
+}
+fn strip_len(addr: &str) -> String {
+    addr.split('/').next().unwrap_or(addr).trim().to_string()
+}
+fn slugify(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() { out.push(c); }
+        else if !out.ends_with('-') && !out.is_empty() { out.push('-'); }
+    }
+    out.trim_matches('-').chars().take(64).collect()
+}
+fn binding_entity(e: &Engine, adapter_id: &str, kind: &str, external_id: &str)
+    -> Option<String> {
+    e.conn.query_row(
+        "SELECT entity_id FROM adapter_bindings WHERE adapter_id=?1 AND external_type=?2 AND external_id=?3",
+        params![adapter_id, kind, external_id], |r| r.get(0)).optional().ok().flatten()
+}
+fn resolve_ref(e: &Engine, adapter_id: &str, kind: &str, item: &Value, path: &[&str])
+    -> Option<String> {
+    ext_id(item, path).and_then(|xid| binding_entity(e, adapter_id, kind, &xid))
+}
+
+/// Map one NetBox object to SoT desired-field names. FK fields are
+/// resolved through bindings; returns None (skip) when a required
+/// parent is not imported yet.
+fn map_netbox(e: &Engine, adapter_id: &str, kind: &str, item: &Value) -> Option<Map<String, Value>> {
+    let mut m = Map::new();
+    fn put(m: &mut Map<String, Value>, k: &str, v: Option<Value>) {
+        if let Some(v) = v { if !v.is_null() { m.insert(k.into(), v); } }
+    }
+    let txt = |path: &[&str]| ext_str(item, path).map(Value::String);
+    match kind {
+        "vrf" => {
+            put(&mut m, "name", txt(&["name"]));
+            put(&mut m, "rd", txt(&["rd"]));
+            put(&mut m, "description", txt(&["description"]));
+        }
+        "site" => {
+            let name = ext_str(item, &["name"])?;
+            put(&mut m, "slug", Some(json!(ext_str(item, &["slug"]).unwrap_or_else(|| slugify(&name)))));
+            put(&mut m, "name", Some(json!(name)));
+            put(&mut m, "region", txt(&["region", "name"]));
+            put(&mut m, "description", txt(&["description"]));
+        }
+        "vlan" => {
+            put(&mut m, "siteId", resolve_ref(e, adapter_id, "site", item, &["site", "id"]).map(Value::String));
+            if !m.contains_key("siteId") { return None; }
+            put(&mut m, "vid", item.get("vid").cloned());
+            put(&mut m, "name", txt(&["name"]));
+            put(&mut m, "description", txt(&["description"]));
+        }
+        "device" => {
+            put(&mut m, "siteId", resolve_ref(e, adapter_id, "site", item, &["site", "id"]).map(Value::String));
+            if !m.contains_key("siteId") { return None; }
+            put(&mut m, "name", txt(&["name"]));
+            put(&mut m, "role", txt(&["role", "name"]).or_else(|| txt(&["device_role", "name"])));
+            put(&mut m, "vendor", txt(&["device_type", "manufacturer", "name"]));
+            put(&mut m, "model", txt(&["device_type", "model"]));
+            put(&mut m, "serial", txt(&["serial"]));
+            put(&mut m, "managementIp", ext_str(item, &["primary_ip4", "address"])
+                .or_else(|| ext_str(item, &["primary_ip6", "address"]))
+                .map(|a| json!(strip_len(&a))));
+            put(&mut m, "description", txt(&["description"]));
+        }
+        "interface" => {
+            put(&mut m, "deviceId", resolve_ref(e, adapter_id, "device", item, &["device", "id"]).map(Value::String));
+            if !m.contains_key("deviceId") { return None; }
+            put(&mut m, "name", txt(&["name"]));
+            put(&mut m, "type", txt(&["type", "value"]).or_else(|| txt(&["type", "label"])));
+            put(&mut m, "enabled", item.get("enabled").cloned());
+            put(&mut m, "mtu", item.get("mtu").cloned().filter(|v| v.as_i64().map(|n| n >= 68).unwrap_or(false)));
+            put(&mut m, "mac", txt(&["mac_address"]));
+            put(&mut m, "vlanId", resolve_ref(e, adapter_id, "vlan", item, &["untagged_vlan", "id"]).map(Value::String));
+            put(&mut m, "description", txt(&["description"]));
+        }
+        "prefix" => {
+            put(&mut m, "cidr", txt(&["prefix"]));
+            put(&mut m, "vrfId", resolve_ref(e, adapter_id, "vrf", item, &["vrf", "id"]).map(Value::String));
+            put(&mut m, "siteId", resolve_ref(e, adapter_id, "site", item, &["site", "id"]).map(Value::String));
+            put(&mut m, "vlanId", resolve_ref(e, adapter_id, "vlan", item, &["vlan", "id"]).map(Value::String));
+            put(&mut m, "role", txt(&["role", "name"]));
+            put(&mut m, "description", txt(&["description"]));
+        }
+        "ip" => {
+            put(&mut m, "address", ext_str(item, &["address"]).map(|a| json!(strip_len(&a))));
+            put(&mut m, "vrfId", resolve_ref(e, adapter_id, "vrf", item, &["vrf", "id"]).map(Value::String));
+            put(&mut m, "interfaceId", resolve_ref(e, adapter_id, "interface", item, &["assigned_object", "id"]).map(Value::String));
+            put(&mut m, "deviceId", resolve_ref(e, adapter_id, "device", item, &["assigned_object", "device", "id"]).map(Value::String));
+            put(&mut m, "dnsName", txt(&["dns_name"]));
+            put(&mut m, "description", txt(&["description"]));
+        }
+        _ => return None,
+    }
+    if let Some(st) = netbox_status(item) { m.insert("status".into(), json!(st)); }
+    Some(m)
+}
+fn natural_match(e: &Engine, kind: &str, m: &Map<String, Value>) -> Option<String> {
+    let g = |k: &str| m.get(k).and_then(|v| v.as_str()).map(|x| x.to_string());
+    let q = |sql: &str, args: Vec<String>| -> Option<String> {
+        let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|x| x as &dyn rusqlite::ToSql).collect();
+        e.conn.query_row(sql, refs.as_slice(), |r| r.get::<_, String>(0)).optional().ok().flatten()
+    };
+    match kind {
+        "site" => q("SELECT id FROM sot_sites WHERE slug=?1", vec![g("slug")?]),
+        "vrf" => q("SELECT id FROM sot_vrfs WHERE name=?1", vec![g("name")?]),
+        "device" => g("serial")
+            .and_then(|serial| q("SELECT id FROM sot_devices WHERE serial=?1", vec![serial]))
+            .or_else(|| q("SELECT id FROM sot_devices WHERE site_id=?1 AND name=?2",
+                          vec![g("siteId")?, g("name")?])),
+        "vlan" => q("SELECT id FROM sot_vlans WHERE site_id=?1 AND vid=?2",
+                    vec![g("siteId")?, m.get("vid")?.as_i64()?.to_string()]),
+        "interface" => q("SELECT id FROM sot_interfaces WHERE device_id=?1 AND name=?2",
+                         vec![g("deviceId")?, g("name")?]),
+        "prefix" => {
+            let cidr = crate::sot::parse_cidr(&g("cidr")?).ok()?.2;
+            q("SELECT id FROM sot_prefixes WHERE cidr=?1 AND COALESCE(vrf_id,'')=?2",
+              vec![cidr, g("vrfId").unwrap_or_default()])
+        }
+        "ip" => q("SELECT id FROM sot_ip_addresses WHERE address=?1 AND COALESCE(vrf_id,'')=?2",
+                  vec![g("address")?, g("vrfId").unwrap_or_default()]),
+        _ => None,
+    }
+}
+fn sidecar(e: &Engine, ctx: &SessionCtx, adapter: &AdapterCfg, kind: &str,
+           entity_id: &str, external_id: &str, field: &str, value: &Value)
+    -> Result<(), ApiError> {
+    let source_system = format!("adapter:{}", adapter.slug);
+    let hash = crate::crypto::sha256_hex(&value.to_string());
+    e.conn.execute(
+        "INSERT INTO sot_observed_values(id,entity_type,entity_id,field,value_json,source,source_system,external_id,seen_at,recorded_by,hash) VALUES(?1,?2,?3,?4,?5,'external',?6,?7,?8,?9,?10)",
+        params![uuid::Uuid::new_v4().to_string(), kind, entity_id, field, value.to_string(),
+                source_system, external_id, now_str(), ctx.username, hash])?;
+    e.conn.execute(
+        "INSERT INTO sot_field_provenance(id,entity_type,entity_id,field,source,source_system,external_id,authority,last_seen_hash,updated_at,updated_by) VALUES(?1,?2,?3,?4,'external',?5,?6,'desired',?7,?8,?9) \
+         ON CONFLICT(entity_type,entity_id,field,source,source_system) DO UPDATE SET external_id=excluded.external_id,last_seen_hash=excluded.last_seen_hash,updated_at=excluded.updated_at,updated_by=excluded.updated_by",
+        params![uuid::Uuid::new_v4().to_string(), kind, entity_id, field, source_system,
+                external_id, hash, now_str(), ctx.username])?;
+    Ok(())
+}
+fn fetch_pages(e: &Engine, cfg: &AdapterCfg, first_path: &str)
+    -> Result<Vec<Value>, ApiError> {
+    let mut items = Vec::new();
+    let mut path = format!("{first_path}?limit=200");
+    for _page in 0..50 {
+        let (code, body) = http_get(e, cfg, &path, 30)?;
+        if !(200..300).contains(&(code as i64)) {
+            return Err(ApiError::validation(format!(
+                "NetBox GET {first_path} -> HTTP {code}")));
+        }
+        let results = body.get("results").and_then(|v| v.as_array()).cloned()
+            .ok_or_else(|| ApiError::validation(format!(
+                "NetBox GET {first_path}: response has no results[] (not a NetBox API?)")))?;
+        items.extend(results);
+        if items.len() > 10_000 {
+            return Err(ApiError::validation("NetBox sync item cap exceeded (10000)"));
+        }
+        match body.get("next").and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
+            None => return Ok(items),
+            Some(next) => {
+                // Pagination must stay on the configured origin.
+                let (next_base, next_query) = match next.split_once('?') {
+                    Some((b, q)) => (b, Some(q)),
+                    None => (next, None),
+                };
+                let parsed = parse_base_url(next_base)?;
+                if parsed.origin() != cfg.base.origin() {
+                    return Err(ApiError::validation(
+                        "SSRF_REFUSED: NetBox pagination next URL leaves the configured origin"));
+                }
+                // Keep the exact path (incl. trailing slash).
+                let after_origin = next_base
+                    .strip_prefix(&format!("{}://", parsed.scheme))
+                    .and_then(|rest| rest.split_once('/').map(|(_, p)| format!("/{p}")))
+                    .unwrap_or_else(|| "/".into());
+                let full = format!("{}{}", after_origin,
+                    next_query.map(|q| format!("?{q}")).unwrap_or_default());
+                path = full.strip_prefix(&cfg.base.base_path)
+                    .map(|x| x.to_string())
+                    .filter(|x| x.starts_with('/'))
+                    .ok_or_else(|| ApiError::validation(
+                        "NetBox pagination next URL outside configured base path"))?;
+            }
+        }
+    }
+    Err(ApiError::validation("NetBox pagination page cap exceeded (50)"))
+}
+
+fn sync_netbox(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.sync", PERM_WRITE)?;
+    reject_unknown(p, &["id"])?;
+    if !ctx.has("sot:write") {
+        return Err(ApiError::denied("adapter.sync requires sot:write (draft import)"));
+    }
+    let cfg = adapter_cfg(e, &req(p, "id")?)?;
+    if cfg.ty != "netbox" {
+        return Err(ApiError::validation(format!(
+            "sync is not supported for {} in T3 (NetBox read sync only; health/connection only for other types)", cfg.ty)));
+    }
+    if !cfg.enabled {
+        return Err(ApiError::validation("adapter is disabled; enable it before sync"));
+    }
+    let run_id = uuid::Uuid::new_v4().to_string();
+    e.conn.execute(
+        "INSERT INTO adapter_sync_runs(id,adapter_id,status,counts_json,started_by,started_at) VALUES(?1,?2,'running','{}',?3,?4)",
+        params![run_id, cfg.id, ctx.username, now_str()])?;
+    let finish = |e: &Engine, status: &str, counts: &Value, error: Option<&str>|
+        -> Result<Value, ApiError> {
+        crate::itsm::in_tx(e, |e| {
+            e.conn.execute(
+                "UPDATE adapter_sync_runs SET status=?2,counts_json=?3,error=?4,finished_at=?5 WHERE id=?1",
+                params![run_id, status, counts.to_string(), error, now_str()])?;
+            e.conn.execute(
+                "UPDATE adapters SET last_sync_at=?2,last_sync_status=?3,version=version+1,updated_at=?2,updated_by=?4 WHERE id=?1",
+                params![cfg.id, now_str(), status, ctx.username])?;
+            emit(e, &ctx,
+                 if status == "completed" { "adapter.sync.completed" } else { "adapter.sync.failed" },
+                 &cfg.id, json!({"adapterType": cfg.ty, "slug": cfg.slug, "state": status}));
+            Ok(())
+        })?;
+        audit(e, &ctx, "adapter.sync", &cfg.id);
+        Ok(json!({"id": run_id, "adapterId": cfg.id, "status": status,
+                  "counts": counts, "error": error}))
+    };
+    // Fetch everything first: a fetch failure changes nothing and
+    // never marks bindings missing.
+    const ENDPOINTS: &[(&str, &str)] = &[
+        ("vrf", "/api/ipam/vrfs/"), ("site", "/api/dcim/sites/"),
+        ("vlan", "/api/ipam/vlans/"), ("device", "/api/dcim/devices/"),
+        ("interface", "/api/dcim/interfaces/"), ("prefix", "/api/ipam/prefixes/"),
+        ("ip", "/api/ipam/ip-addresses/"),
+    ];
+    let mut fetched: Vec<(&str, Vec<Value>)> = Vec::new();
+    for (kind, path) in ENDPOINTS {
+        match fetch_pages(e, &cfg, path) {
+            Ok(items) => fetched.push((kind, items)),
+            Err(err) => {
+                return finish(e, "failed", &json!({"seen": 0}), Some(&err.message));
+            }
+        }
+    }
+    let (mut seen, mut created, mut matched, mut conflicts, mut skipped) = (0, 0, 0, 0, 0);
+    let mut errors: Vec<String> = Vec::new();
+    let mut seen_bindings: Vec<String> = Vec::new();
+    for (kind, items) in &fetched {
+        for item in items {
+            seen += 1;
+            let Some(external_id) = ext_id(item, &["id"]) else {
+                skipped += 1; continue;
+            };
+            let Some(fields) = map_netbox(e, &cfg.id, kind, item) else {
+                skipped += 1;
+                if errors.len() < 20 {
+                    errors.push(format!("{kind} {external_id}: parent not imported, skipped"));
+                }
+                continue;
+            };
+            // Resolve entity: binding -> natural match -> draft create.
+            let mut entity_id = binding_entity(e, &cfg.id, kind, &external_id);
+            let mut is_new = false;
+            if entity_id.is_none() {
+                entity_id = natural_match(e, kind, &fields);
+                if entity_id.is_some() { matched += 1; }
+            }
+            if entity_id.is_none() {
+                let mut create_params = Value::Object(fields.clone());
+                create_params["status"] = json!("draft");
+                match crate::sot::dispatch_as(e, &format!("sot.{kind}.create"),
+                                              &create_params, ctx.clone()) {
+                    Ok(row) => {
+                        entity_id = row["id"].as_str().map(|x| x.to_string());
+                        created += 1; is_new = true;
+                    }
+                    Err(err) => {
+                        skipped += 1;
+                        if errors.len() < 20 {
+                            errors.push(format!("{kind} {external_id}: {}", err.message));
+                        }
+                        continue;
+                    }
+                }
+            }
+            let Some(entity_id) = entity_id else { skipped += 1; continue; };
+            let desired = match crate::sot::dispatch_as(
+                e, &format!("sot.{kind}.get"), &json!({"id": entity_id}), ctx.clone()) {
+                Ok(row) => row,
+                Err(_) => { skipped += 1; continue; }
+            };
+            let ext_hash = crate::sot::canonical_hash(item);
+            let binding_id = uuid::Uuid::new_v4().to_string();
+            let apply = crate::itsm::in_tx(e, |e| {
+                e.conn.execute(
+                    "INSERT INTO adapter_bindings(id,adapter_id,entity_type,entity_id,external_type,external_id,external_hash,state,last_seen_at,created_at,updated_at) VALUES(?1,?2,?3,?4,?3,?5,?6,'active',?7,?7,?7) \
+                     ON CONFLICT(adapter_id,external_type,external_id) DO UPDATE SET entity_id=excluded.entity_id,external_hash=excluded.external_hash,state='active',last_seen_at=excluded.last_seen_at,updated_at=excluded.updated_at",
+                    params![binding_id, cfg.id, kind, entity_id, external_id, ext_hash, now_str()])?;
+                let bid: String = e.conn.query_row(
+                    "SELECT id FROM adapter_bindings WHERE adapter_id=?1 AND external_type=?2 AND external_id=?3",
+                    params![cfg.id, kind, external_id], |r| r.get(0))?;
+                seen_bindings.push(bid);
+                for (field, value) in &fields {
+                    sidecar(e, &ctx, &cfg, kind, &entity_id, &external_id, field, value)?;
+                    let desired_v = desired.get(field).cloned().unwrap_or(Value::Null);
+                    let drift = &desired_v != value
+                        && !(field == "status" && desired_v.as_str() == Some("draft"));
+                    if drift && !is_new {
+                        conflicts += 1;
+                        e.conn.execute(
+                            "INSERT INTO adapter_conflicts(id,adapter_id,entity_type,entity_id,field,desired_json,external_json,status,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'open',?8,?8) \
+                             ON CONFLICT(adapter_id,entity_type,entity_id,field) WHERE status='open' DO UPDATE SET desired_json=excluded.desired_json,external_json=excluded.external_json,updated_at=excluded.updated_at",
+                            params![uuid::Uuid::new_v4().to_string(), cfg.id, kind, entity_id,
+                                    field, desired_v.to_string(), value.to_string(), now_str()])?;
+                    } else {
+                        // In sync again: close any open conflict.
+                        e.conn.execute(
+                            "UPDATE adapter_conflicts SET status='resolved',resolution='in-sync',resolved_at=?5,updated_at=?5 WHERE adapter_id=?1 AND entity_type=?2 AND entity_id=?3 AND field=?4 AND status='open'",
+                            params![cfg.id, kind, entity_id, field, now_str()])?;
+                    }
+                }
+                Ok(())
+            });
+            if let Err(err) = apply {
+                skipped += 1;
+                if errors.len() < 20 {
+                    errors.push(format!("{kind} {external_id}: {}", err.message));
+                }
+            }
+        }
+    }
+    // Missing: active bindings not seen in this complete sync.
+    let mut missing = 0;
+    {
+        let mut st = e.conn.prepare(
+            "SELECT id FROM adapter_bindings WHERE adapter_id=?1 AND state='active'")?;
+        let ids: Vec<String> = st.query_map(params![cfg.id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(st);
+        for bid in ids {
+            if !seen_bindings.contains(&bid) {
+                e.conn.execute(
+                    "UPDATE adapter_bindings SET state='missing',updated_at=?2 WHERE id=?1",
+                    params![bid, now_str()])?;
+                missing += 1;
+            }
+        }
+    }
+    finish(e, "completed", &json!({"seen": seen, "createdDraft": created,
+        "matched": matched, "conflicts": conflicts, "missing": missing,
+        "skipped": skipped, "errors": errors}), None)
+}
+
+fn conflict_resolve(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.conflict.resolve", PERM_WRITE)?;
+    reject_unknown(p, &["id", "resolution"])?;
+    let id = req(p, "id")?;
+    let resolution = req(p, "resolution")?;
+    if !matches!(resolution.as_str(), "accept" | "keep") {
+        return Err(ApiError::validation("resolution must be accept|keep"));
+    }
+    let row: Option<(String, String, String, String, String, String)> = e.conn.query_row(
+        "SELECT adapter_id,entity_type,entity_id,field,external_json,status FROM adapter_conflicts WHERE id=?1",
+        params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+        .optional()?;
+    let Some((adapter_id, kind, entity_id, field, external_json, status)) = row else {
+        return Err(ApiError::validation(format!("conflict not found: {id}")));
+    };
+    if status != "open" {
+        return Err(ApiError::conflict(format!("conflict is {status}, only open conflicts resolve")));
+    }
+    if resolution == "accept" {
+        if !ctx.has("sot:write") {
+            return Err(ApiError::denied("accepting external value requires sot:write"));
+        }
+        let desired = crate::sot::dispatch_as(
+            e, &format!("sot.{kind}.get"), &json!({"id": entity_id}), ctx.clone())?;
+        let external: Value = serde_json::from_str(&external_json).unwrap_or(Value::Null);
+        let mut params = json!({"id": entity_id,
+            "expectedVersion": desired["version"]});
+        params[&field] = external;
+        crate::sot::dispatch_as(e, &format!("sot.{kind}.update"), &params, ctx.clone())?;
+    }
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "UPDATE adapter_conflicts SET status='resolved',resolution=?2,resolved_by=?3,resolved_at=?4,updated_at=?4 WHERE id=?1 AND status='open'",
+            params![id, resolution, ctx.username, now_str()])?;
+        emit(e, &ctx, "adapter.conflict.resolved", &adapter_id,
+             json!({"state": resolution, "field": field}));
+        Ok(())
+    })?;
+    audit(e, &ctx, "adapter.conflict.resolve", &adapter_id);
+    Ok(json!({"id": id, "status": "resolved", "resolution": resolution,
+              "entityType": kind, "entityId": entity_id, "field": field}))
+}
+
+pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> {
+    match method {
+        "adapter.type.list" => {
+            require(e, p, method, PERM_READ)?;
+            Ok(json!({"items": TYPES.iter().map(|t| json!({
+                "type": t.ty, "label": t.label, "capability": t.capability,
+                "defaultHealthPath": t.health_path, "authSchemes": t.auth_schemes,
+                "defaultAuthScheme": t.default_auth, "syncSupported": t.sync_supported,
+                "description": t.description})).collect::<Vec<_>>()}))
+        }
+        "adapter.list" => {
+            require(e, p, method, PERM_READ)?;
+            reject_unknown(p, &["type", "limit"])?;
+            let mut sql = "SELECT id FROM adapters WHERE 1=1".to_string();
+            let mut args: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(ty) = s(p, "type") {
+                args.push(ty.into());
+                sql += &format!(" AND type=?{}", args.len());
+            }
+            sql += &format!(" ORDER BY type,slug LIMIT {}", limit(p)?);
+            let mut st = e.conn.prepare(&sql)?;
+            let ids: Vec<String> = st.query_map(
+                rusqlite::params_from_iter(args.iter()), |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let items = ids.iter().map(|id| adapter_row(e, id))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(json!({"items": items, "nextCursor": Value::Null}))
+        }
+        "adapter.get" => {
+            require(e, p, method, PERM_READ)?;
+            reject_unknown(p, &["id"])?;
+            adapter_row(e, &req(p, "id")?)
+        }
+        "adapter.create" => create(e, p),
+        "adapter.update" => update(e, p),
+        "adapter.delete" => delete(e, p),
+        "adapter.health.check" => health_check(e, p),
+        "adapter.sync" => sync_netbox(e, p),
+        "adapter.binding.list" => {
+            require(e, p, method, PERM_READ)?;
+            reject_unknown(p, &["adapterId", "limit"])?;
+            let adapter = adapter_row(e, &req(p, "adapterId")?)?;
+            let mut st = e.conn.prepare(&format!(
+                "SELECT id,entity_type,entity_id,external_type,external_id,external_hash,state,last_seen_at FROM adapter_bindings WHERE adapter_id=?1 ORDER BY entity_type,external_id LIMIT {}",
+                limit(p)?))?;
+            let rows = st.query_map(params![adapter["id"].as_str()], |r| {
+                Ok(json!({"id":r.get::<_,String>(0)?,"entityType":r.get::<_,String>(1)?,
+                    "entityId":r.get::<_,String>(2)?,"externalType":r.get::<_,String>(3)?,
+                    "externalId":r.get::<_,String>(4)?,"externalHash":r.get::<_,Option<String>>(5)?,
+                    "state":r.get::<_,String>(6)?,"lastSeenAt":r.get::<_,Option<String>>(7)?}))
+            })?;
+            Ok(json!({"items": rows.collect::<Result<Vec<_>, _>>()?}))
+        }
+        "adapter.conflict.list" => {
+            require(e, p, method, PERM_READ)?;
+            reject_unknown(p, &["adapterId", "status", "limit"])?;
+            let mut sql = "SELECT id,adapter_id,entity_type,entity_id,field,desired_json,external_json,status,resolution,resolved_by,created_at,updated_at FROM adapter_conflicts WHERE 1=1".to_string();
+            let mut args: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(a) = s(p, "adapterId") {
+                let row = adapter_row(e, &a)?;
+                args.push(row["id"].as_str().unwrap_or_default().to_string().into());
+                sql += &format!(" AND adapter_id=?{}", args.len());
+            }
+            if let Some(st) = s(p, "status") {
+                args.push(st.into());
+                sql += &format!(" AND status=?{}", args.len());
+            }
+            sql += &format!(" ORDER BY created_at,id LIMIT {}", limit(p)?);
+            let mut st = e.conn.prepare(&sql)?;
+            let rows = st.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                Ok(json!({"id":r.get::<_,String>(0)?,"adapterId":r.get::<_,String>(1)?,
+                    "entityType":r.get::<_,String>(2)?,"entityId":r.get::<_,String>(3)?,
+                    "field":r.get::<_,String>(4)?,
+                    "desired":serde_json::from_str::<Value>(&r.get::<_,String>(5)?).unwrap_or(Value::Null),
+                    "external":serde_json::from_str::<Value>(&r.get::<_,String>(6)?).unwrap_or(Value::Null),
+                    "status":r.get::<_,String>(7)?,"resolution":r.get::<_,Option<String>>(8)?,
+                    "resolvedBy":r.get::<_,Option<String>>(9)?,
+                    "createdAt":r.get::<_,String>(10)?,"updatedAt":r.get::<_,String>(11)?}))
+            })?;
+            Ok(json!({"items": rows.collect::<Result<Vec<_>, _>>()?}))
+        }
+        "adapter.conflict.resolve" => conflict_resolve(e, p),
+        "adapter.syncRun.list" => {
+            require(e, p, method, PERM_READ)?;
+            reject_unknown(p, &["adapterId", "limit"])?;
+            let adapter = adapter_row(e, &req(p, "adapterId")?)?;
+            let mut st = e.conn.prepare(&format!(
+                "SELECT id,status,counts_json,error,started_by,started_at,finished_at FROM adapter_sync_runs WHERE adapter_id=?1 ORDER BY started_at DESC,id DESC LIMIT {}",
+                limit(p)?))?;
+            let rows = st.query_map(params![adapter["id"].as_str()], |r| {
+                Ok(json!({"id":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,
+                    "counts":serde_json::from_str::<Value>(&r.get::<_,String>(2)?).unwrap_or(Value::Null),
+                    "error":r.get::<_,Option<String>>(3)?,"startedBy":r.get::<_,String>(4)?,
+                    "startedAt":r.get::<_,String>(5)?,"finishedAt":r.get::<_,Option<String>>(6)?}))
+            })?;
+            Ok(json!({"items": rows.collect::<Result<Vec<_>, _>>()?}))
+        }
+        _ => Err(ApiError::validation("unknown adapter method")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ssrf_policy() {
+        // metadata/link-local always refused, even with flag
+        assert!(check_ip(&"169.254.169.254".parse().unwrap(), true).is_err());
+        assert!(check_ip(&"fe80::1".parse().unwrap(), true).is_err());
+        assert!(check_ip(&"::ffff:169.254.169.254".parse().unwrap(), true).is_err());
+        assert!(check_ip(&"64:ff9b::a9fe:a9fe".parse().unwrap(), true).is_err());
+        assert!(check_ip(&"::ffff:192.168.1.18".parse().unwrap(), false).is_err());
+        assert!(check_ip(&"::ffff:8.8.8.8".parse().unwrap(), false).is_ok());
+        assert!(check_ip(&"0.0.0.0".parse().unwrap(), true).is_err());
+        // private/loopback need flag
+        assert!(check_ip(&"192.168.1.18".parse().unwrap(), false).is_err());
+        assert!(check_ip(&"192.168.1.18".parse().unwrap(), true).is_ok());
+        assert!(check_ip(&"127.0.0.1".parse().unwrap(), false).is_err());
+        assert!(check_ip(&"100.64.1.1".parse().unwrap(), false).is_err());
+        // public ok
+        assert!(check_ip(&"8.8.8.8".parse().unwrap(), false).is_ok());
+        // url rules
+        assert!(parse_base_url("https://user:pw@example.com").is_err());
+        assert!(parse_base_url("ftp://example.com").is_err());
+        assert!(parse_base_url("https://example.com/../etc").is_err());
+        let u = parse_base_url("http://192.168.1.18:50034/").unwrap();
+        assert!(check_url_policy(&u, false, false, false).is_err());
+        assert!(check_url_policy(&u, true, false, false).is_err()); // http non-loopback
+        assert!(check_url_policy(&u, true, true, false).is_ok());
+        let u = parse_base_url("http://127.0.0.1:8080").unwrap();
+        assert!(check_url_policy(&u, true, false, false).is_ok());
+        assert!(validate_health_path("//evil.example/x").is_err());
+        assert!(validate_health_path("/../etc").is_err());
+        assert!(validate_health_path("/api/status/").is_ok());
+    }
+}
