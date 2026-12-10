@@ -51,6 +51,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY rust ./rust
+COPY docs/schema/openapi.yaml ./docs/schema/openapi.yaml
 RUN cargo build --release --locked --manifest-path rust/Cargo.toml \
   && cp rust/target/release/molecule-engine /usr/local/bin/molecule-engine
 

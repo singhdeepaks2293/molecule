@@ -34,6 +34,7 @@ RUN npm ci --no-audit --no-fund
 
 # Application source (see .dockerignore for what is excluded).
 COPY rust ./rust
+COPY docs/schema/openapi.yaml ./docs/schema/openapi.yaml
 COPY src ./src
 COPY scripts ./scripts
 COPY index.html vite.config.ts tsconfig.json tsconfig.node.json ./
