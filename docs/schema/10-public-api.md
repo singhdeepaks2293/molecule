@@ -147,3 +147,38 @@ payload). Lists use cursor pagination `{items,nextCursor}`
 `ETag: "<version>"`. Projections are safe-column allowlists in
 `public_api.rs` SPECS plus recursive scrub of secret-named JSON
 keys — no credential/vault/audit/token data is routable.
+
+## T5 run-start writes
+
+Only two mutating routes in v1, both run-start, both
+published-version-only (a token never bypasses publish/approval
+gates or test-runs drafts; actor permissions = token scopes, not
+the owner's full role):
+
+- `POST /api/v1/scripts/{id}/runs` (`qapp:run`) body
+  `{version?, input?}` — unknown fields 422.
+- `POST /api/v1/checks/runs` (`assurance:run` **and**
+  `itsm.cmdb:read`) body `{definitionId, version?, target?,
+  baseline?}`.
+
+`Idempotency-Key` header is **required**: retained-result replay
+for 24 h (`Idempotency-Replayed: true`, never re-executes), same
+key + different body 422 `IDEMPOTENCY_KEY_REUSE`, in-flight
+duplicate 409 + `Retry-After`; validation/permission failures are
+not retained. Optional `If-Match: "<currentVersion>"` pins the
+definition version (mismatch 412, wildcard/weak 422). Success is
+201 with the scrubbed run record; every start/replay/denial is
+audited as `api-token:<id>` with route template + requestId, no
+body/secret/hash. Run bucket rate limit applies.
+
+Not in v1: workflow start/signal/cancel (no `workflow:run` scope
+is grantable), ITSM writes, definition publish, git repo
+create/delete via token. `git:write` remains the sole write scope;
+run scopes start published work only. Examples:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: $(uuidgen)" \
+  -d '{"input":{"n":21}}' http://127.0.0.1:7689/api/v1/scripts/double-it/runs
+curl -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: $(uuidgen)" \
+  -d '{"definitionId":"device-up"}' http://127.0.0.1:7689/api/v1/checks/runs
+```

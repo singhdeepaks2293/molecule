@@ -15,6 +15,7 @@ impl Drop for E{fn drop(&mut self){let _=self.child.kill();let _=std::fs::remove
 fn sock(path:&std::path::Path,m:&str,p:Value)->Value{let mut s=UnixStream::connect(path).unwrap();writeln!(s,"{}",json!({"jsonrpc":"2.0","id":1,"method":m,"params":p})).unwrap();let mut r=BufReader::new(s);let mut l=String::new();r.read_line(&mut l).unwrap();serde_json::from_str(&l).unwrap()}
 fn http(e:&E,path:&str,token:Option<&str>,src:&str)->Value{httpq(e,path,token,src,json!({}))}
 fn httpq(e:&E,path:&str,token:Option<&str>,src:&str,q:Value)->Value{sock(&e.api,"api.http.request",json!({"method":"GET","path":path,"query":q,"token":token,"sourceIp":src,"requestId":"req-1"}))["result"]["data"].clone()}
+fn post(e:&E,path:&str,token:&str,body:Value,key:Option<&str>,ifm:Option<&str>)->Value{sock(&e.api,"api.http.request",json!({"method":"POST","path":path,"query":{},"body":body,"token":token,"sourceIp":"127.0.0.1","requestId":"req-2","idempotencyKey":key,"ifMatch":ifm}))["result"]["data"].clone()}
 #[test] fn t3_substrate(){
  let mut e=E::new();
  e.ok("auth.setupFirstAdmin",json!({"username":"admin","password":"correct-horse-battery","enableMfa":false}));
@@ -58,4 +59,30 @@ fn httpq(e:&E,path:&str,token:Option<&str>,src:&str,q:Value)->Value{sock(&e.api,
  assert_eq!(httpq(&e,"/api/v1/devices",Some(&all),"127.0.0.1",json!({"bogus":"1"}))["status"],422);
  let page1=httpq(&e,"/api/v1/devices",Some(&all),"127.0.0.1",json!({"limit":"1"}));
  assert_eq!(page1["body"]["items"].as_array().unwrap().len(),1);
+
+ // T5 run-start: script + check, published only, idempotency mandatory
+ e.ok("qapp.definition.create",json!({"sessionId":admin,"slug":"double-it","name":"double-it","source":"def run(ctx, input):\n    return {'doubled': input['n'] * 2}\n","inputSchema":{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}},"outputSchema":{"type":"object","required":["doubled"],"properties":{"doubled":{"type":"integer"}}}}));
+ let run_tok=e.ok("api.token.create",json!({"sessionId":admin,"name":"run","scopes":["qapp:run","assurance:run","itsm.cmdb:read"]}))["token"].as_str().unwrap().to_string();
+ // draft refused (approval gate), missing key 422, read-only token 403
+ assert_eq!(post(&e,"/api/v1/scripts/double-it/runs",&run_tok,json!({"input":{"n":2}}),Some("k-draft"),None)["status"],403);
+ assert_eq!(post(&e,"/api/v1/scripts/double-it/runs",&run_tok,json!({"input":{"n":2}}),None,None)["status"],422);
+ assert_eq!(post(&e,"/api/v1/scripts/double-it/runs",&all,json!({"input":{"n":2}}),Some("k-ro"),None)["status"],403);
+ e.ok("qapp.definition.publish",json!({"sessionId":admin,"id":"double-it"}));
+ let r1=post(&e,"/api/v1/scripts/double-it/runs",&run_tok,json!({"input":{"n":21}}),Some("k-1"),Some("\"1\""));
+ assert_eq!(r1["status"],201,"{r1}");assert_eq!(r1["body"]["output"]["doubled"],42);assert_eq!(r1["body"]["origin"],"api");
+ let r2=post(&e,"/api/v1/scripts/double-it/runs",&run_tok,json!({"input":{"n":21}}),Some("k-1"),None);
+ assert_eq!(r2["status"],201,"{r2}");assert_eq!(r2["headers"]["idempotency-replayed"],"true");assert_eq!(r2["body"]["id"],r1["body"]["id"]);
+ assert_eq!(post(&e,"/api/v1/scripts/double-it/runs",&run_tok,json!({"input":{"n":3}}),Some("k-1"),None)["status"],422);
+ assert_eq!(post(&e,"/api/v1/scripts/double-it/runs",&run_tok,json!({"input":{"n":3}}),Some("k-2"),Some("\"9\""))["status"],412);
+ assert_eq!(post(&e,"/api/v1/scripts/double-it/runs",&run_tok,json!({"bogus":1}),Some("k-3"),None)["status"],422);
+ assert_eq!(post(&e,"/api/v1/workflows/x/runs",&run_tok,json!({}),Some("k-w"),None)["status"],404);
+ // check run: draft refused, published runs, replay same id
+ e.ok("inventory.observe",json!({"sessionId":admin,"id":id,"observed":{"status":"up","hostname":"sw1"}}));
+ e.ok("assurance.definition.create",json!({"sessionId":admin,"slug":"device-up","name":"Device up","intent":"up","spec":{"target":{"selector":"single","value":"sw1"},"observation":{"type":"device.status","provider":"inventory","field":"observed.status"},"assertion":{"operator":"equals","expected":"up"},"freshnessSeconds":86400,"severity":"major","phase":"both"}}));
+ assert_eq!(post(&e,"/api/v1/checks/runs",&run_tok,json!({"definitionId":"device-up"}),Some("c-draft"),None)["status"],403);
+ e.ok("assurance.definition.publish",json!({"sessionId":admin,"id":"device-up"}));
+ let c1=post(&e,"/api/v1/checks/runs",&run_tok,json!({"definitionId":"device-up"}),Some("c-1"),None);
+ assert_eq!(c1["status"],201,"{c1}");assert_eq!(c1["body"]["verdict"],"pass");assert_eq!(c1["body"]["origin"],"api");
+ let c2=post(&e,"/api/v1/checks/runs",&run_tok,json!({"definitionId":"device-up"}),Some("c-1"),None);
+ assert_eq!(c2["body"]["id"],c1["body"]["id"]);assert_eq!(c2["headers"]["idempotency-replayed"],"true");
 }

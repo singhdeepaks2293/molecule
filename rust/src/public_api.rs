@@ -19,6 +19,8 @@ pub const ROUTES:&[Route]=&[
  Route{method:"GET",template:"/api/v1/scripts",scope:Some("qapp:read"),auth:true},
  Route{method:"GET",template:"/api/v1/scripts/{id}",scope:Some("qapp:read"),auth:true},
  Route{method:"GET",template:"/api/v1/scripts/{id}/runs",scope:Some("qapp:read"),auth:true},
+ Route{method:"POST",template:"/api/v1/scripts/{id}/runs",scope:Some("qapp:run"),auth:true},
+ Route{method:"POST",template:"/api/v1/checks/runs",scope:Some("assurance:run"),auth:true},
  Route{method:"GET",template:"/api/v1/checks/packs",scope:Some("checks:read"),auth:true},
  Route{method:"GET",template:"/api/v1/checks/definitions",scope:Some("assurance:read"),auth:true},
  Route{method:"GET",template:"/api/v1/checks/definitions/{id}",scope:Some("assurance:read"),auth:true},
@@ -79,7 +81,7 @@ pub fn idempotency_claim(e:&Engine,token_id:&str,key:&str,hash:&str)->Result<Cla
  let _=e.conn.execute("DELETE FROM api_idempotency WHERE token_id=?1 AND idempotency_key=?2 AND expires_at<?3",params![token_id,key,fmt(now)]);
  match e.conn.execute("INSERT INTO api_idempotency(token_id,idempotency_key,request_hash,status,created_at,expires_at) VALUES (?1,?2,?3,'in_flight',?4,?5)",params![token_id,key,hash,fmt(now),fmt(exp)]){
   Ok(_)=>Ok(Claim::New),
-  Err(rusqlite::Error::SqliteFailure(f,_)) if f.extended_code==2067=>{
+  Err(rusqlite::Error::SqliteFailure(f,_)) if [2067,1555].contains(&f.extended_code)=>{
    let row=e.conn.query_row("SELECT request_hash,status,response_status,response_body FROM api_idempotency WHERE token_id=?1 AND idempotency_key=?2",params![token_id,key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,Option<String>>(3)?))).optional().map_err(ApiError::from)?;
    match row{ Some((h,_,_,_)) if h!=hash=>Err(ApiError::validation("IDEMPOTENCY_KEY_REUSE: key reused with different request")),
     Some((_,s,Some(st),Some(body))) if s=="completed"=>Ok(Claim::Replay(st,body)),
@@ -150,8 +152,8 @@ fn detail(e:&Engine,spec:&Spec,id:&str)->Result<Option<(Value,i64)>,ApiError>{
  let sql=format!("SELECT {} FROM {} WHERE id=? ORDER BY {} DESC LIMIT 1",spec.cols,spec.table,spec.created);
  let items=query_rows(e,&sql,&[&id],spec.cols)?;
  Ok(items.into_iter().next().map(|v|{let ver=spec.version.and_then(|c|v.get(c)).and_then(|x|x.as_i64()).unwrap_or(1);(v,ver)}))}
-fn match_route(path:&str)->Option<(&'static Route,Option<String>)>{
- for r in ROUTES{
+fn match_route(path:&str,method:&str)->Option<(&'static Route,Option<String>)>{
+ for r in ROUTES.iter().filter(|r|r.method==method){
   if r.template==path{return Some((r,None));}
   if let Some((pre,suf))=r.template.split_once("{id}"){
    if let Some(mid)=path.strip_prefix(pre).and_then(|x|x.strip_suffix(suf)){
@@ -179,16 +181,20 @@ pub fn dispatch(e:&Engine,method:&str,p:&Value)->Result<Value,ApiError>{
    if !ack_live{return Ok(err_resp(403,"PLAINTEXT_REFUSED","non-loopback API over plain HTTP needs a live Admin plaintext acknowledgement (max 30 days) or reverse-proxy HTTPS",&rid));}
    if let Some(c)=posture.ack_cidr.as_deref().filter(|c|!c.is_empty()){ if !crate::tokens::ip_in_cidr(source,c){return Ok(err_resp(403,"PLAINTEXT_REFUSED","source outside acknowledgement CIDR",&rid));} }
  }
- let Some((route,path_id))=match_route(path) else { return Ok(err_resp(404,"NOT_FOUND","route not found",&rid)); };
- if route.method!=http{ let mut r=err_resp(405,"METHOD_NOT_ALLOWED","method not allowed",&rid); r["headers"]["allow"]=json!(route.method); return Ok(r); }
+ let Some((route,path_id))=match_route(path,http) else {
+   if let Some((other,_))=match_route(path,"GET").or_else(||match_route(path,"POST")){
+     let mut r=err_resp(405,"METHOD_NOT_ALLOWED","method not allowed",&rid); r["headers"]["allow"]=json!(other.method); return Ok(r); }
+   return Ok(err_resp(404,"NOT_FOUND","route not found",&rid)); };
  let query=p.get("query").cloned().unwrap_or(json!({}));
- if !matches!(route.template,"/api/v1/meta"|"/api/v1/health"|"/api/v1/openapi.yaml"){
+ if route.method=="POST"{
+   if query.as_object().map(|o|!o.is_empty()).unwrap_or(false){return Ok(err_resp(422,"VALIDATION_FAILED","unknown query parameter",&rid));}
+ } else if !matches!(route.template,"/api/v1/meta"|"/api/v1/health"|"/api/v1/openapi.yaml"){
    if let Err(err)=parse_pagination(&query){return Ok(err_resp(422,"VALIDATION_FAILED",&err.message,&rid));}
  } else if query.as_object().map(|o|!o.is_empty()).unwrap_or(false){return Ok(err_resp(422,"VALIDATION_FAILED","unknown query parameter",&rid));}
  let mut actor="anonymous".to_string(); let mut verified:Option<crate::tokens::VerifiedToken>=None;
  if route.auth{
    let Some(token)=p.get("token").and_then(|v|v.as_str()).filter(|s|!s.is_empty()) else { let mut r=err_resp(401,"INVALID_CREDENTIALS","Bearer token required",&rid); r["headers"]["www-authenticate"]=json!("Bearer realm=\"Molecule API\""); return Ok(r); };
-   match crate::tokens::verify_token(e,token,None,route.scope,None,source,"read"){
+   match crate::tokens::verify_token(e,token,None,route.scope,None,source,if route.method=="POST"{"run"}else{"read"}){
      Ok(v)=>{actor=format!("api-token:{} owner={}",v.id,v.owner);verified=Some(v);}
      Err(err)=>{
        let code=format!("{:?}",err.code);
@@ -199,6 +205,9 @@ pub fn dispatch(e:&Engine,method:&str,p:&Value)->Result<Value,ApiError>{
  }
  if e.is_gated()&&http!="GET"{let mut r=err_resp(503,"ENGINE_GATED","engine gated for update",&rid);r["headers"]["retry-after"]=json!("60");return Ok(r);}
  let _=e.audit(&actor,"api.http.request",route.template,"success",&format!("requestId={rid} source={source}"));
+ if route.method=="POST"{
+   return Ok(run_start(e,route,path_id.as_deref(),p,verified.as_ref().unwrap(),&actor,&rid));
+ }
  // T4 resources
  if !matches!(path,"/api/v1/meta"|"/api/v1/health"|"/api/v1/openapi.yaml"){
   let base=route.template.trim_end_matches("/{id}/refs").trim_end_matches("/{id}/runs").trim_end_matches("/{id}");
@@ -241,6 +250,70 @@ pub fn dispatch(e:&Engine,method:&str,p:&Value)->Result<Value,ApiError>{
       "plaintextAck":{"api":ack("api"),"git":ack("git")},
       "routes":ROUTES.iter().map(|r|json!({"method":r.method,"path":r.template,"scope":r.scope})).collect::<Vec<_>>() }),&rid)}
  })
+}
+
+/// T5 run-start writes (§8/§9): script/check only. Workflow start/
+/// signal is NOT grantable in v1 (no workflow:run scope) and ITSM
+/// writes need a future plan. Published versions only — a token can
+/// never bypass publish/approval gates or test-run drafts. Actor
+/// permissions = token scopes only (never owner's full role).
+fn run_start(e:&Engine,route:&Route,path_id:Option<&str>,p:&Value,v:&crate::tokens::VerifiedToken,actor:&str,rid:&str)->Value{
+ let body=p.get("body").cloned().unwrap_or(json!({}));
+ let Some(obj)=body.as_object() else {return err_resp(422,"VALIDATION_FAILED","body must be a JSON object",rid);};
+ let allowed:&[&str]=if route.template.starts_with("/api/v1/scripts"){&["version","input"]}else{&["definitionId","version","target","baseline"]};
+ for k in obj.keys(){ if !allowed.contains(&k.as_str()){return err_resp(422,"VALIDATION_FAILED",&format!("unknown field: {k}"),rid);} }
+ let Some(key)=p.get("idempotencyKey").and_then(|x|x.as_str()).filter(|s|!s.is_empty()) else {
+   return err_resp(422,"IDEMPOTENCY_KEY_REQUIRED","Idempotency-Key header is required for run-start",rid); };
+ // resolve definition + current version (404/validation before claim: not retained)
+ let (table,id)=if route.template.starts_with("/api/v1/scripts"){("qapp_definitions",path_id.unwrap_or_default().to_string())}
+   else{("assurance_definitions",match obj.get("definitionId").and_then(|x|x.as_str()).filter(|s|!s.is_empty()){
+     Some(s)=>s.to_string(),None=>return err_resp(422,"VALIDATION_FAILED","definitionId is required",rid)})};
+ if table=="assurance_definitions"&&!v.scopes.iter().any(|s|s=="itsm.cmdb:read"){
+   return err_resp(403,"PERMISSION_DENIED","check run also requires itsm.cmdb:read scope (observed state)",rid); }
+ let current:Option<i64>=match e.conn.query_row(&format!("SELECT current_version FROM {table} WHERE id=?1 OR slug=?1"),params![id],|r|r.get(0)).optional(){
+   Ok(x)=>x,Err(err)=>return err_resp(422,"VALIDATION_FAILED",&err.to_string(),rid)};
+ let Some(current)=current else {return err_resp(404,"NOT_FOUND","definition not found",rid);};
+ if let Some(h)=p.get("ifMatch").and_then(|x|x.as_str()){
+   if let Err(err)=check_if_match(Some(h),current){
+     let st=if err.message.contains("VERSION_CONFLICT"){412}else{422};
+     return err_resp(st,if st==412{"VERSION_CONFLICT"}else{"VALIDATION_FAILED"},&err.message,rid); } }
+ let version=match obj.get("version"){None=>current,Some(x)=>match x.as_i64().filter(|n|*n>=1){
+   Some(n)=>n,None=>return err_resp(422,"VALIDATION_FAILED","version must be a positive integer",rid)}};
+ // idempotency claim (§8 retained-result replay, 24h)
+ let hash={use sha2::Digest;sha2::Sha256::digest(format!("POST {} {}",route.template,body).as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>()};
+ match idempotency_claim(e,&v.id,key,&hash){
+  Ok(Claim::Replay(status,stored))=>{
+    let _=e.audit(actor,"api.run.replay",route.template,"success",&format!("requestId={rid}"));
+    let mut r=resp(status,serde_json::from_str(&stored).unwrap_or(json!({})),rid);
+    r["headers"]["idempotency-replayed"]=json!("true"); return r; }
+  Ok(Claim::InFlight)=>{let mut r=err_resp(409,"IDEMPOTENCY_IN_FLIGHT","same Idempotency-Key is in flight",rid);
+    r["headers"]["retry-after"]=json!("5"); return r; }
+  Ok(Claim::New)=>{}
+  Err(err)=>return err_resp(422,"IDEMPOTENCY_KEY_REUSE",&err.message,rid),
+ }
+ let ctx=crate::engine::SessionCtx{id:v.id.clone(),username:v.owner.clone(),roles:vec![],permissions:v.scopes.clone(),mfa_verified:false};
+ let result=if table=="qapp_definitions"{
+   let input=obj.get("input").cloned().unwrap_or(json!({}));
+   crate::qapp::run_qapp(e,&id,version,&input,&crate::qapp::RunRequest{
+     actor:&ctx,origin:"api",workflow_instance_id:None,workflow_step_key:None,published_only:true})
+ }else{
+   crate::assurance::run_check(e,&id,Some(version),obj.get("target"),obj.get("baseline"),
+     &crate::assurance::RunRequest{actor:&ctx,origin:"api",published_only:true})
+ };
+ match result{
+  Ok(run)=>{
+    let out=scrub(run);
+    let _=idempotency_complete(e,&v.id,key,201,&out.to_string());
+    let _=e.audit(actor,"api.run.start",route.template,"success",&format!("requestId={rid} definition={id} version={version}"));
+    resp(201,out,rid) }
+  Err(err)=>{
+    idempotency_abandon(e,&v.id,key);
+    let _=e.audit(actor,"api.run.start",route.template,"denied",&format!("requestId={rid} definition={id}"));
+    let m=err.message.clone();
+    if m.contains("not found"){err_resp(404,"NOT_FOUND",&m,rid)}
+    else if format!("{:?}",err.code).contains("Permission")||m.contains("requires")||m.contains("may only")||m.contains("only published"){err_resp(403,"PERMISSION_DENIED",&m,rid)}
+    else{err_resp(422,"VALIDATION_FAILED",&m,rid)} }
+ }
 }
 #[cfg(test)]
 mod tests{

@@ -284,9 +284,10 @@ export function ApiTokensPanel() {
       <Card>
         <h3>REST API posture</h3>
         {!apiPosture ? <p role="status">REST API posture is unavailable — unknown, not disabled.</p> : (<>
-          <p>Public API <span className="mono">/api/v1</span> is <Badge tone={apiPosture.enabled ? "ok" : "muted"}>{apiPosture.enabled ? "enabled" : "disabled"}</Badge> (meta/health/OpenAPI in T3; resources in T4).</p>
+          <p>Public API <span className="mono">/api/v1</span> is <Badge tone={apiPosture.enabled ? "ok" : "muted"}>{apiPosture.enabled ? "enabled" : "disabled"}</Badge> (reads + script/check run-start; workflow start and ITSM writes are not in v1).</p>
           {apiAckLive ? <div role="alert" style={banner("warning")}><strong>Plaintext HTTP acknowledged</strong> until {fmtWhen(apiPosture.ackExpiresAt)}{apiPosture.ackCidr ? <> for CIDR <span className="mono">{apiPosture.ackCidr}</span></> : " for any source"}. Bearer tokens are sniffable on the segment.</div>
           : <p>No live plaintext acknowledgement: non-loopback plain-HTTP API access is refused.</p>}
+          <p>API docs: <a href="/api/v1/openapi.yaml" target="_blank" rel="noreferrer">OpenAPI (authenticated, when enabled)</a> · <span className="mono">GET /api/v1/meta</span> lists routes/scopes/limits. Run-start requires an <span className="mono">Idempotency-Key</span> header.</p>
           {isAdmin ? <div style={{display:"flex",gap:"var(--space-2)",flexWrap:"wrap"}}>
             {apiPosture.enabled
               ? <Button variant="danger" loading={postureBusy} onClick={() => void setPosture({enabled:false},"REST API disabled.","api")}>Disable REST API</Button>

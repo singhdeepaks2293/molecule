@@ -12,7 +12,7 @@ info:
     wildcard/weak 422. Idempotency-Key retained-result replay 24h,
     reuse with different request 422, in-flight 409.
     Body cap 1 MiB (413). Rate 600 read/min, 120 run/min per token,
-    429 + Retry-After. T4 read resources: git/devices/scripts/checks/workflows/ITSM/events, scope per route (x-required-scope), safe-column redacted projections, events ids-only. Writes arrive in T5.
+    429 + Retry-After. T4 read resources: git/devices/scripts/checks/workflows/ITSM/events, scope per route (x-required-scope), safe-column redacted projections, events ids-only. T5 run-start writes: POST scripts/{id}/runs (qapp:run) and POST checks/runs (assurance:run + itsm.cmdb:read), published versions only, Idempotency-Key required (24h retained replay), optional If-Match vs current version. No workflow start/signal or ITSM writes in v1; git:write is the sole write scope.
 servers:
   - url: /api/v1
 security:
@@ -150,6 +150,25 @@ paths:
         '404': {description: Not found}
         '422': {description: Validation failed}
         '429': {description: Rate limited}
+    post:
+      summary: Start script run, published version only (qapp:run)
+      x-required-scope: 'qapp:run'
+      parameters:
+        - {name: Idempotency-Key, in: header, required: true, schema: {type: string}}
+        - {name: If-Match, in: header, required: false, schema: {type: string}, description: 'Quoted current version; mismatch 412, wildcard/weak 422'}
+      requestBody:
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, properties: {version: {type: integer, minimum: 1}, input: {type: object}}}
+      responses:
+        '201': {description: Run record}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied, draft/unpublished, or API disabled}
+        '404': {description: Definition not found}
+        '409': {description: Idempotency-Key in flight}
+        '412': {description: If-Match version conflict}
+        '422': {description: Validation, unknown field, or Idempotency-Key missing/reuse}
+        '429': {description: Rate limited}
   /api/v1/checks/packs:
     get:
       summary: Read (checks:read)
@@ -205,6 +224,26 @@ paths:
         '403': {description: Scope denied or API disabled}
         '404': {description: Not found}
         '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    post:
+      summary: Start check run, published version only (assurance:run + itsm.cmdb:read)
+      x-required-scope: 'assurance:run'
+      parameters:
+        - {name: Idempotency-Key, in: header, required: true, schema: {type: string}}
+        - {name: If-Match, in: header, required: false, schema: {type: string}, description: 'Quoted current version; mismatch 412, wildcard/weak 422'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, additionalProperties: false, required: [definitionId], properties: {definitionId: {type: string}, version: {type: integer, minimum: 1}, target: {type: object}, baseline: {}}}
+      responses:
+        '201': {description: Run record with verdict pass/fail/unknown}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied, draft/unpublished, or API disabled}
+        '404': {description: Definition not found}
+        '409': {description: Idempotency-Key in flight}
+        '412': {description: If-Match version conflict}
+        '422': {description: Validation, unknown field, or Idempotency-Key missing/reuse}
         '429': {description: Rate limited}
   /api/v1/checks/runs/{id}:
     get:
