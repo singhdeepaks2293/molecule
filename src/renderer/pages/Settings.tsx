@@ -1252,7 +1252,17 @@ function UpdatesPanel({ appVersion }: { appVersion: string | null }) {
 
 export function SettingsPage() {
   const { notify } = useToast();
-  const [active, setActive] = useState<TabId>("application");
+  // Deep link: #/app/settings?tab=api-tokens (e.g. from Profile).
+  const [active, setActive] = useState<TabId>(() => {
+    try {
+      const tab = new URLSearchParams(
+        window.location.hash.split("?")[1] ?? "",
+      ).get("tab");
+      return TABS.some((t) => t.id === tab) ? (tab as TabId) : "application";
+    } catch {
+      return "application";
+    }
+  });
   const [pendingTab, setPendingTab] = useState<TabId | null>(null);
   const [statusSource, setStatusSource] = useState<Source<AppStatus>>(emptySource);
   const [settingsSource, setSettingsSource] = useState<Source<AppSettings>>(emptySource);

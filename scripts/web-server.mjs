@@ -50,6 +50,14 @@
  *
  * Env:
  *   MOLECULE_APP_RPC_SOCKET  engine app socket (Docker mode)
+ *   MOLECULE_GIT_RPC_SOCKET  dedicated engine git-transport socket
+ *                            (#34 T2; Docker /run/molecule-app/git.sock,
+ *                            dev <DATA_DIR>/git.sock). ONLY
+ *                            git.transport.* calls go there; browser
+ *                            /api/rpc stays on the app socket.
+ *   MOLECULE_TRUSTED_PROXIES comma-separated CIDRs whose
+ *                            x-forwarded-proto may be trusted
+ *                            (passed to the engine as proxyTrusted)
  *   MOLECULE_UPDATER_URL     updater sidecar base URL, internal
  *                            network only (e.g. http://molecule-updater:8791)
  *   MOLECULE_COMMIT          deployed commit baked into the image
@@ -65,6 +73,13 @@
  *                     503 {"ok":false,"engine":"down"}
  *   POST /api/rpc     JSON-RPC 2.0 forwarded to the engine, verbatim
  *                     (except the two intercepted methods above)
+ *   GET  /git/<slug>/info/refs?service=git-upload-pack|git-receive-pack
+ *   POST /git/<slug>/git-upload-pack | git-receive-pack
+ *                     Git smart HTTP (#34 T2): Basic auth with an
+ *                     API token as password, proxied chunk-wise to
+ *                     the engine over the dedicated git socket.
+ *                     The token, auth header and bodies are never
+ *                     logged — method, path and status only.
  *
  * Node stdlib only — zero new dependencies.
  */
@@ -76,6 +91,7 @@ import { readFile } from "node:fs/promises";
 import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import readline from "node:readline";
+import { createGunzip } from "node:zlib";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const ENGINE = join(REPO_ROOT, "dist", "engine", "molecule-engine");
@@ -107,6 +123,19 @@ function dataDir() {
 }
 
 const DATA_DIR = dataDir();
+// Dedicated git-transport socket (#34 T2). Docker: beside app.sock.
+// Dev (no app socket): inside the data dir, and the engine child is
+// told the same path (see startEngineChild).
+const GIT_SOCKET =
+  process.env.MOLECULE_GIT_RPC_SOCKET ||
+  (DOCKER_MODE ? "/run/molecule-app/git.sock" : join(DATA_DIR, "git.sock"));
+const TRUSTED_PROXIES = (process.env.MOLECULE_TRUSTED_PROXIES ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+const GIT_CHUNK_BYTES = 512 * 1024;
+const GIT_MAX_BODY_BYTES = 101 * 1024 * 1024; // 100 MiB pack cap + 1 MiB slack
+const GIT_RPC_TIMEOUT_MS = 120_000;
 
 if (!existsSync(join(RENDERER_ROOT, "index.html"))) {
   console.error(`molecule-web: built renderer not found at ${RENDERER_ROOT} — run "npm run build" first.`);
@@ -126,69 +155,95 @@ if (!DOCKER_MODE) {
 
 // ---------------------------------------------------------------- engine
 //
-// One pending-request map shared by both transports. Ids are ours;
+// Two NDJSON channels to the same engine process: the app channel
+// (browser /api/rpc; stdio child in dev, app socket in Docker) and
+// the dedicated git channel (#34 T2, always a Unix socket). They
+// never share a connection or pending map, so a git transport call
+// can never ride the browser channel and vice versa. Ids are ours;
 // the browser's id is restored on the response by the caller.
 
-let nextId = 1;
-/** id -> { resolve, reject, timer } */
-const pending = new Map();
+function makeChannel(label) {
+  return {
+    label,
+    nextId: 1,
+    /** id -> { resolve, reject, timer } */
+    pending: new Map(),
+    /** Send one NDJSON line over the active transport, or null. */
+    sendLine: null,
+    socket: null,
+    connecting: null,
+  };
+}
+const appChannel = makeChannel("engine");
+const gitChannel = makeChannel("git engine");
 
-function failPending(reason) {
-  for (const [id, entry] of pending) {
+function failPending(channel, reason) {
+  for (const [id, entry] of channel.pending) {
     clearTimeout(entry.timer);
     entry.reject(new Error(reason));
-    pending.delete(id);
+    channel.pending.delete(id);
   }
 }
 
-function handleEngineLine(line) {
+function handleEngineLine(channel, line) {
   let msg;
   try {
     msg = JSON.parse(line);
   } catch {
     // Engine stdout/socket is the NDJSON protocol channel; a
-    // non-JSON line is a protocol violation. Never log the line.
-    console.error("molecule-web: engine sent a non-JSON line; ignoring.");
+    // non-JSON line is a protocol violation. Never log the line
+    // (a git-channel line could echo request data).
+    console.error(`molecule-web: ${channel.label} sent a non-JSON line; ignoring.`);
     return;
   }
-  if (msg.id !== undefined && pending.has(msg.id)) {
-    const entry = pending.get(msg.id);
-    pending.delete(msg.id);
+  if (msg.id !== undefined && channel.pending.has(msg.id)) {
+    const entry = channel.pending.get(msg.id);
+    channel.pending.delete(msg.id);
     clearTimeout(entry.timer);
     entry.resolve(msg);
   }
 }
 
-/** Send one NDJSON line over the active transport. Throws if down. */
-let sendLine = null;
-
 /**
- * One JSON-RPC call to the engine. Resolves with the engine's
+ * One JSON-RPC call over a channel. Resolves with the engine's
  * response object verbatim (our id). Rejects when the engine is
  * unreachable or the call times out — the caller turns that into a
  * 502, never the engine's stderr.
  */
-async function engineCall(method, params, timeoutMs = RPC_TIMEOUT_MS) {
-  if (DOCKER_MODE) await ensureSocketConnected(timeoutMs);
+async function channelCall(channel, socketPath, method, params, timeoutMs = RPC_TIMEOUT_MS) {
+  // The app channel in dev mode is the stdio child (no socket);
+  // every other case connects (or reconnects) its Unix socket.
+  if (socketPath) await ensureSocketConnected(channel, socketPath, timeoutMs);
   return new Promise((resolve, reject) => {
-    if (!sendLine) {
+    if (!channel.sendLine) {
       reject(new Error("Engine unavailable"));
       return;
     }
-    const id = nextId++;
+    const id = channel.nextId++;
     const timer = setTimeout(() => {
-      pending.delete(id);
+      channel.pending.delete(id);
       reject(new Error(`Engine call timed out: ${method}`));
     }, timeoutMs);
-    pending.set(id, { resolve, reject, timer });
+    channel.pending.set(id, { resolve, reject, timer });
     try {
-      sendLine(`${JSON.stringify({ jsonrpc: "2.0", id, method, params: params ?? {} })}\n`);
+      channel.sendLine(
+        `${JSON.stringify({ jsonrpc: "2.0", id, method, params: params ?? {} })}\n`,
+      );
     } catch (err) {
-      pending.delete(id);
+      channel.pending.delete(id);
       clearTimeout(timer);
       reject(err);
     }
   });
+}
+
+function engineCall(method, params, timeoutMs = RPC_TIMEOUT_MS) {
+  return channelCall(appChannel, DOCKER_MODE ? APP_SOCKET : null, method, params, timeoutMs);
+}
+
+/** Git transport calls ONLY ever go over the dedicated git socket. */
+function gitCall(method, params, timeoutMs = GIT_RPC_TIMEOUT_MS) {
+  return channelCall(gitChannel, GIT_SOCKET, method, params, timeoutMs);
 }
 
 // ---- dev transport: stdio child (non-Docker only) ----
@@ -197,42 +252,51 @@ let engineChild = null;
 
 function startEngineChild() {
   engineChild = spawn(ENGINE, [], {
-    env: { ...process.env, MOLECULE_DATA_DIR: DATA_DIR },
+    env: {
+      ...process.env,
+      MOLECULE_DATA_DIR: DATA_DIR,
+      // Dev mode: the engine listens for git transport on
+      // <DATA_DIR>/git.sock (or the operator's explicit path) and
+      // this server connects there — never over stdio.
+      MOLECULE_GIT_RPC_SOCKET: GIT_SOCKET,
+    },
     stdio: ["pipe", "pipe", "inherit"], // engine logs go to our stderr
   });
   const lines = readline.createInterface({ input: engineChild.stdout });
-  lines.on("line", handleEngineLine);
-  sendLine = (line) => engineChild.stdin.write(line);
+  lines.on("line", (line) => handleEngineLine(appChannel, line));
+  appChannel.sendLine = (line) => engineChild.stdin.write(line);
   const onDown = (what) => {
     console.error(`molecule-web: engine ${what}; marking engine down.`);
     engineChild = null;
-    sendLine = null;
-    failPending("Engine unavailable");
+    appChannel.sendLine = null;
+    failPending(appChannel, "Engine unavailable");
+    // The git socket dies with the engine process too.
+    if (gitChannel.socket) gitChannel.socket.destroy();
+    gitChannel.sendLine = null;
+    failPending(gitChannel, "Engine unavailable");
   };
   engineChild.on("exit", (code, signal) => onDown(`exited (code=${code} signal=${signal})`));
   engineChild.on("error", (err) => onDown(`spawn failed: ${err.message}`));
 }
 
-// ---- Docker transport: app Unix socket, reconnecting ----
+// ---- Unix-socket transport (app socket in Docker, git socket
+// always), reconnecting per channel ----
 
-let socket = null;
-let socketConnecting = null;
-
-function ensureSocketConnected(timeoutMs) {
-  if (socket && !socket.destroyed) return Promise.resolve();
-  if (socketConnecting) return socketConnecting;
-  socketConnecting = new Promise((resolve, reject) => {
-    const candidate = connect(APP_SOCKET);
+function ensureSocketConnected(channel, socketPath, timeoutMs) {
+  if (channel.socket && !channel.socket.destroyed) return Promise.resolve();
+  if (channel.connecting) return channel.connecting;
+  channel.connecting = new Promise((resolve, reject) => {
+    const candidate = connect(socketPath);
     const timer = setTimeout(() => {
       candidate.destroy();
       reject(new Error("Engine unavailable"));
     }, Math.min(CONNECT_TIMEOUT_MS, timeoutMs));
     candidate.once("connect", () => {
       clearTimeout(timer);
-      socket = candidate;
+      channel.socket = candidate;
       const lines = readline.createInterface({ input: candidate });
-      lines.on("line", handleEngineLine);
-      sendLine = (line) => candidate.write(line);
+      lines.on("line", (line) => handleEngineLine(channel, line));
+      channel.sendLine = (line) => candidate.write(line);
       resolve();
     });
     candidate.once("error", () => {
@@ -240,16 +304,16 @@ function ensureSocketConnected(timeoutMs) {
       reject(new Error("Engine unavailable"));
     });
     candidate.once("close", () => {
-      if (socket === candidate) {
-        socket = null;
-        sendLine = null;
-        failPending("Engine unavailable");
+      if (channel.socket === candidate) {
+        channel.socket = null;
+        channel.sendLine = null;
+        failPending(channel, "Engine unavailable");
       }
     });
   }).finally(() => {
-    socketConnecting = null;
+    channel.connecting = null;
   });
-  return socketConnecting;
+  return channel.connecting;
 }
 
 // ------------------------------------------------------- updater sidecar
@@ -997,6 +1061,417 @@ async function handleUpdateRun(params) {
   });
 }
 
+// ------------------------------------------------- git smart HTTP (#34 T2)
+//
+// GET  /git/<slug>/info/refs?service=git-upload-pack|git-receive-pack
+// POST /git/<slug>/git-upload-pack | git-receive-pack
+//
+// This server is a dumb, honest proxy: Basic auth (username + API
+// token as password) is forwarded to the engine over the dedicated
+// git socket (git.transport.*), which owns posture (enabled /
+// plaintext ack / CIDR), token verification, scopes, rate limits
+// and the git subprocess. Nothing here decides access. The token,
+// the Authorization header and request/response bodies are NEVER
+// logged — method, path and status only. Git-Protocol version=2 is
+// not forwarded (engine is stateless v0/v1) and never advertised.
+
+const GIT_SLUG_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
+const GIT_SERVICES = new Set(["git-upload-pack", "git-receive-pack"]);
+
+/** Parse an IPv4/IPv6 address to { value: BigInt, bits } or null. */
+function parseIp(raw) {
+  if (typeof raw !== "string") return null;
+  let ip = raw.trim().replace(/^\[|\]$/g, "").split("%")[0];
+  if (ip.toLowerCase().startsWith("::ffff:") && ip.includes(".")) {
+    ip = ip.slice("::ffff:".length);
+  }
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(ip)) {
+    let value = 0n;
+    for (const part of ip.split(".")) {
+      const n = Number(part);
+      if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+      value = (value << 8n) | BigInt(n);
+    }
+    return { value, bits: 32 };
+  }
+  if (!ip.includes(":")) return null;
+  // Embedded IPv4 tail (::ffff:192.0.2.1, 64:ff9b::192.0.2.1, …).
+  if (ip.includes(".")) {
+    const lastColon = ip.lastIndexOf(":");
+    const v4 = parseIp(ip.slice(lastColon + 1));
+    if (!v4 || v4.bits !== 32) return null;
+    const hi = Number(v4.value >> 16n).toString(16);
+    const lo = Number(v4.value & 0xffffn).toString(16);
+    ip = `${ip.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = ip.split("::");
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  if (halves.length === 1 && head.length !== 8) return null;
+  if (head.length + tail.length > 8) return null;
+  const groups = [
+    ...head,
+    ...Array(8 - head.length - tail.length).fill("0"),
+    ...tail,
+  ];
+  let value = 0n;
+  for (const group of groups) {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(group)) return null;
+    value = (value << 16n) | BigInt(parseInt(group, 16));
+  }
+  return { value, bits: 128 };
+}
+
+function cidrContains(cidr, ipRaw) {
+  const [baseRaw, prefixRaw, ...rest] = String(cidr).split("/");
+  if (rest.length > 0) return false;
+  const base = parseIp(baseRaw);
+  const ip = parseIp(ipRaw);
+  if (!base || !ip || base.bits !== ip.bits) return false;
+  const prefix = prefixRaw === undefined ? base.bits : Number(prefixRaw);
+  if (!Number.isInteger(prefix) || prefix < 0 || prefix > base.bits) return false;
+  if (prefix === 0) return true;
+  const shift = BigInt(base.bits - prefix);
+  return base.value >> shift === ip.value >> shift;
+}
+
+function isTrustedProxy(sourceIp) {
+  return TRUSTED_PROXIES.some((cidr) => cidrContains(cidr, sourceIp));
+}
+
+/** Basic credentials, or null when missing/malformed. Split on the
+ *  FIRST colon: tokens may contain underscores (and anything else
+ *  after the colon is the token, verbatim). Never logged. */
+function parseBasicAuth(req) {
+  const header = req.headers.authorization;
+  if (typeof header !== "string") return null;
+  const match = /^Basic[ \t]+([A-Za-z0-9+/]+={0,2})$/i.exec(header.trim());
+  if (!match) return null;
+  let decoded;
+  try {
+    decoded = Buffer.from(match[1], "base64").toString("utf-8");
+  } catch {
+    return null;
+  }
+  const colon = decoded.indexOf(":");
+  if (colon <= 0 || colon === decoded.length - 1) return null;
+  return { username: decoded.slice(0, colon), token: decoded.slice(colon + 1) };
+}
+
+/** Unwrap an engine ApiResult envelope from a git-channel reply. */
+function gitResult(msg) {
+  const result = msg?.result;
+  if (result && typeof result === "object" && result.ok === true) {
+    return { data: result.data ?? {} };
+  }
+  if (result && typeof result === "object" && result.ok === false) {
+    return {
+      error: {
+        code: typeof result.error?.code === "string" ? result.error.code : "UNKNOWN",
+        message:
+          typeof result.error?.message === "string" ? result.error.message : "",
+      },
+    };
+  }
+  return { error: { code: "UNKNOWN", message: "" } };
+}
+
+/** Map an engine git error to an HTTP status (contract #34 T2). */
+function gitErrorStatus({ code, message }) {
+  const msg = (message ?? "").toLowerCase();
+  if (code === "INVALID_CREDENTIALS") return 401;
+  if (msg.startsWith("repository not found")) return 404;
+  if (msg.startsWith("transport disabled") || msg.startsWith("plaintext")) return 403;
+  switch (code) {
+    case "PERMISSION_DENIED": return 403;
+    case "VALIDATION_FAILED":
+    case "VALIDATION_ERROR": return 403;
+    case "RATE_LIMITED": return 429;
+    case "MAINTENANCE_MODE": return 503;
+    case "CONFLICT": return 409;
+    case "UNSUPPORTED_CAPABILITY": return 503;
+    default: return 502;
+  }
+}
+
+async function handleGit(req, res, url, path) {
+  let logged = false;
+  const logStatus = (status) => {
+    if (logged) return;
+    logged = true;
+    console.log(`${req.method} ${path} -> ${status}`);
+  };
+  const sendText = (status, body, extraHeaders = {}) => {
+    logStatus(status);
+    if (res.headersSent || res.writableEnded) return;
+    res.writeHead(status, {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "no-cache",
+      ...extraHeaders,
+    });
+    res.end(body);
+  };
+  const sendUnauthorized = () =>
+    sendText(401, "Authentication required.\n", {
+      "www-authenticate": 'Basic realm="Molecule Git"',
+    });
+  const sendEngineError = (error, token) => {
+    const status = gitErrorStatus(error);
+    // Engine messages are user-safe by contract; still strip the
+    // token verbatim if it ever appeared, and cap the length.
+    let message = (error.message || "Git transport request failed.").slice(0, 300);
+    if (token) message = message.split(token).join("[redacted]");
+    if (status === 401) return sendUnauthorized();
+    const extra = status === 429 ? { "retry-after": "60" } : {};
+    return sendText(status, `${message}\n`, extra);
+  };
+
+  const match = /^\/git\/([^/]+)\/(info\/refs|git-upload-pack|git-receive-pack)$/.exec(path);
+  if (!match) {
+    sendText(404, "Not found.\n");
+    return;
+  }
+  const [, slug, tail] = match;
+  if (!GIT_SLUG_RE.test(slug)) {
+    sendText(404, "Not found.\n");
+    return;
+  }
+  const isInfoRefs = tail === "info/refs";
+  if (isInfoRefs && req.method !== "GET") {
+    sendText(405, "Method not allowed.\n", { allow: "GET" });
+    return;
+  }
+  if (!isInfoRefs && req.method !== "POST") {
+    sendText(405, "Method not allowed.\n", { allow: "POST" });
+    return;
+  }
+  const service = isInfoRefs ? url.searchParams.get("service") : tail;
+  if (!GIT_SERVICES.has(service)) {
+    // Dumb HTTP is not supported; smart HTTP names its service.
+    sendText(400, "A valid ?service=git-upload-pack|git-receive-pack is required.\n");
+    return;
+  }
+  const auth = parseBasicAuth(req);
+  if (!auth) {
+    sendUnauthorized();
+    return;
+  }
+  const encoding = String(req.headers["content-encoding"] ?? "identity").toLowerCase();
+  if (!isInfoRefs && encoding !== "identity" && encoding !== "gzip") {
+    sendText(415, "Unsupported Content-Encoding.\n");
+    return;
+  }
+
+  const sourceIp = String(req.socket.remoteAddress ?? "").replace(/^::ffff:/i, "");
+  const forwardedProtoRaw = req.headers["x-forwarded-proto"];
+  const contentLengthRaw = req.headers["content-length"];
+  const contentLength =
+    typeof contentLengthRaw === "string" && /^\d+$/.test(contentLengthRaw)
+      ? Number(contentLengthRaw)
+      : null;
+
+  let begin;
+  try {
+    begin = gitResult(
+      await gitCall("git.transport.begin", {
+        slug,
+        service,
+        username: auth.username,
+        token: auth.token,
+        sourceIp,
+        host: typeof req.headers.host === "string" ? req.headers.host : null,
+        forwardedProto:
+          typeof forwardedProtoRaw === "string"
+            ? forwardedProtoRaw.split(",")[0].trim() || null
+            : null,
+        proxyTrusted: isTrustedProxy(sourceIp),
+        contentLength,
+      }),
+    );
+  } catch {
+    sendText(502, "Git transport unavailable.\n");
+    return;
+  }
+  if (begin.error) {
+    req.resume(); // drain any pack body so the client sees the status
+    sendEngineError(begin.error, auth.token);
+    return;
+  }
+  const operationId =
+    typeof begin.data.operationId === "string" ? begin.data.operationId : null;
+  if (!operationId) {
+    sendText(502, "Git transport unavailable.\n");
+    return;
+  }
+
+  if (isInfoRefs) {
+    if (typeof begin.data.advertisementBase64 !== "string") {
+      sendText(502, "Git transport unavailable.\n");
+      return;
+    }
+    const advertisement = Buffer.from(begin.data.advertisementBase64, "base64");
+    const serviceLine = `# service=${service}\n`;
+    const pktLine = Buffer.from(
+      `${(serviceLine.length + 4).toString(16).padStart(4, "0")}${serviceLine}0000`,
+      "utf-8",
+    );
+    const body = Buffer.concat([pktLine, advertisement]);
+    logStatus(200);
+    res.writeHead(200, {
+      "content-type": `application/x-${service}-advertisement`,
+      "cache-control": "no-cache",
+      "content-length": body.length,
+    });
+    res.end(body);
+    return;
+  }
+
+  // POST pack: stream in, finish, stream the result out.
+  let aborted = false;
+  let completed = false;
+  let clientGone = false;
+  const abortOnce = async () => {
+    if (aborted || completed) return;
+    aborted = true;
+    try {
+      await gitCall("git.transport.abort", { operationId }, 10_000);
+    } catch {
+      // Best effort: the engine expires abandoned operations.
+    }
+  };
+  res.on("close", () => {
+    if (!completed) {
+      clientGone = true;
+      void abortOnce();
+    }
+  });
+
+  if (contentLength !== null && encoding !== "gzip" && contentLength > GIT_MAX_BODY_BYTES) {
+    await abortOnce();
+    req.resume();
+    sendText(413, "Request body too large.\n");
+    return;
+  }
+
+  const source = encoding === "gzip" ? req.pipe(createGunzip()) : req;
+  let total = 0;
+  try {
+    for await (const chunk of source) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      for (let offset = 0; offset < buf.length; offset += GIT_CHUNK_BYTES) {
+        if (clientGone) return;
+        const piece = buf.subarray(offset, offset + GIT_CHUNK_BYTES);
+        total += piece.length;
+        if (total > GIT_MAX_BODY_BYTES) {
+          await abortOnce();
+          req.resume();
+          sendText(413, "Request body too large.\n");
+          return;
+        }
+        // Backpressure: pause the socket while the engine takes
+        // this chunk (the async iterator already paces a plain
+        // req; the gunzip pipe needs the explicit pause).
+        if (source !== req) req.pause();
+        let write;
+        try {
+          write = gitResult(
+            await gitCall("git.transport.write", {
+              operationId,
+              dataBase64: piece.toString("base64"),
+            }),
+          );
+        } finally {
+          if (source !== req && !clientGone) req.resume();
+        }
+        if (clientGone) return;
+        if (write.error) {
+          await abortOnce();
+          req.resume();
+          sendEngineError(write.error, auth.token);
+          return;
+        }
+      }
+    }
+  } catch {
+    if (clientGone) return;
+    await abortOnce();
+    if (encoding === "gzip") sendText(400, "Invalid gzip request body.\n");
+    else sendText(502, "Git transport unavailable.\n");
+    return;
+  }
+  if (clientGone) return;
+
+  let finish;
+  try {
+    finish = gitResult(await gitCall("git.transport.finish", { operationId }));
+  } catch {
+    await abortOnce();
+    sendText(502, "Git transport unavailable.\n");
+    return;
+  }
+  if (finish.error) {
+    await abortOnce();
+    sendEngineError(finish.error, auth.token);
+    return;
+  }
+  if (clientGone) return;
+
+  const resultBytes =
+    Number.isInteger(finish.data.resultBytes) && finish.data.resultBytes >= 0
+      ? finish.data.resultBytes
+      : null;
+  logStatus(200);
+  res.writeHead(200, {
+    "content-type":
+      typeof finish.data.contentType === "string" && finish.data.contentType
+        ? finish.data.contentType
+        : `application/x-${service}-result`,
+    "cache-control": "no-cache",
+    ...(resultBytes !== null ? { "content-length": resultBytes } : {}),
+  });
+
+  let offset = 0;
+  for (;;) {
+    if (clientGone) return;
+    let read;
+    try {
+      read = gitResult(
+        await gitCall("git.transport.read", {
+          operationId,
+          offset,
+          maxBytes: GIT_CHUNK_BYTES,
+        }),
+      );
+    } catch {
+      res.destroy();
+      return;
+    }
+    if (read.error || typeof read.data.dataBase64 !== "string") {
+      res.destroy();
+      return;
+    }
+    const piece = Buffer.from(read.data.dataBase64, "base64");
+    if (piece.length > 0 && !res.write(piece)) {
+      await new Promise((resolveDrain) => {
+        res.once("drain", resolveDrain);
+        res.once("close", resolveDrain);
+      });
+    }
+    const nextOffset =
+      Number.isInteger(read.data.nextOffset) ? read.data.nextOffset : offset + piece.length;
+    if (read.data.eof === true) break;
+    if (nextOffset <= offset && piece.length === 0) {
+      // No progress and not EOF: a broken engine reply must not spin.
+      res.destroy();
+      return;
+    }
+    offset = nextOffset;
+  }
+  completed = true;
+  res.end();
+}
+
 // ---------------------------------------------------------------- static
 
 const CONTENT_TYPES = {
@@ -1086,6 +1561,11 @@ const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const path = url.pathname;
 
+    if (path === "/git" || path.startsWith("/git/")) {
+      await handleGit(req, res, url, path);
+      return;
+    }
+
     if (req.method === "GET" && path === "/health") {
       let engineState = "down";
       try {
@@ -1127,6 +1607,15 @@ const server = createServer(async (req, res) => {
       if (params === null || typeof params !== "object" || Array.isArray(params)) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify(jsonRpcError(id, -32602, "Invalid params: params must be an object")));
+        return;
+      }
+      // Git transport is reachable ONLY via /git/* over the
+      // dedicated git socket — never via browser RPC on the app
+      // socket, whatever token a caller presents here.
+      if (body.method.startsWith("git.transport.")) {
+        console.log(`POST /api/rpc ${body.method} -> 403`);
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify(jsonRpcError(id, -32000, "Git transport is not available over /api/rpc")));
         return;
       }
       // Intercepted update methods: handled here, never forwarded
@@ -1193,8 +1682,10 @@ async function shutdown(signal) {
   shuttingDown = true;
   console.log(`molecule-web: ${signal} received, shutting down.`);
   server.close();
-  failPending("Server shutting down");
-  if (socket) socket.destroy();
+  failPending(appChannel, "Server shutting down");
+  failPending(gitChannel, "Server shutting down");
+  if (appChannel.socket) appChannel.socket.destroy();
+  if (gitChannel.socket) gitChannel.socket.destroy();
   if (engineChild) {
     // Dev mode only: stdin EOF is the engine's clean shutdown path.
     const child = engineChild;
@@ -1223,6 +1714,8 @@ if (!DOCKER_MODE) startEngineChild();
 server.listen(PORT, "0.0.0.0", () => {
   console.log(
     `molecule-web: listening on 0.0.0.0:${PORT} ` +
-      (DOCKER_MODE ? `(engine socket ${APP_SOCKET})` : `(dev stdio engine, data dir ${DATA_DIR})`),
+      (DOCKER_MODE
+        ? `(engine socket ${APP_SOCKET}, git socket ${GIT_SOCKET})`
+        : `(dev stdio engine, data dir ${DATA_DIR}, git socket ${GIT_SOCKET})`),
   );
 });

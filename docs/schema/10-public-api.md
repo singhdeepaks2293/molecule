@@ -1,9 +1,8 @@
-# Public API + API tokens (issue #34, plan v2, schema v37)
+# Public API + API tokens (issue #34, plan v2, schema v38)
 
-One token system, two future consumers: Git smart HTTP (#78 S2, Basic
-auth `username:mol_…`) and the public REST API `/api/v1` (Bearer).
-**T1 ships the token core only — no transport is enabled.** Git HTTP
-stays flag-off, there is no `/api/v1` listener, and the GUI says so.
+One token system, two consumers: Git smart HTTP (#78 S2, Basic
+auth `username:mol_…`, **live in T2, default OFF**) and the public
+REST API `/api/v1` (Bearer, T3+, not yet). T1 = token core,
 T2 = Git transport, T3 = API substrate, T4 = read resources,
 T5 = run-start writes.
 

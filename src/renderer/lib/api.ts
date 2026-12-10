@@ -759,6 +759,8 @@ export interface RendererApi {
   releaseApiTokenQuarantine(req?: any): Promise<ApiResult<any>>;
   getApiTokenPolicy(req?: any): Promise<ApiResult<any>>;
   setApiTokenPolicy(req?: any): Promise<ApiResult<any>>;
+  getApiPosture(req?: any): Promise<ApiResult<any>>;
+  setApiPosture(req?: any): Promise<ApiResult<any>>;
   getQapp(id: string): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
@@ -3141,6 +3143,8 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     releaseApiTokenQuarantine: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).releaseApiTokenQuarantine({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     getApiTokenPolicy: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).getApiTokenPolicy({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     setApiTokenPolicy: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).setApiTokenPolicy({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    getApiPosture: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).getApiPosture({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    setApiPosture: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).setApiPosture({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     getQapp: (id) => authed<QappDefinitionDetail>(null as unknown as QappDefinitionDetail, async (s) => { const res = await bridge!.getQapp({ sessionId: s, id }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     createQapp: (req) => authed<QappDefinitionDetail>(null as unknown as QappDefinitionDetail, async (s) => { const res = await bridge!.createQapp({ sessionId: s, ...req }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     updateQapp: (req) => authed<QappDefinitionDetail>(null as unknown as QappDefinitionDetail, async (s) => { const res = await bridge!.updateQapp({ sessionId: s, ...req }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

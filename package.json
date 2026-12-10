@@ -28,7 +28,8 @@
     "start": "electron .",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.node.json",
     "copy-engine": "node scripts/copy-engine.mjs",
-    "test:docker-adapter": "node --test scripts/tests/docker-adapter-web.test.mjs"
+    "test:docker-adapter": "node --test scripts/tests/docker-adapter-web.test.mjs",
+    "test:git-transport-web": "node --test scripts/tests/git-transport-web.test.mjs"
   },
   "version": "0.2.0"
 }

@@ -61,10 +61,24 @@ services:
       - "127.0.0.1:8080:8080"
     environment:
       MOLECULE_DATA_DIR: "/app/data"
-      # #78 S1: engine broker only; dir created 0700 by engine UID
-      # inside the data volume. HTTP transport off until S2 tokens.
+      # #78: engine broker only; dir created 0700 by engine UID
+      # inside the data volume.
       MOLECULE_GIT_DIR: "/app/data/git"
-      MOLECULE_GIT_HTTP_ENABLED: "0"
+      # #34 T2 Git smart HTTP master kill-switch. "1" only permits
+      # the transport to exist: the runtime posture in the DB
+      # defaults to DISABLED, so clone/fetch/push stay OFF until an
+      # api:admin enables the git surface in Settings > API Tokens
+      # (plus a plaintext acknowledgement for non-loopback HTTP).
+      # Set "0" to hard-disable regardless of DB posture.
+      MOLECULE_GIT_HTTP_ENABLED: "1"
+      # Dedicated git-transport RPC socket, beside app.sock in the
+      # same engine-owned / web-traverse tmpfs dir. Only
+      # git.transport.* calls use it; browser RPC stays on app.sock.
+      MOLECULE_GIT_RPC_SOCKET: "/run/molecule-app/git.sock"
+      # Comma-separated CIDRs of reverse proxies whose
+      # x-forwarded-proto the web-server may trust (empty = trust
+      # none; direct plain HTTP then needs the plaintext ack).
+      MOLECULE_TRUSTED_PROXIES: "${MOLECULE_TRUSTED_PROXIES:-}"
       MOLECULE_WEB_PORT: "8080"
       MOLECULE_DEPLOYMENT_MODE: "docker-web"
       MOLECULE_REPO_DIR: "/repo"

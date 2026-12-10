@@ -177,29 +177,109 @@ fn policy(e: &Engine) -> Result<Policy, ApiError> {
     })
 }
 
+pub struct PostureRow {
+    pub enabled: bool,
+    pub ack_expires_at: Option<String>,
+    pub ack_cidr: Option<String>,
+    pub ack_by: Option<String>,
+}
+
+pub fn posture_row(e: &Engine, surface: &str) -> PostureRow {
+    e.conn
+        .query_row(
+            "SELECT enabled,ack_expires_at,ack_cidr,ack_by FROM api_posture WHERE surface=?1",
+            params![surface],
+            |r| {
+                Ok(PostureRow {
+                    enabled: r.get::<_, i64>(0)? != 0,
+                    ack_expires_at: r.get(1)?,
+                    ack_cidr: r.get(2)?,
+                    ack_by: r.get(3)?,
+                })
+            },
+        )
+        .unwrap_or(PostureRow {
+            enabled: false,
+            ack_expires_at: None,
+            ack_cidr: None,
+            ack_by: None,
+        })
+}
+
 fn posture(e: &Engine) -> Value {
-    let mut out = json!({"api": {"enabled": false, "plaintextAckExpiresAt": null},
-                         "git": {"enabled": false, "plaintextAckExpiresAt": null}});
-    if let Ok(mut stmt) = e
-        .conn
-        .prepare("SELECT surface,enabled,ack_expires_at FROM api_posture")
-    {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        }) {
-            for row in rows.flatten() {
-                out[row.0.as_str()] = json!({
-                    "enabled": row.1 != 0,
-                    "plaintextAckExpiresAt": row.2,
-                });
+    let one = |surface: &str| {
+        let r = posture_row(e, surface);
+        json!({
+            "enabled": r.enabled,
+            "plaintextAckExpiresAt": r.ack_expires_at,
+            "ackExpiresAt": r.ack_expires_at,
+            "ackCidr": r.ack_cidr,
+            "ackBy": r.ack_by,
+        })
+    };
+    json!({"api": one("api"), "git": one("git")})
+}
+
+/// CIDR match for the plaintext-ack source scope (plan v2 §5.3).
+/// IPv4 and IPv6; a bare IP is treated as a host route. Invalid
+/// input never matches (fail closed).
+pub fn ip_in_cidr(ip: &str, cidr: &str) -> bool {
+    use std::net::IpAddr;
+    let ip: IpAddr = match ip.trim().trim_start_matches("::ffff:").parse() {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let (net_s, prefix) = match cidr.trim().split_once('/') {
+        Some((n, p)) => match p.parse::<u32>() {
+            Ok(v) => (n, Some(v)),
+            Err(_) => return false,
+        },
+        None => (cidr.trim(), None),
+    };
+    let net: IpAddr = match net_s.trim_start_matches("::ffff:").parse() {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => {
+            let bits = prefix.unwrap_or(32);
+            if bits > 32 {
+                return false;
             }
+            if bits == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - bits);
+            (u32::from(a) & mask) == (u32::from(b) & mask)
         }
+        (IpAddr::V6(a), IpAddr::V6(b)) => {
+            let bits = prefix.unwrap_or(128);
+            if bits > 128 {
+                return false;
+            }
+            if bits == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - bits);
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
     }
-    out
+}
+
+pub fn valid_cidr(cidr: &str) -> bool {
+    // A CIDR is valid iff its network address is inside itself.
+    let net = cidr.trim().split('/').next().unwrap_or("");
+    !net.is_empty() && ip_in_cidr(net, cidr)
+}
+
+pub fn is_loopback_ip(ip: &str) -> bool {
+    use std::net::IpAddr;
+    ip.trim()
+        .trim_start_matches("::ffff:")
+        .parse::<IpAddr>()
+        .map(|a| a.is_loopback())
+        .unwrap_or(false)
 }
 
 fn policy_json(p: &Policy) -> Value {
@@ -468,7 +548,7 @@ fn create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     Ok(json!({
         "token": format!("mol_{prefix}_{secret}"),
         "shownOnce": true,
-        "warning": "Copy this token now — it is shown once and cannot be recovered. No API/Git transport is enabled yet (T1); when a surface is enabled over plain HTTP on a LAN, tokens are sniffable by anyone on the segment — use loopback or a reverse-proxy HTTPS origin.",
+        "warning": "Copy this token now — it is shown once and cannot be recovered. Git smart HTTP uses this token as the Basic-auth password when an Admin enables it; over plain HTTP on a LAN, tokens are sniffable by anyone on the segment — use loopback or a reverse-proxy HTTPS origin.",
         "record": token_json(&row, now),
     }))
 }
@@ -541,7 +621,7 @@ fn list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         "grantableForMe": grantable_for_me,
         "policy": policy_json(&policy(e)?),
         "posture": posture(e),
-        "transportEnabled": false,
+        "transportEnabled": crate::git::http_enabled_flag() && posture_row(e, "git").enabled,
         "isApiAdmin": ctx.has(PERM_API_ADMIN),
     }))
 }
@@ -629,14 +709,35 @@ fn release_quarantine(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     Ok(json!({"record": token_json(&t, Utc::now())}))
 }
 
-/// Internal verification path for T2/T3 transports. Session-gated in
-/// T1 so the web bridge cannot be used as a token oracle; T2 must
-/// give the web tier its own internal authentication before calling
-/// this without a session (documented in docs/schema/10-public-api.md).
-fn verify(e: &Engine, p: &Value) -> Result<Value, ApiError> {
-    let _ctx = e.require_session(p, "api.token.verify", None)?;
-    let presented = s(p, "token").unwrap_or_default();
-    let source = s(p, "sourceIp").unwrap_or_else(|| "unknown".into());
+/// Verified token identity for transports (T2 git / T3 REST).
+pub struct VerifiedToken {
+    pub id: String,
+    pub prefix: String,
+    pub owner: String,
+    pub scopes: Vec<String>,
+    pub repo_allowlist: Vec<String>,
+    pub expires_at: String,
+    /// Owner's live permissions (for actor-kind decisions, e.g.
+    /// git:admin holder pushing protected main). Never grantable
+    /// scopes — this is revalidation data, not token authority.
+    pub owner_permissions: Vec<String>,
+}
+
+/// The one verification path (plan v2 §6.1). Callable only from
+/// inside the engine: the session-gated `api.token.verify` RPC and
+/// the git transport (dedicated socket channel, never browser RPC).
+/// Failures are oracle-free `invalid token` except documented
+/// 403-after-auth scope/repo denials.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_token(
+    e: &Engine,
+    presented: &str,
+    username: Option<&str>,
+    required_scope: Option<&str>,
+    repo: Option<&str>,
+    source: &str,
+    bucket: &str,
+) -> Result<VerifiedToken, ApiError> {
     let fail = |e: &Engine, prefix: &str| -> ApiError {
         let _ = rate_check(
             &format!("authfail:{source}:{prefix}"),
@@ -671,7 +772,7 @@ fn verify(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     };
     // Username binding for Git Basic (plan §6.1): mismatch is the
     // same indistinguishable 401.
-    if let Some(username) = s(p, "username") {
+    if let Some(username) = username {
         if username != t.owner {
             return Err(fail(e, prefix));
         }
@@ -717,8 +818,8 @@ fn verify(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         })
         .cloned()
         .collect();
-    if let Some(required) = s(p, "requiredScope") {
-        if !effective.iter().any(|x| x == &required) {
+    if let Some(required) = required_scope {
+        if !effective.iter().any(|x| x == required) {
             audit(
                 e,
                 &format!("api-token:{}", t.id),
@@ -732,18 +833,18 @@ fn verify(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             )));
         }
     }
-    if let Some(repo) = s(p, "repo") {
-        if !t.repo_allowlist.is_empty() && !t.repo_allowlist.iter().any(|r| r == &repo) {
+    if let Some(repo) = repo {
+        if !t.repo_allowlist.is_empty() && !t.repo_allowlist.iter().any(|r| r == repo) {
             return Err(ApiError::denied(
                 "token repo allowlist does not include this repo",
             ));
         }
     }
     let pol = policy(e)?;
-    let (bucket, limit) = match s(p, "bucket").as_deref() {
-        Some("run") => ("run", pol.rate_run),
-        Some("git") => ("git", pol.rate_git),
-        _ => ("read", pol.rate_read),
+    let limit = match bucket {
+        "run" => pol.rate_run,
+        "git" => pol.rate_git,
+        _ => pol.rate_read,
     };
     rate_check(&format!("token:{}:{bucket}", t.id), limit)?;
     // Last-used at minute granularity (write-amplification bound).
@@ -767,16 +868,112 @@ fn verify(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         "success",
         &format!("bucket={bucket} source={source}"),
     );
+    Ok(VerifiedToken {
+        id: t.id.clone(),
+        prefix: t.prefix.clone(),
+        owner: t.owner.clone(),
+        scopes: effective,
+        repo_allowlist: t.repo_allowlist.clone(),
+        expires_at: t.expires_at.clone(),
+        owner_permissions: owner_perms,
+    })
+}
+
+/// Session-gated verify RPC (diagnostics/tests). The web bridge
+/// cannot use it as a token oracle without a session; transports
+/// call `verify_token` in-engine via their own channel.
+fn verify(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let _ctx = e.require_session(p, "api.token.verify", None)?;
+    let v = verify_token(
+        e,
+        &s(p, "token").unwrap_or_default(),
+        s(p, "username").as_deref(),
+        s(p, "requiredScope").as_deref(),
+        s(p, "repo").as_deref(),
+        &s(p, "sourceIp").unwrap_or_else(|| "unknown".into()),
+        s(p, "bucket").as_deref().unwrap_or("read"),
+    )?;
     Ok(json!({
         "valid": true,
-        "tokenId": t.id,
-        "prefix": t.prefix,
-        "actor": format!("api-token:{}", t.id),
-        "ownerUsername": t.owner,
-        "scopes": effective,
-        "repoAllowlist": t.repo_allowlist,
-        "expiresAt": t.expires_at,
+        "tokenId": v.id,
+        "prefix": v.prefix,
+        "actor": format!("api-token:{}", v.id),
+        "ownerUsername": v.owner,
+        "scopes": v.scopes,
+        "repoAllowlist": v.repo_allowlist,
+        "expiresAt": v.expires_at,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Posture (plan v2 §5): per-surface enable + plaintext ack are two
+// distinct audited acts; neither implies the other. Ack max 30 d,
+// optional source CIDR, Admin (api:admin) session only, never token.
+// ---------------------------------------------------------------------------
+
+fn posture_get(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = e.require_session(p, "api.posture.get", None)?;
+    Ok(json!({
+        "posture": posture(e),
+        "httpFlagSet": crate::git::http_enabled_flag(),
+        "transportEnabled": crate::git::http_enabled_flag() && posture_row(e, "git").enabled,
+        "isApiAdmin": ctx.has(PERM_API_ADMIN),
+    }))
+}
+
+fn posture_set(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = e.require_session(p, "api.posture.set", Some(PERM_API_ADMIN))?;
+    let surface = s(p, "surface").unwrap_or_else(|| "git".into());
+    if surface != "git" {
+        return Err(ApiError::validation(
+            "only the git surface can be configured in T2; the REST API surface arrives in T3",
+        ));
+    }
+    let cur = posture_row(e, &surface);
+    let enabled = p
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(cur.enabled);
+    let mut ack_expires = cur.ack_expires_at.clone();
+    let mut ack_cidr = cur.ack_cidr.clone();
+    let mut ack_by = cur.ack_by.clone();
+    if p.get("revokeAck").and_then(|v| v.as_bool()) == Some(true) {
+        ack_expires = None;
+        ack_cidr = None;
+        ack_by = None;
+    }
+    if let Some(days) = p.get("ackPlaintextDays").and_then(|v| v.as_i64()) {
+        if !(1..=30).contains(&days) {
+            return Err(ApiError::validation(
+                "ackPlaintextDays must be 1..=30 (no permanent plaintext acknowledgement)",
+            ));
+        }
+        ack_expires = Some(fmt(Utc::now() + Duration::days(days)));
+        ack_by = Some(ctx.username.clone());
+        ack_cidr = match s(p, "ackCidr").filter(|x| !x.trim().is_empty()) {
+            Some(c) if valid_cidr(c.trim()) => Some(c.trim().to_string()),
+            Some(_) => return Err(ApiError::validation("ackCidr is not a valid CIDR")),
+            None => None,
+        };
+    }
+    e.conn
+        .execute(
+            "INSERT INTO api_posture(surface,enabled,ack_expires_at,ack_by,ack_cidr,updated_by,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(surface) DO UPDATE SET enabled=?2,ack_expires_at=?3,ack_by=?4,ack_cidr=?5,updated_by=?6,updated_at=?7",
+            params![surface, enabled as i64, ack_expires, ack_by, ack_cidr, ctx.username, now_str()],
+        )
+        .map_err(ApiError::from)?;
+    let _ = e.audit(
+        &ctx.username,
+        "api.posture.set",
+        &surface,
+        "success",
+        &format!(
+            "enabled={enabled} ackExpiresAt={} ackCidr={}",
+            ack_expires.as_deref().unwrap_or("-"),
+            ack_cidr.as_deref().unwrap_or("-")
+        ),
+    );
+    Ok(json!({"posture": posture(e), "httpFlagSet": crate::git::http_enabled_flag()}))
 }
 
 fn policy_get(e: &Engine, p: &Value) -> Result<Value, ApiError> {
@@ -784,7 +981,8 @@ fn policy_get(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     Ok(json!({
         "policy": policy_json(&policy(e)?),
         "posture": posture(e),
-        "transportEnabled": false,
+        "transportEnabled": crate::git::http_enabled_flag() && posture_row(e, "git").enabled,
+        "httpFlagSet": crate::git::http_enabled_flag(),
         "isApiAdmin": ctx.has(PERM_API_ADMIN),
     }))
 }
@@ -859,7 +1057,7 @@ fn sweep(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let acks_expired = e
         .conn
         .execute(
-            "UPDATE api_posture SET ack_expires_at=NULL,ack_by=NULL WHERE ack_expires_at IS NOT NULL AND ack_expires_at<?1",
+            "UPDATE api_posture SET ack_expires_at=NULL,ack_by=NULL,ack_cidr=NULL WHERE ack_expires_at IS NOT NULL AND ack_expires_at<?1",
             params![fmt(now)],
         )
         .map_err(ApiError::from)?;
@@ -884,6 +1082,8 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
         "api.token.policy.get" => policy_get(e, p),
         "api.token.policy.set" => policy_set(e, p),
         "api.token.sweep" => sweep(e, p),
+        "api.posture.get" => posture_get(e, p),
+        "api.posture.set" => posture_set(e, p),
         _ => Err(ApiError::validation("unknown api token method")),
     }
 }

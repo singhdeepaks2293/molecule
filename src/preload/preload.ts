@@ -788,6 +788,8 @@ const api: MoleculeApi = {
   releaseApiTokenQuarantine: (req: any) => invoke<any>("api.token.releaseQuarantine", { ...req }),
   getApiTokenPolicy: (req: any) => invoke<any>("api.token.policy.get", { ...req }),
   setApiTokenPolicy: (req: any) => invoke<any>("api.token.policy.set", { ...req }),
+  getApiPosture: (req: any) => invoke<any>("api.posture.get", { ...req }),
+  setApiPosture: (req: any) => invoke<any>("api.posture.set", { ...req }),
   listWorkflowDefinitions: (req: { sessionId: string; enabled?: boolean }) =>
     invoke<WorkflowDefinition[]>("workflow.definition.list", { ...req }),
   getWorkflowDefinition: (req: { sessionId: string; id: string; version?: number }) =>

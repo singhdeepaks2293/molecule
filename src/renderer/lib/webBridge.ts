@@ -393,6 +393,8 @@ const METHOD_MAP: Record<
   releaseApiTokenQuarantine: "api.token.releaseQuarantine",
   getApiTokenPolicy: "api.token.policy.get",
   setApiTokenPolicy: "api.token.policy.set",
+  getApiPosture: "api.posture.get",
+  setApiPosture: "api.posture.set",
   listWorkflowDefinitions: "workflow.definition.list",
   listWorkflowInstances: "workflow.listInstances",
   login: "auth.login",

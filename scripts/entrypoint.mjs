@@ -63,6 +63,9 @@
  * Env (defaults are the Docker layout; overrides exist for tests):
  *   MOLECULE_DATA_DIR, MOLECULE_RPC_DIR (/rpc),
  *   MOLECULE_APP_RPC_SOCKET (/run/molecule-app/app.sock),
+ *   MOLECULE_GIT_RPC_SOCKET (/run/molecule-app/git.sock, #34 T2
+ *   dedicated git-transport socket beside the app socket),
+ *   MOLECULE_TRUSTED_PROXIES (passed through to the web-server),
  *   MOLECULE_INTERNAL_RPC_SOCKET (/rpc/engine.sock),
  *   MOLECULE_REPO_DIR (/repo), MOLECULE_RUNTIME_DIR (/run/molecule),
  *   MOLECULE_ENGINE_BIN, MOLECULE_WEB_SERVER,
@@ -94,6 +97,7 @@ const RPC_GID = 10003;
 const DATA_DIR = process.env.MOLECULE_DATA_DIR ?? "/app/data";
 const RPC_DIR = process.env.MOLECULE_RPC_DIR ?? "/rpc";
 const APP_SOCKET = process.env.MOLECULE_APP_RPC_SOCKET ?? "/run/molecule-app/app.sock";
+const GIT_SOCKET = process.env.MOLECULE_GIT_RPC_SOCKET ?? "/run/molecule-app/git.sock";
 const INTERNAL_SOCKET = process.env.MOLECULE_INTERNAL_RPC_SOCKET ?? join(RPC_DIR, "engine.sock");
 const REPO_DIR = process.env.MOLECULE_REPO_DIR ?? "/repo";
 const RUNTIME_DIR = process.env.MOLECULE_RUNTIME_DIR ?? "/run/molecule";
@@ -196,6 +200,13 @@ function preparePaths() {
   // group. A different directory from /rpc, which the sidecar never
   // mounts — the two channels never share a directory.
   prepareDir(dirname(APP_SOCKET), ENGINE_UID, WEB_GID, 0o2710);
+  // Git-transport socket directory (#34 T2): same identity model
+  // as the app socket (engine-owned, web group traverse-only). It
+  // normally IS the app-socket directory; prepare it explicitly so
+  // a relocated git socket still gets the exact owner/mode.
+  if (dirname(GIT_SOCKET) !== dirname(APP_SOCKET)) {
+    prepareDir(dirname(GIT_SOCKET), ENGINE_UID, WEB_GID, 0o2710);
+  }
   // Data directory + known files only.
   prepareDir(DATA_DIR, ENGINE_UID, ENGINE_GID, 0o700);
   for (const name of KNOWN_DATA_FILES) {
@@ -274,6 +285,9 @@ function engineEnv() {
   }
   env.MOLECULE_DATA_DIR = DATA_DIR;
   env.MOLECULE_APP_RPC_SOCKET = APP_SOCKET;
+  // Explicit, not just copied: the engine must listen for git
+  // transport exactly where the web-server connects.
+  env.MOLECULE_GIT_RPC_SOCKET = GIT_SOCKET;
   env.MOLECULE_INTERNAL_RPC_SOCKET = INTERNAL_SOCKET;
   env.MOLECULE_REPO_DIR = REPO_DIR;
   return env;
@@ -288,10 +302,13 @@ function webEnv() {
     "MOLECULE_UPDATER_URL",
     "MOLECULE_COMMIT",
     "MOLECULE_DEPLOYMENT_MODE",
+    "MOLECULE_GIT_RPC_SOCKET",
+    "MOLECULE_TRUSTED_PROXIES",
   ]) {
     if (process.env[key]) env[key] = process.env[key];
   }
   env.MOLECULE_APP_RPC_SOCKET = APP_SOCKET;
+  env.MOLECULE_GIT_RPC_SOCKET = GIT_SOCKET;
   return env;
 }
 

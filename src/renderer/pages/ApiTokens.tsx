@@ -5,12 +5,13 @@ import { getApi } from "../lib/api";
 import { useToast } from "../lib/toast";
 
 /**
- * #34 T1 API token management (Settings > API Tokens).
+ * #34 API token management (Settings > API Tokens).
  * Self-mint for any signed-in user; `api:admin` additionally sees
- * all users' tokens, can cross-revoke, release quarantine and set
- * policy. The secret is shown once at creation and never again.
- * No transport is enabled in T1 — the panel says so plainly, with
- * the plain-HTTP LAN warning for when a surface is enabled.
+ * all users' tokens, can cross-revoke, release quarantine, set
+ * policy, and control the Git transport posture (T2: enabled flag
+ * + time-boxed plaintext acknowledgement). The secret is shown
+ * once at creation and never again. The REST surface (/api/v1)
+ * is T3 and does not exist yet — the panel says so plainly.
  */
 
 type AnyObj = Record<string, any>;
@@ -56,10 +57,34 @@ export function ApiTokensPanel() {
   const [busy, setBusy] = useState(false);
   const [revokeId, setRevokeId] = useState<string | null>(null);
   const [policyForm, setPolicyForm] = useState<Record<string, string>>({});
+  const [postureData, setPostureData] = useState<AnyObj | null>(null);
+  const [postureError, setPostureError] = useState<string | null>(null);
+  const [ackDays, setAckDays] = useState("7");
+  const [ackCidr, setAckCidr] = useState("");
+  const [postureBusy, setPostureBusy] = useState(false);
+
+  const loadPosture = useCallback(async () => {
+    let res;
+    try {
+      res = await getApi().getApiPosture({});
+    } catch {
+      res = null;
+    }
+    if (!res?.ok || !res.data) {
+      setPostureData(null);
+      setPostureError("Git transport posture could not be loaded from the engine.");
+      return;
+    }
+    setPostureError(null);
+    setPostureData(res.data);
+  }, []);
 
   const load = useCallback(async (all: boolean) => {
     setLoading(true);
-    const res = await getApi().listApiTokens(all ? { all: true } : {});
+    const [res] = await Promise.all([
+      getApi().listApiTokens(all ? { all: true } : {}),
+      loadPosture(),
+    ]);
     setLoading(false);
     if (!res.ok) {
       setError("Could not load API tokens from the engine.");
@@ -75,13 +100,45 @@ export function ApiTokensPanel() {
       rateRunPerMin: String(p.rateRunPerMin ?? 120),
       rateGitPerMin: String(p.rateGitPerMin ?? 60),
     });
-  }, []);
+  }, [loadPosture]);
 
   useEffect(() => { void load(showAll); }, [load, showAll]);
 
   const grantableForMe: string[] = data?.grantableForMe ?? [];
   const tokens: AnyObj[] = data?.tokens ?? [];
-  const isAdmin = data?.isApiAdmin === true;
+  const isAdmin = data?.isApiAdmin === true || postureData?.isApiAdmin === true;
+  const gitPosture: AnyObj | null = postureData?.posture?.git ?? null;
+  const ackLive =
+    typeof gitPosture?.ackExpiresAt === "string" &&
+    Date.parse(gitPosture.ackExpiresAt) > Date.now();
+
+  async function setPosture(params: AnyObj, okMsg: string) {
+    setPostureBusy(true);
+    const res = await getApi().setApiPosture({ surface: "git", ...params });
+    setPostureBusy(false);
+    if (!res.ok) {
+      toast.error(res.error?.message ?? "Posture update was refused.");
+      return;
+    }
+    toast.success(okMsg);
+    void loadPosture();
+  }
+
+  async function acknowledgePlaintext() {
+    const days = Number(ackDays);
+    if (!Number.isInteger(days) || days < 1 || days > 30) {
+      toast.error("Plaintext acknowledgement must be 1–30 days.");
+      return;
+    }
+    await setPosture(
+      {
+        ackPlaintextDays: days,
+        ...(ackCidr.trim() ? { ackCidr: ackCidr.trim() } : {}),
+      },
+      `Plain HTTP Git access acknowledged for ${days} day(s).`,
+    );
+    setAckCidr("");
+  }
 
   async function create() {
     setBusy(true);
@@ -133,14 +190,95 @@ export function ApiTokensPanel() {
   return (
     <div>
       <div role="alert" style={banner("warning")}>
-        <strong>No API or Git transport is enabled yet.</strong> Tokens can be
-        created now, but nothing accepts them until the Git (T2) and public
-        API (T3) surfaces are enabled by an administrator. When a surface is
-        enabled over <strong>plain HTTP on a LAN, tokens are sniffable by
+        Tokens authenticate <strong>Git smart HTTP</strong> (clone / fetch /
+        push) when an administrator has enabled that surface below; the
+        REST API (<span className="mono">/api/v1</span>, T3) does not exist
+        yet. Over <strong>plain HTTP on a LAN, tokens are sniffable by
         anyone on the segment</strong> — use loopback or a reverse-proxy
-        HTTPS origin. A token is shown <strong>once</strong>; only its hash
-        is stored.
+        HTTPS origin, or a time-boxed plaintext acknowledgement. A token is
+        shown <strong>once</strong>; only its hash is stored.
       </div>
+
+      <Card>
+        <h3>Git transport posture</h3>
+        {postureError || !gitPosture ? (
+          <p role="status">
+            {postureError ?? "Git transport posture is unavailable — its state is unknown, not disabled."}{" "}
+            <Button onClick={() => void loadPosture()}>Retry</Button>
+          </p>
+        ) : (
+          <>
+            <p>
+              Git smart HTTP is{" "}
+              <Badge tone={gitPosture.enabled ? "ok" : "muted"}>
+                {gitPosture.enabled ? "enabled" : "disabled"}
+              </Badge>{" "}
+              {postureData?.httpFlagSet === false ? (
+                <>
+                  and the deployment master switch (
+                  <span className="mono">MOLECULE_GIT_HTTP_ENABLED</span>) is
+                  off, so transport stays off regardless of this posture
+                  until an operator sets it.
+                </>
+              ) : null}
+            </p>
+            {ackLive ? (
+              <div role="alert" style={banner("warning")}>
+                <strong>Plaintext HTTP acknowledged</strong> until{" "}
+                {fmtWhen(gitPosture.ackExpiresAt)}
+                {gitPosture.ackCidr ? (
+                  <> for source CIDR <span className="mono">{gitPosture.ackCidr}</span></>
+                ) : (
+                  <> for any source address</>
+                )}
+                {gitPosture.ackBy ? <> (by {gitPosture.ackBy})</> : null}.
+                Tokens sent over plain HTTP in this window can be sniffed
+                on the segment.
+              </div>
+            ) : (
+              <p>
+                No live plaintext acknowledgement: non-loopback plain-HTTP
+                Git access is refused (HTTPS via a trusted reverse proxy
+                and loopback still work when enabled).
+              </p>
+            )}
+            {isAdmin ? (
+              <>
+                <div style={{ display: "flex", gap: "var(--space-2)", flexWrap: "wrap", marginBottom: "var(--space-3)" }}>
+                  {gitPosture.enabled ? (
+                    <Button variant="danger" loading={postureBusy}
+                      onClick={() => void setPosture({ enabled: false }, "Git transport disabled.")}>
+                      Disable Git transport
+                    </Button>
+                  ) : (
+                    <Button variant="primary" loading={postureBusy}
+                      onClick={() => void setPosture({ enabled: true }, "Git transport enabled.")}>
+                      Enable Git transport
+                    </Button>
+                  )}
+                  {ackLive ? (
+                    <Button loading={postureBusy}
+                      onClick={() => void setPosture({ revokeAck: true }, "Plaintext acknowledgement revoked.")}>
+                      Revoke plaintext acknowledgement
+                    </Button>
+                  ) : null}
+                </div>
+                <TextField id="ack-days" label="Acknowledge plaintext HTTP for (days, max 30)"
+                  value={ackDays} onChange={(e) => setAckDays(e.target.value)} />
+                <TextField id="ack-cidr" label="Restrict acknowledgement to source CIDR (optional)"
+                  value={ackCidr} onChange={(e) => setAckCidr(e.target.value)}
+                  hint="e.g. 192.168.1.0/24. Empty acknowledges any source address — prefer a CIDR." />
+                <Button loading={postureBusy}
+                  onClick={() => void acknowledgePlaintext()}>
+                  Acknowledge plaintext HTTP
+                </Button>
+              </>
+            ) : (
+              <p>Only an api:admin can change this posture.</p>
+            )}
+          </>
+        )}
+      </Card>
 
       {created ? (
         <div role="alert" style={banner("info")}>
@@ -204,7 +342,7 @@ export function ApiTokensPanel() {
         ) : null}
         {tokens.length === 0 ? (
           <EmptyState title="No tokens yet"
-            description="Create one above. It will not authenticate anywhere until a transport surface is enabled." />
+            description="Create one above. It authenticates Git smart HTTP when that surface is enabled; the REST API is not available yet." />
         ) : tokens.map((t) => (
           <div key={t.id} style={{
             display: "flex", gap: "var(--space-2)", alignItems: "center",

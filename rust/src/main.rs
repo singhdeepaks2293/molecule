@@ -128,6 +128,12 @@ enum Channel {
     Stdio,
     AppSocket,
     InternalSocket,
+    /// Dedicated git smart-HTTP transport socket (#34 T2). Only
+    /// the web-server (web UID, same app-socket directory) connects
+    /// here; browser RPC on the app socket can never reach
+    /// git.transport.* — that separation is the web tier's internal
+    /// authentication, so token verify is never a public oracle.
+    GitSocket,
 }
 
 fn handle_line(engine: &engine::Engine, line: &str, channel: Channel) -> Value {
@@ -152,6 +158,22 @@ fn handle_line(engine: &engine::Engine, line: &str, channel: Channel) -> Value {
             &id,
             -32601,
             &format!("Method not allowed on the internal RPC channel: {method}"),
+        );
+    }
+    // Git transport methods exist ONLY on the dedicated git
+    // socket; that socket serves nothing else.
+    if channel == Channel::GitSocket && !method.starts_with("git.transport.") {
+        return jsonrpc_error(
+            &id,
+            -32601,
+            &format!("Method not allowed on the git transport channel: {method}"),
+        );
+    }
+    if channel != Channel::GitSocket && method.starts_with("git.transport.") {
+        return jsonrpc_error(
+            &id,
+            -32601,
+            &format!("Method not allowed on this channel: {method}"),
         );
     }
     let params = req
@@ -476,6 +498,9 @@ struct SocketClient {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|a| a.as_str()) == Some("git-pre-receive-hook") {
+        std::process::exit(git::pre_receive_hook());
+    }
     if let Some(code) = vault_key_cli(&args) {
         std::process::exit(code);
     }
@@ -539,6 +564,7 @@ fn main() {
     for (env_name, channel) in [
         ("MOLECULE_INTERNAL_RPC_SOCKET", Channel::InternalSocket),
         ("MOLECULE_APP_RPC_SOCKET", Channel::AppSocket),
+        ("MOLECULE_GIT_RPC_SOCKET", Channel::GitSocket),
     ] {
         match std::env::var(env_name) {
             Ok(path) if !path.trim().is_empty() => {
@@ -552,7 +578,9 @@ fn main() {
                 }
             }
             _ => {
-                if docker {
+                // Git socket is optional: absent = transport
+                // unavailable, never a startup failure.
+                if docker && channel != Channel::GitSocket {
                     socket_errors.push(format!("{env_name} is not configured"));
                 }
             }

@@ -1245,15 +1245,39 @@ fn push_operations_list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
 }
 
 fn clone_info(e: &Engine, p: &Value) -> Result<Value, ApiError> {
-    e.require_session(p, "git.clone_info", Some(PERM_READ))?;
+    let ctx = e.require_session(p, "git.clone_info", Some(PERM_READ))?;
     let repo = find_repo(e, &repo_ident(p)?)?;
     let flag = http_enabled_flag();
+    let posture = crate::tokens::posture_row(e, "git");
+    let enabled = flag && posture.enabled;
+    let ack_live = posture
+        .ack_expires_at
+        .as_deref()
+        .and_then(|x| chrono::DateTime::parse_from_rfc3339(x).ok())
+        .map(|x| x.with_timezone(&chrono::Utc) > chrono::Utc::now())
+        .unwrap_or(false);
+    let message = if !flag {
+        "HTTP transport is hard-disabled by MOLECULE_GIT_HTTP_ENABLED=0 (master kill-switch).".to_string()
+    } else if !posture.enabled {
+        "Git smart HTTP is not enabled yet. An Admin enables it (and, on plain-HTTP LAN, separately acknowledges plaintext) in Settings > API Tokens. No session-cookie or anonymous git access exists.".to_string()
+    } else if ack_live {
+        "Git smart HTTP is enabled with a live plaintext acknowledgement: tokens over plain HTTP on this LAN are sniffable by anyone on the segment. Prefer loopback or a reverse-proxy HTTPS origin.".to_string()
+    } else {
+        "Git smart HTTP is enabled. Clone/fetch/push with your Molecule username and an API token (git:read / git:write scope) as the password.".to_string()
+    };
     Ok(json!({
         "repo": repo.slug, "available": broker().is_ok(),
-        "httpEnabled": false, "transportEnabled": false, "httpFlagSet": flag,
-        "cloneUrl": Value::Null,
-        "message": "HTTP transport not enabled (S1 core; token contract #34 lands before smart HTTP in S2). Browse and consumer commits are available via RPC/GUI.",
-        "instructions": "Clone/push over HTTP is not enabled yet. No session-cookie or anonymous git access exists.",
+        "httpEnabled": enabled, "transportEnabled": enabled, "httpFlagSet": flag,
+        "cloneUrl": if enabled { json!(format!("/git/{}", repo.slug)) } else { Value::Null },
+        "username": ctx.username,
+        "posture": {
+            "enabled": posture.enabled,
+            "ackExpiresAt": posture.ack_expires_at,
+            "ackCidr": posture.ack_cidr,
+            "ackLive": ack_live,
+        },
+        "message": message,
+        "instructions": "Create a token in Settings > API Tokens with git:read (clone/fetch) and/or git:write (push) scope, then use it as the password with your Molecule username. Protected default branch refuses direct Operator pushes; secrets, submodules and LFS pointers are rejected.",
     }))
 }
 
@@ -1902,6 +1926,11 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
         "git.protection.set" => protection_set(e, p),
         "git.push_operations.list" => push_operations_list(e, p),
         "git.clone_info" => clone_info(e, p),
+        "git.transport.begin" => transport_begin(e, p),
+        "git.transport.write" => transport_write(e, p),
+        "git.transport.finish" => transport_finish(e, p),
+        "git.transport.read" => transport_read(e, p),
+        "git.transport.abort" => transport_abort(e, p),
         "git.consumer.commit" => consumer_commit_rpc(e, p),
         "git.backup.create" => backup_create(e, p),
         "git.backup.list" => backup_list(e, p),
@@ -1962,5 +1991,820 @@ mod tests {
         assert_eq!(CAP_BLOB_BYTES, 25 * 1024 * 1024);
         assert_eq!(CAP_PUSH_BYTES, 100 * 1024 * 1024);
         assert!(is_lfs_pointer(b"version https://git-lfs.github.com/spec/v1\noid sha256:x"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Smart HTTP transport (#34 T2 / #78 S2). Reachable ONLY on the
+// dedicated git socket channel (main.rs); browser RPC cannot call
+// these methods, so token verification is never a public oracle.
+// Web tier streams pack bytes as base64 frames (<=1 MiB) over the
+// NDJSON bridge; broker re-validates posture, token scope, repo,
+// quota, protection and secret policy itself. Flag + DB posture
+// both default OFF; enabling and plaintext-ack are separate acts.
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+pub const CAP_TRANSPORT_FRAME: usize = 1024 * 1024;
+const CAP_UPLOAD_REQUEST: i64 = 10 * 1024 * 1024;
+const MAX_TRANSPORT_SESSIONS: usize = 8;
+
+struct TransportSession {
+    repo_id: String,
+    slug: String,
+    service: String,
+    username: String,
+    token_id: String,
+    actor: ActorKind,
+    dir: PathBuf,
+    bytes_written: i64,
+    created: Instant,
+    finished: bool,
+}
+
+fn transport_sessions() -> &'static Mutex<HashMap<String, TransportSession>> {
+    static S: OnceLock<Mutex<HashMap<String, TransportSession>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn transport_gate_check(
+    e: &Engine,
+    source_ip: &str,
+    forwarded_proto: Option<&str>,
+    proxy_trusted: bool,
+) -> Result<(), ApiError> {
+    if !http_enabled_flag() {
+        return Err(ApiError::denied(
+            "transport disabled: MOLECULE_GIT_HTTP_ENABLED is off (master kill-switch)",
+        ));
+    }
+    let posture = crate::tokens::posture_row(e, "git");
+    if !posture.enabled {
+        return Err(ApiError::denied(
+            "transport disabled: git smart HTTP is not enabled (Admin enables it in Settings > API Tokens)",
+        ));
+    }
+    // Plaintext rule (plan v2 §5.3): loopback exempt; trusted-proxy
+    // HTTPS exempt; otherwise a live per-surface ack is required,
+    // CIDR-scoped when set.
+    let https = proxy_trusted
+        && forwarded_proto
+            .map(|p| p.eq_ignore_ascii_case("https"))
+            .unwrap_or(false);
+    if crate::tokens::is_loopback_ip(source_ip) || https {
+        return Ok(());
+    }
+    let ack_live = posture
+        .ack_expires_at
+        .as_deref()
+        .and_then(|x| chrono::DateTime::parse_from_rfc3339(x).ok())
+        .map(|x| x.with_timezone(&chrono::Utc) > chrono::Utc::now())
+        .unwrap_or(false);
+    if !ack_live {
+        return Err(ApiError::denied(
+            "plaintext refused: non-loopback git over plain HTTP needs a live Admin plaintext acknowledgement (max 30 days) or a reverse-proxy HTTPS origin",
+        ));
+    }
+    if let Some(cidr) = posture.ack_cidr.as_deref().filter(|c| !c.is_empty()) {
+        if !crate::tokens::ip_in_cidr(source_ip, cidr) {
+            return Err(ApiError::denied(
+                "plaintext refused: source address is outside the acknowledgement CIDR",
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Broker {
+    /// Transport runner: stdin/stdout via files (packs never held
+    /// whole in memory), explicit hooks dir + config overrides.
+    #[allow(clippy::too_many_arguments)]
+    fn run_transport(
+        &self,
+        repo: &Path,
+        args: &[&str],
+        hooks_dir: &Path,
+        stdin_file: Option<&Path>,
+        stdout_file: &Path,
+        extra_env: &[(&str, &str)],
+        timeout_secs: u64,
+    ) -> Result<bool, ApiError> {
+        let canon = repo
+            .canonicalize()
+            .map_err(|_| ApiError::validation("repository not found"))?;
+        let root_c = self.root.canonicalize().unwrap_or_else(|_| self.root.clone());
+        if !canon.starts_with(&root_c) {
+            return Err(ApiError::validation("repository not found"));
+        }
+        let mut cmd = Command::new(&self.git);
+        cmd.arg("-c")
+            .arg(format!("core.hooksPath={}", hooks_dir.display()))
+            .arg("-c")
+            .arg("protocol.allow=never")
+            .arg("-c")
+            .arg("transfer.fsckObjects=true")
+            .arg("-c")
+            .arg("receive.fsckObjects=true")
+            .arg("-c")
+            .arg("uploadpack.allowAnySHA1InWant=false")
+            .arg("-c")
+            .arg("uploadpack.allowTipSHA1InWant=false")
+            .arg("-c")
+            .arg("receive.advertisePushOptions=false")
+            .arg("--git-dir")
+            .arg(&canon)
+            .args(args)
+            .arg(&canon)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("HOME", self.scratch_home())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        match stdin_file {
+            Some(f) => {
+                cmd.stdin(Stdio::from(
+                    std::fs::File::open(f).map_err(ApiError::from)?,
+                ));
+            }
+            None => {
+                cmd.stdin(Stdio::null());
+            }
+        }
+        cmd.stdout(Stdio::from(
+            std::fs::File::create(stdout_file).map_err(ApiError::from)?,
+        ))
+        .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|_| unavailable("cannot spawn git"))?;
+        let mut err_pipe = child.stderr.take().unwrap();
+        let err_thread = std::thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            let mut kept = Vec::new();
+            while let Ok(n) = err_pipe.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+                if kept.len() < 65536 {
+                    kept.extend_from_slice(&sink[..n.min(65536 - kept.len())]);
+                }
+            }
+            kept
+        });
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(ApiError::validation("git transport timed out"));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return Err(ApiError::unknown("git transport failed")),
+            }
+        };
+        let _ = err_thread.join();
+        Ok(status.success())
+    }
+
+    /// Trusted hooks dir: outside every repo, regenerated with a
+    /// fixed script that execs this engine binary in hook mode.
+    /// Users can never install/replace hooks (bare repo, push
+    /// cannot write config/hooks).
+    fn trusted_hooks(&self) -> Result<PathBuf, ApiError> {
+        let d = self.root.join("tmp").join("trusted-hooks");
+        std::fs::create_dir_all(&d).map_err(ApiError::from)?;
+        let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+        let hook = d.join("pre-receive");
+        let script = "#!/bin/sh\nexec \"$MOLECULE_GIT_HOOK_ENGINE\" git-pre-receive-hook\n";
+        std::fs::write(&hook, script).map_err(ApiError::from)?;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700))
+            .map_err(ApiError::from)?;
+        Ok(d)
+    }
+}
+
+fn transport_begin(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let slug = s(p, "slug").unwrap_or_default();
+    let service = s(p, "service").unwrap_or_default();
+    if !matches!(service.as_str(), "git-upload-pack" | "git-receive-pack") {
+        return Err(ApiError::validation("unknown git service"));
+    }
+    let source_ip = s(p, "sourceIp").unwrap_or_else(|| "unknown".into());
+    transport_gate_check(
+        e,
+        &source_ip,
+        s(p, "forwardedProto").as_deref(),
+        p.get("proxyTrusted").and_then(|v| v.as_bool()) == Some(true),
+    )?;
+    let required = if service == "git-receive-pack" {
+        PERM_WRITE
+    } else {
+        PERM_READ
+    };
+    // Token first (no repo-existence oracle for unauthenticated
+    // callers), then repo resolution by slug (DB only).
+    let verified = crate::tokens::verify_token(
+        e,
+        &s(p, "token").unwrap_or_default(),
+        s(p, "username").as_deref(),
+        Some(required),
+        Some(&slug),
+        &source_ip,
+        "git",
+    )?;
+    if !valid_slug(&slug) {
+        return Err(ApiError::validation("repository not found"));
+    }
+    let repo = find_repo(e, &slug)
+        .map_err(|_| ApiError::validation("repository not found"))?;
+    if repo.slug != slug || repo.state == "quarantined" {
+        return Err(ApiError::validation("repository not found"));
+    }
+    let receive = service == "git-receive-pack";
+    if receive {
+        if e.is_gated() || e.maintenance_mode.load(Ordering::SeqCst) {
+            return Err(ApiError::maintenance_mode(
+                "git pushes refused during maintenance/update; retry after promotion",
+            ));
+        }
+        check_writable(e, &repo)?;
+        if repo_has_ambiguous(e, &repo.id) {
+            return Err(ApiError::conflict(
+                "repository has an ambiguous push operation; resolve it before pushing",
+            ));
+        }
+    }
+    let b = broker()?;
+    let repo_path = b.repo_path(&repo.id)?;
+    if !repo_path.exists() {
+        return Err(ApiError::validation("repository not found"));
+    }
+    let actor = if verified.owner_permissions.iter().any(|x| x == PERM_ADMIN) {
+        ActorKind::Admin
+    } else {
+        ActorKind::Operator
+    };
+    // Advertisement (info/refs): no session retained.
+    if s(p, "mode").as_deref() == Some("advertise") {
+        let dir = b.root.join("tmp").join("transport").join(crypto::new_uuid());
+        std::fs::create_dir_all(&dir).map_err(ApiError::from)?;
+        let out = dir.join("advertisement");
+        let svc = service.trim_start_matches("git-");
+        let ok = b.run_transport(
+            &repo_path,
+            &[svc, "--stateless-rpc", "--advertise-refs"],
+            &b.empty_hooks(),
+            None,
+            &out,
+            &[],
+            60,
+        )?;
+        let bytes = std::fs::read(&out).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        if !ok {
+            return Err(ApiError::unknown("git advertisement failed"));
+        }
+        return Ok(json!({
+            "advertisementBase64": data_encoding::BASE64.encode(&bytes),
+            "repo": repo.slug,
+        }));
+    }
+    let op_id = crypto::new_uuid();
+    let dir = b.root.join("tmp").join("transport").join(&op_id);
+    std::fs::create_dir_all(&dir).map_err(ApiError::from)?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    {
+        let mut sessions = transport_sessions().lock().unwrap_or_else(|x| x.into_inner());
+        // Reap expired sessions (300 s deadline per operation).
+        let expired: Vec<String> = sessions
+            .iter()
+            .filter(|(_, s)| s.created.elapsed() > Duration::from_secs(PUSH_TIMEOUT_SECS))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired {
+            if let Some(s) = sessions.remove(&k) {
+                let _ = std::fs::remove_dir_all(&s.dir);
+            }
+        }
+        if sessions.len() >= MAX_TRANSPORT_SESSIONS {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(ApiError::conflict(
+                "too many concurrent git transport operations; retry",
+            ));
+        }
+        sessions.insert(
+            op_id.clone(),
+            TransportSession {
+                repo_id: repo.id.clone(),
+                slug: repo.slug.clone(),
+                service: service.clone(),
+                username: verified.owner.clone(),
+                token_id: verified.id.clone(),
+                actor,
+                dir,
+                bytes_written: 0,
+                created: Instant::now(),
+                finished: false,
+            },
+        );
+    }
+    let _ = e.audit(
+        &format!("api-token:{}", verified.id),
+        "git.transport.begin",
+        &repo.slug,
+        "success",
+        &format!("service={service} source={source_ip}"),
+    );
+    Ok(json!({"operationId": op_id, "repo": repo.slug, "service": service}))
+}
+
+fn transport_session(p: &Value) -> Result<(String, PathBuf, String), ApiError> {
+    let op_id = s(p, "operationId").unwrap_or_default();
+    let sessions = transport_sessions().lock().unwrap_or_else(|x| x.into_inner());
+    let sess = sessions
+        .get(&op_id)
+        .ok_or_else(|| ApiError::validation("transport operation not found or expired"))?;
+    Ok((op_id, sess.dir.clone(), sess.service.clone()))
+}
+
+fn transport_write(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let _ = e;
+    let data = data_encoding::BASE64
+        .decode(s(p, "dataBase64").unwrap_or_default().as_bytes())
+        .map_err(|_| ApiError::validation("dataBase64 invalid"))?;
+    if data.len() > CAP_TRANSPORT_FRAME {
+        return Err(ApiError::validation("transport frame exceeds 1 MiB"));
+    }
+    let op_id = s(p, "operationId").unwrap_or_default();
+    let mut sessions = transport_sessions().lock().unwrap_or_else(|x| x.into_inner());
+    let sess = sessions
+        .get_mut(&op_id)
+        .ok_or_else(|| ApiError::validation("transport operation not found or expired"))?;
+    if sess.finished {
+        return Err(ApiError::conflict("transport operation already finished"));
+    }
+    let cap = if sess.service == "git-receive-pack" {
+        CAP_PUSH_BYTES + 1024 * 1024
+    } else {
+        CAP_UPLOAD_REQUEST
+    };
+    if sess.bytes_written + data.len() as i64 > cap {
+        return Err(ApiError::validation(
+            "push exceeds 100 MiB pack cap (rejected-quota)",
+        ));
+    }
+    let input = sess.dir.join("input");
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&input)
+        .map_err(ApiError::from)?;
+    f.write_all(&data).map_err(ApiError::from)?;
+    sess.bytes_written += data.len() as i64;
+    Ok(json!({"bytesWritten": sess.bytes_written}))
+}
+
+fn transport_finish(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let op_id = s(p, "operationId").unwrap_or_default();
+    let (repo_id, slug, service, username, token_id, actor, dir, bytes_written) = {
+        let mut sessions = transport_sessions().lock().unwrap_or_else(|x| x.into_inner());
+        let sess = sessions
+            .get_mut(&op_id)
+            .ok_or_else(|| ApiError::validation("transport operation not found or expired"))?;
+        if sess.finished {
+            return Err(ApiError::conflict("transport operation already finished"));
+        }
+        sess.finished = true;
+        (
+            sess.repo_id.clone(),
+            sess.slug.clone(),
+            sess.service.clone(),
+            sess.username.clone(),
+            sess.token_id.clone(),
+            sess.actor,
+            sess.dir.clone(),
+            sess.bytes_written,
+        )
+    };
+    let repo = find_repo(e, &repo_id)?;
+    let b = broker()?;
+    let repo_path = b.repo_path(&repo.id)?;
+    let input = dir.join("input");
+    if !input.exists() {
+        std::fs::write(&input, b"").map_err(ApiError::from)?;
+    }
+    let output = dir.join("output");
+    let svc = service.trim_start_matches("git-");
+    if service == "git-upload-pack" {
+        let ok = b.run_transport(
+            &repo_path,
+            &[svc, "--stateless-rpc"],
+            &b.empty_hooks(),
+            Some(&input),
+            &output,
+            &[],
+            PUSH_TIMEOUT_SECS,
+        )?;
+        let len = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+        let _ = e.audit(
+            &format!("api-token:{token_id}"),
+            "git.transport.upload",
+            &slug,
+            if ok { "success" } else { "denied" },
+            &format!("bytesIn={bytes_written} bytesOut={len}"),
+        );
+        return Ok(json!({
+            "resultBytes": len,
+            "contentType": "application/x-git-upload-pack-result",
+            "ok": ok,
+        }));
+    }
+    // ---- receive-pack: operation row + quota BEFORE receive ----
+    if e.is_gated() || e.maintenance_mode.load(Ordering::SeqCst) {
+        return Err(ApiError::maintenance_mode(
+            "git pushes refused during maintenance/update; retry after promotion",
+        ));
+    }
+    check_writable(e, &repo)?;
+    let _lock = acquire_lock(&b, &repo.id, &op_id)?;
+    let now = now_str();
+    let deadline = (chrono::Utc::now() + chrono::Duration::seconds(PUSH_TIMEOUT_SECS as i64))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let actor_label = format!("api-token:{token_id} ({username})");
+    e.conn
+        .execute(
+            "INSERT INTO git_push_operations(id,repo_id,actor,transport,state,reserved_bytes,pack_bytes,created_at,updated_at,deadline_at) VALUES (?1,?2,?3,'http','received',?4,?4,?5,?5,?6)",
+            params![op_id, repo.id, actor_label, bytes_written, now, deadline],
+        )
+        .map_err(ApiError::from)?;
+    if let Err(err) = reserve_quota(e, &op_id, &repo, bytes_written) {
+        op_transition(e, &op_id, "rejected", Some("rejected-quota"), Some(&err.message));
+        return Err(err);
+    }
+    op_transition(e, &op_id, "quarantined", None, None);
+    // Object quarantine is git's own receive-pack mechanism
+    // (objects/incoming-* under the repo, migrated only when the
+    // trusted pre-receive hook accepts; setting GIT_QUARANTINE_PATH
+    // externally would forbid ref updates entirely).
+    let policy_path = dir.join("hook-policy.json");
+    let result_path = dir.join("hook-result.json");
+    let rules: Vec<Value> = protections(e, &repo.id)
+        .iter()
+        .map(|r| {
+            json!({"pattern": r.pattern, "allowDirectPush": r.allow_direct_push,
+                   "allowForce": r.allow_force, "allowDelete": r.allow_delete})
+        })
+        .collect();
+    let policy = json!({
+        "repoPath": repo_path.to_string_lossy(),
+        "gitBinary": b.git.to_string_lossy(),
+        "actorKind": match actor { ActorKind::Admin => "admin", _ => "operator" },
+        "protections": rules,
+        "resultPath": result_path.to_string_lossy(),
+    });
+    std::fs::write(&policy_path, policy.to_string()).map_err(ApiError::from)?;
+    let engine_bin = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let policy_s = policy_path.to_string_lossy().to_string();
+    let hooks = b.trusted_hooks()?;
+    let run_result = b.run_transport(
+        &repo_path,
+        &[svc, "--stateless-rpc"],
+        &hooks,
+        Some(&input),
+        &output,
+        &[
+            ("MOLECULE_GIT_HOOK_ENGINE", &engine_bin),
+            ("MOLECULE_GIT_HOOK_POLICY", &policy_s),
+        ],
+        PUSH_TIMEOUT_SECS,
+    );
+    let hook_result: Value = std::fs::read_to_string(&result_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| json!({"verdict": "unknown", "updates": []}));
+    let updates = hook_result["updates"].as_array().cloned().unwrap_or_default();
+    // Record ref updates + verify actual refs (partial multi-ref
+    // application is surfaced, never hidden).
+    let mut applied = 0usize;
+    for u in &updates {
+        let ref_name = u["ref"].as_str().unwrap_or_default();
+        let old = u["old"].as_str().unwrap_or(ZERO_SHA);
+        let new = u["new"].as_str().unwrap_or(ZERO_SHA);
+        let actual = b
+            .try_text(&repo_path, &["rev-parse", "--verify", &format!("{ref_name}^{{commit}}")])
+            .unwrap_or_else(|| ZERO_SHA.to_string());
+        // Tag refs point at tag objects; compare raw ref value too.
+        let raw = b
+            .try_text(&repo_path, &["rev-parse", "--verify", ref_name])
+            .unwrap_or_else(|| ZERO_SHA.to_string());
+        let is_applied = actual == new || raw == new || (new == ZERO_SHA && raw == ZERO_SHA);
+        if is_applied {
+            applied += 1;
+        }
+        let _ = e.conn.execute(
+            "INSERT OR REPLACE INTO git_push_ref_updates(operation_id,ref_name,old_sha,new_sha,forced,applied) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![op_id, ref_name, old, new,
+                    u["forced"].as_bool().unwrap_or(false) as i64, is_applied as i64],
+        );
+    }
+    let verdict = hook_result["verdict"].as_str().unwrap_or("unknown");
+    let reason = hook_result["reason"].as_str().unwrap_or("").to_string();
+    let len = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+    let ctx = SessionCtx {
+        id: format!("api-token:{token_id}"),
+        username: username.clone(),
+        roles: vec![],
+        permissions: vec![PERM_WRITE.to_string()],
+        mfa_verified: false,
+    };
+    match run_result {
+        Ok(_) if verdict == "accept" && applied == updates.len() && !updates.is_empty() => {
+            op_transition(e, &op_id, "validated", None, None);
+            op_transition(e, &op_id, "refs_moved", None, None);
+            refresh_refs_cache(e, &b, &repo);
+            let size = dir_size(&repo_path);
+            let _ = e.conn.execute(
+                "UPDATE git_repos SET size_bytes=?1,updated_at=?2 WHERE id=?3",
+                params![size, now_str(), repo.id],
+            );
+            op_transition(e, &op_id, "audited", Some("accepted"), None);
+            let _ = e.audit(
+                &format!("api-token:{token_id}"),
+                "git.transport.push",
+                &slug,
+                "success",
+                &format!("op {op_id} refs={} packBytes={bytes_written}", updates.len()),
+            );
+            emit(e, &ctx, "git.push.completed", &repo, json!({
+                "operationId": op_id, "transport": "http",
+                "refs": updates.iter().map(|u| u["ref"].clone()).collect::<Vec<_>>(),
+            }));
+            release_reservation(e, &op_id);
+            op_transition(e, &op_id, "completed", Some("accepted"), None);
+        }
+        Ok(_) if verdict == "reject" => {
+            let result = if reason.contains("secret") {
+                "rejected-secret"
+            } else if reason.contains("protected") {
+                "rejected-protected"
+            } else {
+                "rejected-policy"
+            };
+            op_transition(e, &op_id, "rejected", Some(result), Some(&reason));
+            let _ = e.audit(
+                &format!("api-token:{token_id}"),
+                "git.transport.push",
+                &slug,
+                "denied",
+                &format!("op {op_id} {result}: {reason}"),
+            );
+            emit(e, &ctx, "git.push.rejected", &repo, json!({
+                "operationId": op_id, "result": result, "transport": "http",
+            }));
+            release_reservation(e, &op_id);
+        }
+        Ok(_) if updates.is_empty() => {
+            // No ref updates (e.g. everything up-to-date): accepted
+            // no-op, still recorded honestly.
+            op_transition(e, &op_id, "completed", Some("accepted"), Some("no ref updates"));
+            release_reservation(e, &op_id);
+        }
+        _ => {
+            op_transition(
+                e,
+                &op_id,
+                "ambiguous",
+                None,
+                Some(&format!("receive outcome unproven: verdict={verdict} applied={applied}/{}", updates.len())),
+            );
+            emit(e, &ctx, "git.push.ambiguous", &repo, json!({"operationId": op_id}));
+            // Reservation held until reconcile (deadline reaps).
+        }
+    }
+    Ok(json!({
+        "resultBytes": len,
+        "contentType": "application/x-git-receive-pack-result",
+        "ok": verdict == "accept",
+        "verdict": verdict,
+        "reason": reason,
+    }))
+}
+
+fn transport_read(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let _ = e;
+    let (_, dir, _) = transport_session(p)?;
+    let offset = p.get("offset").and_then(|v| v.as_i64()).unwrap_or(0).max(0) as u64;
+    let max = p
+        .get("maxBytes")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(CAP_TRANSPORT_FRAME as i64)
+        .clamp(1, CAP_TRANSPORT_FRAME as i64) as usize;
+    let output = dir.join("output");
+    let total = std::fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
+    let mut buf = vec![0u8; max];
+    let n = if offset < total {
+        use std::io::{Read as _, Seek, SeekFrom};
+        let mut f = std::fs::File::open(&output).map_err(ApiError::from)?;
+        f.seek(SeekFrom::Start(offset)).map_err(ApiError::from)?;
+        f.read(&mut buf).map_err(ApiError::from)?
+    } else {
+        0
+    };
+    buf.truncate(n);
+    let next = offset + n as u64;
+    Ok(json!({
+        "dataBase64": data_encoding::BASE64.encode(&buf),
+        "nextOffset": next,
+        "eof": next >= total,
+        "totalBytes": total,
+    }))
+}
+
+fn transport_abort(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let _ = e;
+    let op_id = s(p, "operationId").unwrap_or_default();
+    let mut sessions = transport_sessions().lock().unwrap_or_else(|x| x.into_inner());
+    if let Some(sess) = sessions.remove(&op_id) {
+        let _ = std::fs::remove_dir_all(&sess.dir);
+    }
+    Ok(json!({"aborted": true}))
+}
+
+/// Trusted pre-receive hook (engine binary in hook mode, spawned
+/// by git receive-pack via the broker's trusted hooks dir).
+/// Policy: ref namespace, protection, force/delete, caps,
+/// .gitmodules/LFS rejection, secret-scan of new text blobs and
+/// commit messages — all in quarantine, before refs move.
+/// Returns process exit code; verdict JSON written to resultPath.
+pub fn pre_receive_hook() -> i32 {
+    let policy_path = std::env::var("MOLECULE_GIT_HOOK_POLICY").unwrap_or_default();
+    let policy: Value = std::fs::read_to_string(&policy_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null);
+    let result_path = policy["resultPath"].as_str().unwrap_or_default().to_string();
+    let mut updates: Vec<Value> = Vec::new();
+    let mut reject: Option<String> = None;
+    let stdin = std::io::read_to_string(std::io::stdin()).unwrap_or_default();
+    let repo_path = policy["repoPath"].as_str().unwrap_or_default();
+    let git = policy["gitBinary"].as_str().unwrap_or("git");
+    let actor = if policy["actorKind"].as_str() == Some("admin") {
+        ActorKind::Admin
+    } else {
+        ActorKind::Operator
+    };
+    let rules: Vec<Protection> = policy["protections"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|r| Protection {
+            pattern: r["pattern"].as_str().unwrap_or_default().to_string(),
+            allow_direct_push: r["allowDirectPush"].as_str().unwrap_or("none").to_string(),
+            allow_force: r["allowForce"].as_bool().unwrap_or(false),
+            allow_delete: r["allowDelete"].as_bool().unwrap_or(false),
+        })
+        .collect();
+    let git_out = |args: &[&str]| -> Option<String> {
+        let out = Command::new(git)
+            .arg("--git-dir")
+            .arg(repo_path)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .ok()?;
+        if out.status.success() {
+            Some(String::from_utf8_lossy(&out.stdout).to_string())
+        } else {
+            None
+        }
+    };
+    for line in stdin.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() != 3 {
+            reject = Some("malformed ref update".into());
+            break;
+        }
+        let (old, new, ref_name) = (parts[0], parts[1], parts[2]);
+        let deleted = new == ZERO_SHA;
+        let mut forced = false;
+        if old != ZERO_SHA && !deleted {
+            forced = git_out(&["merge-base", "--is-ancestor", old, new]).is_none();
+        }
+        updates.push(json!({"ref": ref_name, "old": old, "new": new, "forced": forced}));
+        if !(ref_name.starts_with("refs/heads/") || ref_name.starts_with("refs/tags/"))
+            || !valid_ref_name(ref_name)
+        {
+            reject = Some(format!("ref '{ref_name}' is not pushable (branches/tags only)"));
+            break;
+        }
+        if let Some(branch) = ref_name.strip_prefix("refs/heads/") {
+            if let Err(reason) = check_protection(&rules, branch, actor, forced, deleted) {
+                reject = Some(reason);
+                break;
+            }
+        } else if (forced || deleted) && actor != ActorKind::Admin {
+            reject = Some(format!("tag '{ref_name}' cannot be moved/deleted by Operator"));
+            break;
+        }
+        if deleted {
+            continue;
+        }
+        // New commits: message secret scan.
+        let range = if old != ZERO_SHA {
+            format!("{old}..{new}")
+        } else {
+            new.to_string()
+        };
+        let mut log_args = vec!["log", "--format=%B%x00", &range];
+        if old == ZERO_SHA {
+            log_args.push("--not");
+            log_args.push("--all");
+        }
+        if let Some(messages) = git_out(&log_args) {
+            if crate::secret_scan::scan_text(&messages).is_err() {
+                reject = Some("secret scan rejected push: suspected secret in commit message (rejected-secret)".into());
+                break;
+            }
+        }
+        // New blobs: caps, .gitmodules, LFS, secret scan.
+        let mut list_args = vec!["rev-list", "--objects", &range];
+        if old == ZERO_SHA {
+            list_args.push("--not");
+            list_args.push("--all");
+        }
+        let objects = git_out(&list_args).unwrap_or_default();
+        let mut blob_count = 0usize;
+        for obj_line in objects.lines() {
+            let mut it = obj_line.splitn(2, ' ');
+            let sha = it.next().unwrap_or_default();
+            let path = it.next().unwrap_or_default();
+            if sha.len() != 40 {
+                continue;
+            }
+            let kind = git_out(&["cat-file", "-t", sha]).unwrap_or_default();
+            if kind.trim() != "blob" {
+                continue;
+            }
+            blob_count += 1;
+            if blob_count > CAP_FILES_PER_PUSH {
+                reject = Some("push exceeds file-count cap (rejected-size)".into());
+                break;
+            }
+            if path == ".gitmodules" || path.ends_with("/.gitmodules") {
+                reject = Some("submodules are rejected (.gitmodules)".into());
+                break;
+            }
+            let size: usize = git_out(&["cat-file", "-s", sha])
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            if size > CAP_BLOB_BYTES {
+                reject = Some(format!("blob {path} exceeds 25 MiB cap (rejected-size)"));
+                break;
+            }
+            if size > 0 && size <= CAP_BLOB_BYTES {
+                if let Some(content) = git_out(&["cat-file", "blob", sha]) {
+                    if is_lfs_pointer(content.as_bytes()) {
+                        reject = Some(format!("LFS pointers are rejected: {path}"));
+                        break;
+                    }
+                    if !content.as_bytes().contains(&0)
+                        && crate::secret_scan::value_looks_secret(&content)
+                    {
+                        reject = Some(format!(
+                            "secret scan rejected push: suspected secret in {path} (rejected-secret)"
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        if reject.is_some() {
+            break;
+        }
+    }
+    let verdict = if reject.is_some() { "reject" } else { "accept" };
+    let result = json!({
+        "verdict": verdict,
+        "reason": reject.clone().unwrap_or_default(),
+        "updates": updates,
+    });
+    if !result_path.is_empty() {
+        let _ = std::fs::write(&result_path, result.to_string());
+    }
+    if let Some(reason) = reject {
+        eprintln!("Molecule: push rejected: {reason}");
+        1
+    } else {
+        0
     }
 }

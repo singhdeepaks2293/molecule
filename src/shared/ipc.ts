@@ -1082,6 +1082,8 @@ export type MoleculeMethod =
   | "api.token.releaseQuarantine"
   | "api.token.policy.get"
   | "api.token.policy.set"
+  | "api.posture.get"
+  | "api.posture.set"
   | "workflow.definition.list"
   | "workflow.definition.get"
   | "workflow.definition.enable"
@@ -1656,6 +1658,12 @@ export interface MoleculeApi {
   releaseApiTokenQuarantine(req: any): Promise<ApiResult<any>>;
   getApiTokenPolicy(req: any): Promise<ApiResult<any>>;
   setApiTokenPolicy(req: any): Promise<ApiResult<any>>;
+  // #34 T2 transport posture: { posture: { git: {enabled,
+  // ackExpiresAt, ackCidr, ackBy}, api: {...} }, isApiAdmin,
+  // httpFlagSet }. Set: { surface: "git", enabled?,
+  // ackPlaintextDays? (<=30), ackCidr?, revokeAck? } — api:admin.
+  getApiPosture(req: any): Promise<ApiResult<any>>;
+  setApiPosture(req: any): Promise<ApiResult<any>>;
   getQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: { sessionId: string } & QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { sessionId: string; id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;

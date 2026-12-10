@@ -13,11 +13,11 @@ import { HelpSecondary, HelpWorkspace } from "./HelpWorkspace";
 /**
  * Help & Shortcuts and Profile & API Tokens.
  *
- * Profile shows only what the session actually holds. API tokens are
- * an honest placeholder: the public API (issue #34) does not exist
- * yet, so there is nothing to mint, list or revoke here — the page
- * says so instead of faking a token manager. Secrets that exist
- * today live in Vault / Secret References.
+ * Profile shows only what the session actually holds. API tokens
+ * exist (#34): they are managed in Settings > API Tokens, are
+ * scoped to a subset of the owner's role, and authenticate Git
+ * smart HTTP when that surface is enabled. The REST API
+ * (/api/v1, T3) does not exist yet — the page says so plainly.
  */
 
 export function HelpPage() {
@@ -203,25 +203,35 @@ export function ProfilePage({ session }: { session: Session }) {
           </p>
         </Card>
         <Card title="API tokens">
-          <Badge tone="warning">Not available yet</Badge>
+          <Badge tone="ok">Available</Badge>
           <p>
-            There is no public API token to create, list or revoke in this build. The public
-            API is planned work (issue #34); until it ships, programmatic access goes through
-            the signed-in session only, and this page will not pretend otherwise.
+            API tokens are managed in Settings &gt; API Tokens. A token is a
+            scoped credential — a subset of your own role's permissions,
+            with a mandatory expiry — shown once at creation and stored
+            only as a hash. Tokens authenticate Git smart HTTP (clone /
+            fetch / push, username + token as password) when an
+            administrator has enabled that surface. The REST API
+            (<code>/api/v1</code>) is not available yet (issue #34 T3).
           </p>
           <div className="studio-row-actions">
+            <Button variant="ghost" onClick={() => navigate("/app/settings?tab=api-tokens")}>
+              API Tokens in Settings
+            </Button>
             <Button variant="ghost" onClick={() => navigate("/app/vault")}>Vault</Button>
             <Button variant="ghost" onClick={() => navigate("/app/secrets")}>Secret References</Button>
           </div>
         </Card>
       </div>
-      <ProfileSecondary title="What API tokens will and will not do">
+      <ProfileSecondary title="What API tokens do and do not do">
         <p>
-          When the public API ships, a token will be a scoped credential
-          for that API only — never a copy of your password, session or
-          MFA secret, and never a way around the permissions above.
-          Until then there is no token list to show: an empty list here
-          would be a lie, because the feature itself does not exist yet.
+          A token is never a copy of your password, session or MFA
+          secret, and never a way around the permissions above: its
+          scopes cannot exceed your role, git:admin is never
+          token-grantable, and revoking a token stops it immediately.
+          Over plain HTTP on a LAN a token can be sniffed by anyone on
+          the segment, which is why Git transport over non-loopback
+          HTTP needs an administrator's time-boxed plaintext
+          acknowledgement — prefer loopback or an HTTPS origin.
         </p>
       </ProfileSecondary>
       <ProfileSecondary title="Where secrets live today">

@@ -1,4 +1,4 @@
-# Git module schema & contract (issue #78, plan v2, schema v36, catalogue v8)
+# Git module schema & contract (issue #78, plan v2, schema v36+v38, catalogue v8)
 
 Lightweight, Molecule-owned bare repositories for the artefacts Molecule
 already produces and consumes — workflow definitions, Scripts, templates,
@@ -10,9 +10,10 @@ Slice status (plan v2 §13): **S1 core** = migration v36, engine-side git
 broker, repo CRUD/read RPCs, hardened init, trusted-hook/quarantine
 policy for consumer commits, push-operation machine + reconcile, GUI
 browse, catalogue v8 `git.read`, domain events, search-names-only, these
-docs — with smart-HTTP transport **OFF**
-(`MOLECULE_GIT_HTTP_ENABLED=0`, the default). **S2** = #34-aligned token
-contract + smart HTTP (reviewer re-check before default-on). **S3** =
+docs. **S2 (live, default OFF)** = #34 tokens + smart HTTP: DB posture
+disabled by default, Admin enable + separate plaintext ack (≤30 d,
+optional CIDR) in Settings > API Tokens; `MOLECULE_GIT_HTTP_ENABLED=0`
+is a master kill-switch. **S3** =
 consumer export/pins/import-draft + config-backup repo. **S4** =
 bundle/manifest backup-restore, gc tick, quarantine purge, live E2E.
 Anything below marked S2/S3/S4 is contract, not yet live behaviour; the
@@ -195,9 +196,10 @@ normalises camelCase (documented here) and snake_case aliases.
                     "oldSha": "abc…", "newSha": "def…",
                     "forced": false, "applied": true } ] }
 
-// CloneInfo (S1)
-{ "transportEnabled": false, "cloneUrl": null,
-  "instructions": "HTTP transport not enabled …" }
+// CloneInfo (S2)
+{ "transportEnabled": true, "cloneUrl": "/git/<slug>",
+  "username": "op1", "posture": {"enabled": true, "ackLive": false},
+  "message": "…", "instructions": "…" }
 ```
 
 ## Protection (§7.4)
@@ -254,13 +256,22 @@ normalises camelCase (documented here) and snake_case aliases.
   ambiguous banner and operations; there is no resolve RPC in the §5
   surface yet.
 
-## Smart HTTP + token contract (S2, §6)
+## Smart HTTP + token contract (S2 live, §6)
 
-Ordering is a hard gate: S1 ships transport-off; the token contract is
-implemented and tested next (either #34 public-API tokens, or a
-git-token implementation that **is** the #34 contract — same table,
-hashing, scoping, revocation; no parallel system); only then does S2
-enable smart HTTP. No session-cookie push, no anonymous access, ever.
+Ordering was a hard gate: S1 transport-off, then the #34 token
+contract (same table, hashing, scoping, revocation; no parallel
+system), then S2 smart HTTP. No session-cookie push, no anonymous
+access, ever. Web tier streams pack bytes as ≤1 MiB base64 frames
+over a dedicated git Unix socket (`git.transport.begin/write/
+finish/read/abort`, channel-allowlisted in the engine; browser RPC
+cannot reach it); broker re-validates posture/token/repo/quota and
+runs `upload-pack`/`receive-pack --stateless-rpc` with git object
+quarantine + trusted pre-receive hook (engine binary in hook mode,
+outside every repo): protection, force/delete, caps, `.gitmodules`/
+LFS rejection, secret-scan of new text blobs + commit messages,
+all before refs move. Push operation row + quota reservation are
+recorded before receive; partial multi-ref application and
+ambiguous outcomes are surfaced via push operations + reconcile.
 
 - HTTP Basic: username = Molecule username, password = personal access
   token. Token shown once, hashed at rest, prefix-identifiable,
@@ -334,7 +345,7 @@ confirmation), detail tabs — Files (tree/file), Commits (+ commit
 detail/diff), Diff (compare refs, per-file collapse, counts, truncation
 banner, binary named not rendered), Refs, Push operations, Protection
 (Admin editor; Operator-main rule stated plainly) + repository settings,
-Clone (honest "HTTP transport not enabled" in S1). Empty repo = "no
+Clone (live URL + token instructions when enabled; honest disabled message otherwise). Empty repo = "no
 commits yet"; archived = read-only banner; ambiguous operation =
 needs-operator banner; module unavailable = banner, no fake list. No
 raw JSON, no raw engine errors.

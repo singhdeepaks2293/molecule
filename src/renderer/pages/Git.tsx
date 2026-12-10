@@ -16,9 +16,10 @@ import { navigate } from "../lib/router";
 import { useToast } from "../lib/toast";
 
 /**
- * #78 Git module GUI (S1, plan v2 §11): repo list + detail browse
- * over the §5 RPC surface. Smart-HTTP transport ships OFF in S1, so
- * the clone panel says so plainly instead of showing a dead URL.
+ * #78 Git module GUI (plan v2 §11): repo list + detail browse
+ * over the §5 RPC surface. The clone panel reflects the engine's
+ * #34 T2 transport posture: a live clone URL only when smart HTTP
+ * is enabled, otherwise the engine's own reason — never a dead URL.
  * Honest states throughout: unavailable / empty / archived /
  * ambiguous / truncated / binary are named, never faked, and raw
  * engine errors are never rendered (stable category copy only).
@@ -1310,27 +1311,55 @@ function ProtectionTab({ slug, repo, canAdmin, onRepoChanged }: {
   );
 }
 
-/* ---------- Clone panel (honest S1 transport state) ---------- */
+/* ---------- Clone panel (#34 T2 transport posture) ---------- */
 
 function CloneTab({ slug }: { slug: string }) {
   const info = useTabLoad(
     () => rpc(() => getApi().getGitCloneInfo({ slug })), [slug]);
   const toast = useToast();
   const d: AnyObj | null = info.data ? ((info.data.cloneInfo ?? info.data) as AnyObj) : null;
-  const enabled = d
-    ? (bool(d, "transportEnabled", "transport_enabled", "httpEnabled", "http_enabled", "enabled") ?? false)
-    : false;
-  const url = d ? str(d, "cloneUrl", "clone_url", "url", "httpUrl", "http_url") : null;
-  const instructions = d ? str(d, "instructions", "tokenInstructions", "token_instructions") : null;
+  const enabled = d ? (bool(d, "transportEnabled") ?? false) : false;
+  const clonePath = d ? str(d, "cloneUrl") : null;
+  // cloneUrl is a path (/git/<slug>); the absolute URL is this
+  // origin + that path, so it is correct behind a reverse proxy.
+  const url = clonePath
+    ? (/^https?:\/\//i.test(clonePath)
+        ? clonePath
+        : /^https?:\/\//i.test(window.location.origin)
+          ? `${window.location.origin}${clonePath.startsWith("/") ? "" : "/"}${clonePath}`
+          : clonePath)
+    : null;
+  const posture: AnyObj | null =
+    d && d.posture && typeof d.posture === "object" ? (d.posture as AnyObj) : null;
+  const ackExpiresAt = posture ? str(posture, "ackExpiresAt") : null;
+  const ackLive = ackExpiresAt !== null && Date.parse(ackExpiresAt) > Date.now();
+  const ackCidr = posture ? str(posture, "ackCidr") : null;
+  const message = d ? str(d, "message") : null;
+  const instructions = d ? str(d, "instructions") : null;
+  const username = d ? str(d, "username") : null;
 
-  const copy = async (text: string) => {
+  const copy = async (text: string, what: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      toast.success("Clone command copied");
+      toast.success(`${what} copied`);
     } catch {
       toast.error("Copy failed; select the text and copy it manually.");
     }
   };
+
+  const ackWarning = ackLive ? (
+    <div role="alert" style={bannerStyle("warning")}>
+      <strong>Plaintext HTTP is acknowledged</strong> until{" "}
+      {fmtWhen(ackExpiresAt)}
+      {ackCidr ? (
+        <> for source CIDR <span className="mono">{ackCidr}</span></>
+      ) : (
+        <> for any source address</>
+      )}
+      . A token sent over plain HTTP in this window can be sniffed by
+      anyone on the segment — prefer loopback or an HTTPS origin.
+    </div>
+  ) : null;
 
   return (
     <Card title="Clone">
@@ -1344,30 +1373,45 @@ function CloneTab({ slug }: { slug: string }) {
         )
         : info.error ? <TabError error={info.error} what="Clone information" onRetry={() => void info.reload()} />
         : !enabled ? (
-          <div role="status" style={bannerStyle("warning")}>
-            <strong>HTTP transport not enabled.</strong> S1 ships the core
-            with <span className="mono">MOLECULE_GIT_HTTP_ENABLED=0</span>:
-            browse here, and content arrives via consumer commits. Clone /
-            fetch / push over smart HTTP arrive in S2, after the
-            #34-aligned personal-access-token contract is implemented and
-            reviewed — there is no session-cookie push and no anonymous
-            access, ever. {instructions ?? ""}
-          </div>
+          <>
+            <div role="status" style={bannerStyle("warning")}>
+              <strong>Git HTTP transport is disabled.</strong>{" "}
+              {message ??
+                "Clone / fetch / push over smart HTTP are not available until an administrator enables the git surface in Settings > API Tokens."}
+            </div>
+            {ackWarning}
+            {instructions ? <p>{instructions}</p> : null}
+            <p>There is no session-cookie push and no anonymous access,
+              ever. Browsing here and consumer commits are unaffected.</p>
+          </>
         ) : (
           <>
+            {ackWarning}
             {url ? (
               <>
-                <p>Clone with your Molecule username and a personal access
-                  token as the password (token scopes are a subset of your
-                  role; git:admin is never token-grantable):</p>
+                <p>Clone over Git smart HTTP. When git asks for credentials,
+                  use {username ? (
+                    <>username <span className="mono">{username}</span></>
+                  ) : (
+                    "your Molecule username"
+                  )}{" "}
+                  and an API token as the password — create one in
+                  Settings &gt; API Tokens with the git scopes you need
+                  (token scopes are a subset of your role; git:admin is
+                  never token-grantable):</p>
                 <pre style={preStyle} tabIndex={0}>{`git clone ${url}`}</pre>
-                <Button onClick={() => void copy(`git clone ${url}`)}>
-                  Copy clone command</Button>
+                <div style={rowStyle}>
+                  <Button onClick={() => void copy(`git clone ${url}`, "Clone command")}>
+                    Copy clone command</Button>
+                  <Button onClick={() => void copy(url, "Clone URL")}>
+                    Copy URL</Button>
+                </div>
               </>
             ) : (
               <EmptyState title="No clone URL reported"
                 description="Transport reports enabled but the engine returned no URL, so none is shown." />
             )}
+            {message ? <p>{message}</p> : null}
             {instructions ? <p>{instructions}</p> : null}
             <p>Push feature branches with git:write; the protected default
               branch refuses direct Operator pushes. Secrets, submodules,
