@@ -13,10 +13,11 @@ browse, catalogue v8 `git.read`, domain events, search-names-only, these
 docs. **S2 (live, default OFF)** = #34 tokens + smart HTTP: DB posture
 disabled by default, Admin enable + separate plaintext ack (≤30 d,
 optional CIDR) in Settings > API Tokens; `MOLECULE_GIT_HTTP_ENABLED=0`
-is a master kill-switch. **S3** =
-consumer export/pins/import-draft + config-backup repo. **S4** =
+is a master kill-switch. **S3 consumers** =
+export/pins/import-draft for Scripts, checks, and workflows (below);
+config-backup repo remains future work. **S4** =
 bundle/manifest backup-restore, gc tick, quarantine purge, live E2E.
-Anything below marked S2/S3/S4 is contract, not yet live behaviour; the
+Anything below marked S4 is contract, not yet live behaviour; the
 GUI says so plainly instead of faking it.
 
 ## Storage layout (§3)
@@ -143,6 +144,12 @@ normalises camelCase (documented here) and snake_case aliases.
 | `git.protection.set` | git:admin | `{slug, pattern, allowDirectPush, allowForce, allowDelete}` | upserted rule |
 | `git.push_operations.list` | git:read | `{slug, cursor?, limit?}` | `{items: PushOperation[], nextCursor}` incl. ref updates + result |
 | `git.clone_info` | git:read | `{slug}` | `{transportEnabled, cloneUrl?, instructions?}` — honest disabled state in S1 |
+| `git.consumer.commit` | git:write/admin | `{slug, branch, message, files[], consumerKind?, consumerId?, sourceVersion?}` | system-style consumer commit under protection/secret/quota policy; pin upserted when consumer fields present |
+| `git.consumer.export` | git:write/admin | `{consumerKind: script\|check\|workflow, consumerId, repo, version?}` | `{consumerKind, consumerId, repo, version, sourceVersion, pinnedCommit, operationId, state: mirrored, paths[]}` — see Consumers |
+| `git.consumer.import_draft` | git:write/admin | `{consumerKind, consumerId?, name?, repo, path, commitSha}` | draft version only `{consumerKind, consumerId, slug, version, draft: true, published: false, repo, commitSha, path}` |
+| `git.consumer.pins` | git:read | `{consumerKind?, repo?}` | `{available, items: Pin[], total}` with computed state — see Consumers |
+| `git.backup.create` / `git.backup.list` | git:admin | `{slug?}` | bundle + manifest + journal (S4 foundation) |
+| `git.reconcile` | git:admin | `{}` | push-operation reconcile outcomes |
 
 ### JSON contracts
 
@@ -305,16 +312,99 @@ ambiguous outcomes are surfaced via push operations + reconcile.
 
 ## Consumers — no competing truth (S3, §8)
 
-DB is truth for published workflow/Script/template/check versions and
-run pinning. Git export is a mirror/history; git import creates a
-**draft**, never auto-publishes. Every export records a
-`git_consumer_pins` row (pinned commit sha); GUI shows pin + state:
-`mirrored`, `diverged` (repo moved beyond pin; DB unchanged, explicit
-re-export or import-draft), `degraded` (export failed/rejected, e.g.
-secret scan). Reads from git in published runs are **pinned at a
-commit**, never a floating branch. Config backups are redacted before
-commit; imperfect redaction = rejected commit + degraded state, never
-warn-and-store. Consumer failure never blocks the originating publish.
+DB is truth for published workflow/Script/check versions and run
+pinning. Git export is a mirror/history; git import creates a
+**draft**, never auto-publishes and never overwrites a published
+version. Reads from git are **pinned at a commit**, never a floating
+branch. Consumer failure never blocks the originating publish:
+export is an explicit action, not hooked into publish.
+
+### Export (`git.consumer.export`, git:write/admin)
+
+`{consumerKind: script|check|workflow, consumerId, repo, version?}`
+(`consumerId` accepts id or slug for Scripts/checks; `repo` accepts
+slug or id). Default version is the latest **published** Script/check
+version (no published version = honest error; pass an explicit
+`version` to export a named draft/older version) and the latest
+workflow version (workflows have no draft/published lifecycle). The
+definition is serialised to the repo default branch via the system
+consumer commit — secret-scan reject, size caps, and protection
+policy still apply with no consumer exemption — at:
+
+- Script: `scripts/<consumer-id>/source.py` +
+  `scripts/<consumer-id>/meta.json` (`format:
+  molecule-git-consumer/1`, slug/name/description/version, input/output
+  schemas, inventory reads, output kind, timeout, source sha256,
+  publishedAt).
+- Check: `checks/<consumer-id>/spec.json` (same envelope + `intent`,
+  `publishedAt`, and the validated `spec`).
+- Workflow: `workflows/<consumer-id>/definition.json` (envelope +
+  name, enabled, schemaVersion, trigger, steps, createdBy/At).
+
+`<consumer-id>` is the canonical definition id (path-safe ids only).
+On success the `git_consumer_pins` row is upserted `mirrored` with
+`pinned_commit` = the export commit and `source_version` = the
+exported version; the caller is audited (`git.consumer.export`) in
+addition to the system consumer-commit audit. On failure the honest
+error is returned and an existing pin is marked `degraded` (previous
+pinned commit kept); a failed first export invents no pin, except a
+secret-scan rejection, which records the degraded pin as evidence.
+
+### Pins (`git.consumer.pins`, git:read)
+
+`{consumerKind?, repo?}` → `{available, items, total}`; each pin is
+`{consumerKind, consumerId, repoId, repo, defaultBranch,
+pinnedCommit, sourceVersion, state, storedState, headSha, headKnown,
+updatedAt}`. State is computed against the repo default-branch head:
+stored `degraded` wins; otherwise `diverged` when head ≠ pinned
+commit (a human pushed beyond the pin — DB version unchanged,
+re-export or import-draft are explicit actions), `mirrored` when
+head = pin. When the head cannot be read (broker unavailable / empty
+repo) the stored state is reported with `headKnown: false` and
+`headSha: null` — never faked. `git.repo.get`/`list` also embed
+`consumerPins` per repo with the same computed state. Divergence is
+computed on read; it is not persisted over the stored state.
+
+### Import draft (`git.consumer.import_draft`, git:write/admin)
+
+`{consumerKind, consumerId?, name?, slug?, repo, path, commitSha}`.
+`commitSha` must be a **pinned full 40-hex commit**; branch names and
+short shas are refused. The file is read through the broker at that
+commit (binary / >1 MiB refused) and validated with the existing
+definition validation (Script version validation: source size, schema
+subset, inventory-read allowlist, output kind, timeout, plus
+secret-scan reject; check `validate_spec`). It then mints a **new
+draft version** (even if a draft already exists — nothing is
+overwritten), sets lifecycle `draft`, and returns `{draft: true,
+published: false, version, …}`. Importing into an existing definition
+requires its owner, the kind's admin permission, or `git:admin`.
+With `consumerId` absent, `name` is required and a new draft
+definition is created (slug from `slug`, else derived from the name;
+exported meta supplies schemas/intent/description defaults). Script
+import takes `scripts/<id>/source.py` (sibling `meta.json` at the same
+pinned commit supplies the meta when present) or the `meta.json`
+itself beside `source.py`; check import takes `checks/<id>/spec.json`
+(envelope or bare spec). **Workflow import is honestly unsupported**:
+workflow definitions have no draft lifecycle, so a new version would
+supersede the latest and change what runs; the RPC refuses after the
+pinned read and creates no version. Workflow export is supported.
+
+### Runs use pinned
+
+Script/check run records already pin the exact version. When a git
+pin exists for that consumer **and that version**
+(`source_version` match), the publish and run responses additionally
+carry `pinnedCommit` + `gitPin {consumerKind, consumerId, repoId,
+repo, pinnedCommit, sourceVersion, state, updatedAt}`, and the
+publish/run audit detail includes the pinned commit (12-char prefix;
+the full 40-hex would trip the audit secret scan). A pin for another
+version is never claimed for a run. Public-API run-start responses
+inherit this from the same run path. No pin = no field; publishing
+and running never depend on git availability.
+
+Config backups (redacted before commit, secret-scan reject,
+degraded on imperfect redaction) remain future S3/S4 work; no
+config-backup repo is created by this slice.
 
 ## Catalogue v8, events, search (§9)
 
@@ -355,7 +445,11 @@ confirmation), detail tabs — Files (tree/file), Commits (+ commit
 detail/diff), Diff (compare refs, per-file collapse, counts, truncation
 banner, binary named not rendered), Refs, Push operations, Protection
 (Admin editor; Operator-main rule stated plainly) + repository settings,
-Clone (live URL + token instructions when enabled; honest disabled message otherwise). Empty repo = "no
+Consumers (pin list with mirrored/diverged/degraded badges, export form
+kind/id/repo/version, import-draft form kind/id/name/repo/path/pinned
+SHA with branch names refused client- and server-side; forms need
+git:write/admin, pins need git:read), Clone (live URL + token
+instructions when enabled; honest disabled message otherwise). Empty repo = "no
 commits yet"; archived = read-only banner; ambiguous operation =
 needs-operator banner; module unavailable = banner, no fake list. No
 raw JSON, no raw engine errors.

@@ -100,19 +100,19 @@ fn definition_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
 }
 const DCOLS: &str = "id,slug,name,intent,owner,lifecycle,current_version,created_at,updated_at";
 
-fn get_definition(e: &Engine, id_or_slug: &str) -> Result<Value, ApiError> {
+pub(crate) fn get_definition(e: &Engine, id_or_slug: &str) -> Result<Value, ApiError> {
     e.conn.query_row(&format!("SELECT {DCOLS} FROM assurance_definitions WHERE id=?1 OR slug=?1"),
         params![id_or_slug], definition_row)
         .map_err(|_| ApiError::validation("check definition not found"))
 }
-fn get_spec(e: &Engine, def_id: &str, version: i64) -> Result<Value, ApiError> {
+pub(crate) fn get_spec(e: &Engine, def_id: &str, version: i64) -> Result<Value, ApiError> {
     let txt: String = e.conn.query_row(
         "SELECT spec_json FROM assurance_versions WHERE definition_id=?1 AND version=?2",
         params![def_id, version], |r| r.get(0))
         .map_err(|_| ApiError::validation("check version not found"))?;
     serde_json::from_str(&txt).map_err(|_| ApiError::unknown("stored check spec invalid"))
 }
-fn is_published(e: &Engine, def_id: &str, version: i64) -> bool {
+pub(crate) fn is_published(e: &Engine, def_id: &str, version: i64) -> bool {
     e.conn.query_row("SELECT published_at IS NOT NULL FROM assurance_versions WHERE definition_id=?1 AND version=?2",
         params![def_id, version], |r| r.get::<_, bool>(0)).unwrap_or(false)
 }
@@ -200,11 +200,21 @@ fn publish(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let cur = d["currentVersion"].as_i64().unwrap_or(1);
     validate_spec(&get_spec(e, &id, cur)?)?;
     let t = now_str();
+    let git_pin = crate::git::consumer_pin_json(e, "check", &id, Some(cur));
     e.conn.execute("UPDATE assurance_versions SET published_at=?3 WHERE definition_id=?1 AND version=?2",
         params![id, cur, t])?;
     e.conn.execute("UPDATE assurance_definitions SET lifecycle='published',updated_at=?2 WHERE id=?1", params![id, t])?;
-    let _ = e.audit(&ctx.username, "assurance.definition.publish", &id, "success", &format!("v{cur}"));
-    get_one(e, &json!({"sessionId": p.get("sessionId"), "id": id}))
+    let _ = e.audit(&ctx.username, "assurance.definition.publish", &id, "success",
+        &match &git_pin {
+            Some(pin) => format!("v{cur} pinnedCommit={}", &pin["pinnedCommit"].as_str().unwrap_or_default()[..12.min(pin["pinnedCommit"].as_str().unwrap_or_default().len())]),
+            None => format!("v{cur}"),
+        });
+    let mut out = get_one(e, &json!({"sessionId": p.get("sessionId"), "id": id}))?;
+    if let Some(pin) = git_pin {
+        out["pinnedCommit"] = pin["pinnedCommit"].clone();
+        out["gitPin"] = pin;
+    }
+    Ok(out)
 }
 
 fn deprecate(e: &Engine, p: &Value) -> Result<Value, ApiError> {
@@ -387,14 +397,21 @@ fn run_check_depth(e: &Engine, id_or_slug: &str, version: Option<i64>,
         params![id, def_id, version, verdict, req.origin, req.actor.username,
             Value::Array(results.clone()).to_string(), Value::Array(dep_results.clone()).to_string(),
             started, finished, alert as i64])?;
+    let git_pin = crate::git::consumer_pin_json(e, "check", &def_id, Some(version));
     let _ = e.audit(&req.actor.username, "assurance.run", &id,
         if verdict == "pass" { "success" } else { "failure" },
-        &format!("{} v{} verdict={} origin={}", d["slug"].as_str().unwrap_or(""), version, verdict, req.origin));
-    Ok(json!({"id": id, "definitionId": def_id, "slug": d["slug"], "version": version,
+        &format!("{} v{} verdict={} origin={}{}", d["slug"].as_str().unwrap_or(""), version, verdict, req.origin,
+            git_pin.as_ref().map(|pin| format!(" pinnedCommit={}", &pin["pinnedCommit"].as_str().unwrap_or_default()[..12.min(pin["pinnedCommit"].as_str().unwrap_or_default().len())])).unwrap_or_default()));
+    let mut out = json!({"id": id, "definitionId": def_id, "slug": d["slug"], "version": version,
         "verdict": verdict, "origin": req.origin, "actor": req.actor.username,
         "results": results, "dependencies": dep_results, "alert": alert,
         "severity": spec["severity"].clone(), "phase": spec["phase"].clone(),
-        "startedAt": started, "finishedAt": finished}))
+        "startedAt": started, "finishedAt": finished});
+    if let Some(pin) = git_pin {
+        out["pinnedCommit"] = pin["pinnedCommit"].clone();
+        out["gitPin"] = pin;
+    }
+    Ok(out)
 }
 
 fn run_rpc(e: &Engine, p: &Value) -> Result<Value, ApiError> {

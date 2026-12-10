@@ -443,7 +443,7 @@ function GitRepoList() {
 
 /* ================= repo detail ================= */
 
-type TabId = "files" | "commits" | "diff" | "refs" | "push" | "protection" | "clone";
+type TabId = "files" | "commits" | "diff" | "refs" | "push" | "protection" | "consumers" | "clone";
 
 function GitRepoDetail({ slug }: { slug: string }) {
   const toast = useToast();
@@ -604,6 +604,7 @@ function GitRepoDetail({ slug }: { slug: string }) {
           { id: "refs", label: "Refs" },
           { id: "push", label: "Push operations" },
           { id: "protection", label: "Protection" },
+          { id: "consumers", label: "Consumers" },
           { id: "clone", label: "Clone" },
         ]}
       />
@@ -616,6 +617,7 @@ function GitRepoDetail({ slug }: { slug: string }) {
         <ProtectionTab slug={slug} repo={repo} canAdmin={canAdmin}
           onRepoChanged={() => void load()} />
       ) : null}
+      {tab === "consumers" ? <ConsumersTab slug={slug} /> : null}
       {tab === "clone" ? <CloneTab slug={slug} /> : null}
 
       <ConfirmDialog
@@ -1307,6 +1309,212 @@ function ProtectionTab({ slug, repo, canAdmin, onRepoChanged }: {
             Save settings</Button>
         </Card>
       ) : null}
+    </>
+  );
+}
+
+/* ---------- Consumers (S3: export / import-draft / pins) ---------- */
+
+const CONSUMER_KINDS = [
+  { value: "script", label: "Script" },
+  { value: "check", label: "Check" },
+  { value: "workflow", label: "Workflow" },
+];
+
+function ConsumersTab({ slug }: { slug: string }) {
+  const toast = useToast();
+  const canWrite = hasPermission("git:write") || hasPermission("git:admin");
+  const pins = useTabLoad(
+    () => rpc(() => getApi().listGitConsumerPins({ repo: slug })), [slug]);
+  const items = arr(pins.data, "items", "pins");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<string | null>(null);
+
+  // Export form
+  const [exportKind, setExportKind] = useState("script");
+  const [exportId, setExportId] = useState("");
+  const [exportRepo, setExportRepo] = useState(slug);
+  const [exportVersion, setExportVersion] = useState("");
+
+  // Import-draft form
+  const [importKind, setImportKind] = useState("script");
+  const [importId, setImportId] = useState("");
+  const [importName, setImportName] = useState("");
+  const [importRepo, setImportRepo] = useState(slug);
+  const [importPath, setImportPath] = useState("");
+  const [importSha, setImportSha] = useState("");
+  const shaValid = /^[0-9a-f]{40}$/.test(importSha.trim());
+
+  const doExport = async () => {
+    if (busy || !exportId.trim() || !exportRepo.trim()) return;
+    const version = exportVersion.trim() ? Number(exportVersion.trim()) : undefined;
+    if (version !== undefined && (!Number.isInteger(version) || version <= 0)) {
+      toast.error("Version must be a positive integer, or blank for the published version.");
+      return;
+    }
+    setBusy(true);
+    const res = await getApi().exportGitConsumer({
+      consumerKind: exportKind,
+      consumerId: exportId.trim(),
+      repo: exportRepo.trim(),
+      ...(version !== undefined ? { version } : {}),
+    });
+    setBusy(false);
+    if (!res.ok) {
+      toast.error(safeGitError(res.error.code));
+      await pins.reload();
+      return;
+    }
+    const d: AnyObj = (res.data ?? {}) as AnyObj;
+    setResult(
+      `Exported ${exportKind} ${str(d, "consumerId") ?? exportId.trim()} ` +
+      `v${str(d, "sourceVersion", "version") ?? "?"} to ${str(d, "repo") ?? exportRepo.trim()} ` +
+      `at ${shortSha(str(d, "pinnedCommit", "commit"))} (mirrored).`);
+    toast.success("Consumer exported and pinned");
+    await pins.reload();
+  };
+
+  const doImport = async () => {
+    if (busy || !importRepo.trim() || !importPath.trim() || !shaValid) return;
+    setBusy(true);
+    const res = await getApi().importGitConsumerDraft({
+      consumerKind: importKind,
+      ...(importId.trim() ? { consumerId: importId.trim() } : {}),
+      ...(importName.trim() ? { name: importName.trim() } : {}),
+      repo: importRepo.trim(),
+      path: importPath.trim(),
+      commitSha: importSha.trim(),
+    });
+    setBusy(false);
+    if (!res.ok) { toast.error(safeGitError(res.error.code)); return; }
+    const d: AnyObj = (res.data ?? {}) as AnyObj;
+    setResult(
+      `Imported ${importKind} draft v${str(d, "version") ?? "?"} ` +
+      `(${str(d, "slug") ?? str(d, "consumerId") ?? "new definition"}) from ` +
+      `${shortSha(importSha.trim())} — draft only, nothing was published.`);
+    toast.success("Draft imported (not published)");
+    await pins.reload();
+  };
+
+  return (
+    <>
+      <Card title="Consumer pins">
+        <p>DB remains truth for published Script, check, and workflow
+          versions; git is the mirror. <strong>Mirrored</strong> means the
+          repository head is the pinned commit, <strong>diverged</strong>
+          means the repo moved beyond the pin (nothing was auto-published),
+          and <strong>degraded</strong> means the last export failed.</p>
+        {pins.loading && !pins.data ? <LoadingState label="Loading consumer pins" />
+          : pins.error ? <TabError error={pins.error} what="Consumer pins" onRetry={() => void pins.reload()} />
+          : items.length === 0 ? (
+            <EmptyState title="No consumer pins for this repository"
+              description="Export a published Script, check, or workflow below to create the first pin." />
+          ) : (
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead><tr>
+                  <th scope="col">Kind</th><th scope="col">Consumer</th>
+                  <th scope="col">Source version</th><th scope="col">Pinned commit</th>
+                  <th scope="col">Repo head</th><th scope="col">State</th>
+                  <th scope="col">Updated</th>
+                </tr></thead>
+                <tbody>
+                  {items.map((p, i) => (
+                    <tr key={`${str(p, "consumerKind") ?? ""}-${str(p, "consumerId") ?? i}`}>
+                      <td>{str(p, "consumerKind", "consumer_kind") ?? "—"}</td>
+                      <td className="mono">{str(p, "consumerId", "consumer_id") ?? "—"}</td>
+                      <td>{str(p, "sourceVersion", "source_version") ?? "—"}</td>
+                      <td className="mono">{shortSha(str(p, "pinnedCommit", "pinned_commit"))}</td>
+                      <td className="mono">
+                        {bool(p, "headKnown") === false
+                          ? "unknown"
+                          : shortSha(str(p, "headSha", "head_sha"))}
+                      </td>
+                      <td>
+                        <Badge tone={stateTone(str(p, "state", "status"))}>
+                          {str(p, "state", "status") ?? "unknown"}
+                        </Badge>
+                      </td>
+                      <td>{fmtWhen(str(p, "updatedAt", "updated_at"))}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        {result ? <p role="status">{result}</p> : null}
+      </Card>
+
+      <Card title="Export consumer to git">
+        <p>Explicit action: serialises the published version (or the
+          version you name) to <span className="mono">scripts/&lt;id&gt;/</span>,
+          <span className="mono"> checks/&lt;id&gt;/</span>, or
+          <span className="mono"> workflows/&lt;id&gt;/</span> and records the
+          pin as mirrored. A failed export marks the pin degraded and never
+          blocks publishing.</p>
+        {canWrite ? (
+          <>
+            <Select id="git-consumer-export-kind" label="Consumer kind"
+              value={exportKind} onChange={(e) => setExportKind(e.target.value)}
+              options={CONSUMER_KINDS} />
+            <TextField id="git-consumer-export-id" label="Consumer ID or slug"
+              value={exportId} onChange={(e) => setExportId(e.target.value)}
+              autoComplete="off" />
+            <TextField id="git-consumer-export-repo" label="Repository"
+              value={exportRepo} onChange={(e) => setExportRepo(e.target.value)}
+              autoComplete="off" />
+            <TextField id="git-consumer-export-version" label="Version (blank = published)"
+              value={exportVersion} onChange={(e) => setExportVersion(e.target.value)}
+              autoComplete="off" inputMode="numeric" />
+            <Button variant="primary"
+              disabled={busy || !exportId.trim() || !exportRepo.trim()}
+              onClick={() => void doExport()}>Export and pin</Button>
+          </>
+        ) : (
+          <p role="note">Exporting requires git:write or git:admin.</p>
+        )}
+      </Card>
+
+      <Card title="Import draft from git">
+        <p>Reads one file at a <strong>pinned full commit SHA</strong> —
+          branch names are refused — and creates a <strong>draft version
+          only</strong>. It never publishes and never overwrites a published
+          version. Workflow import is unsupported (workflows have no draft
+          lifecycle); the engine says so plainly.</p>
+        {canWrite ? (
+          <>
+            <Select id="git-consumer-import-kind" label="Consumer kind"
+              value={importKind} onChange={(e) => setImportKind(e.target.value)}
+              options={CONSUMER_KINDS} />
+            <TextField id="git-consumer-import-id"
+              label="Consumer ID or slug (blank = new definition)"
+              value={importId} onChange={(e) => setImportId(e.target.value)}
+              autoComplete="off" />
+            <TextField id="git-consumer-import-name"
+              label="Name (required for a new definition)"
+              value={importName} onChange={(e) => setImportName(e.target.value)}
+              autoComplete="off" />
+            <TextField id="git-consumer-import-repo" label="Repository"
+              value={importRepo} onChange={(e) => setImportRepo(e.target.value)}
+              autoComplete="off" />
+            <TextField id="git-consumer-import-path" label="Path in repository"
+              value={importPath} onChange={(e) => setImportPath(e.target.value)}
+              autoComplete="off"
+              hint="Export layout: scripts/<id>/source.py, checks/<id>/spec.json, workflows/<id>/definition.json." />
+            <TextField id="git-consumer-import-sha" label="Pinned commit SHA (40 hex)"
+              value={importSha} onChange={(e) => setImportSha(e.target.value)}
+              autoComplete="off"
+              hint={importSha.trim() && !shaValid
+                ? "Must be a full 40-character lowercase hex commit SHA; branch names are refused."
+                : undefined} />
+            <Button variant="primary"
+              disabled={busy || !importRepo.trim() || !importPath.trim() || !shaValid}
+              onClick={() => void doImport()}>Import as draft</Button>
+          </>
+        ) : (
+          <p role="note">Importing requires git:write or git:admin.</p>
+        )}
+      </Card>
     </>
   );
 }

@@ -751,6 +751,9 @@ export interface RendererApi {
   setGitProtection(req?: any): Promise<ApiResult<any>>;
   listGitPushOperations(req?: any): Promise<ApiResult<any>>;
   getGitCloneInfo(req?: any): Promise<ApiResult<any>>;
+  exportGitConsumer(req?: any): Promise<ApiResult<any>>;
+  importGitConsumerDraft(req?: any): Promise<ApiResult<any>>;
+  listGitConsumerPins(req?: any): Promise<ApiResult<any>>;
   // #34 API tokens T1
   createApiToken(req?: any): Promise<ApiResult<any>>;
   listApiTokens(req?: any): Promise<ApiResult<any>>;
@@ -3136,6 +3139,9 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     setGitProtection: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).setGitProtection({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listGitPushOperations: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listGitPushOperations({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     getGitCloneInfo: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).getGitCloneInfo({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    exportGitConsumer: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).exportGitConsumer({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    importGitConsumerDraft: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).importGitConsumerDraft({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    listGitConsumerPins: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listGitConsumerPins({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     createApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).createApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listApiTokens: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listApiTokens({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     revokeApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).revokeApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

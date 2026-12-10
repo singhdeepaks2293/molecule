@@ -281,3 +281,189 @@ fn git_core_e2e() {
         .filter_map(|r| r["slug"].as_str()).collect();
     assert_eq!(slugs, vec!["workflows"]);
 }
+
+#[test]
+fn git_consumer_s3_e2e() {
+    let mut rpc = Rpc::new(true);
+    let admin = rpc.admin();
+    let operator = rpc.user(&admin, "op1", "Network Engineer-Operator");
+    let approver = rpc.user(&admin, "ap1", "Approver");
+    let readonly = rpc.user(&admin, "ro1", "Read-Only");
+
+    rpc.ok("git.repo.create",
+        json!({"sessionId": admin, "slug": "artifacts", "displayName": "Artifacts"}));
+
+    // Script: export before publish honestly refuses (no published
+    // version); publish never depends on git.
+    let script = rpc.ok("qapp.definition.create", json!({
+        "sessionId": admin, "slug": "mirror-me", "name": "Mirror Me",
+        "source": "def run(ctx, input):\n    return {\"v\": 1}\n"}));
+    let script_id = script["id"].as_str().unwrap().to_string();
+    let (_, msg) = rpc.err("git.consumer.export", json!({
+        "sessionId": admin, "consumerKind": "script",
+        "consumerId": script_id, "repo": "artifacts"}));
+    assert!(msg.contains("no published"), "{msg}");
+    rpc.ok("qapp.definition.publish", json!({"sessionId": admin, "id": script_id}));
+
+    // Read-Only cannot export; Operator (git:write) can — the commit
+    // itself is the system consumer commit to protected main.
+    rpc.err("git.consumer.export", json!({
+        "sessionId": readonly, "consumerKind": "script",
+        "consumerId": script_id, "repo": "artifacts"}));
+    let exported = rpc.ok("git.consumer.export", json!({
+        "sessionId": operator, "consumerKind": "script",
+        "consumerId": "mirror-me", "repo": "artifacts"}));
+    assert_eq!(exported["state"], "mirrored", "{exported}");
+    assert_eq!(exported["consumerId"], script_id);
+    assert_eq!(exported["version"], 1);
+    assert_eq!(exported["sourceVersion"], "1");
+    let pin_sha = exported["pinnedCommit"].as_str().unwrap().to_string();
+    assert_eq!(pin_sha.len(), 40);
+    let source_path = format!("scripts/{script_id}/source.py");
+    assert!(exported["paths"].as_array().unwrap().iter()
+        .any(|p| p.as_str() == Some(source_path.as_str())), "{exported}");
+    let file = rpc.ok("git.file.get", json!({
+        "sessionId": readonly, "slug": "artifacts", "ref": pin_sha, "path": source_path}));
+    assert!(file["content"].as_str().unwrap().contains("\"v\": 1"), "{file}");
+    let meta = rpc.ok("git.file.get", json!({
+        "sessionId": readonly, "slug": "artifacts", "ref": pin_sha,
+        "path": format!("scripts/{script_id}/meta.json")}));
+    assert!(meta["content"].as_str().unwrap().contains("\"version\": 1"), "{meta}");
+
+    // Pins: mirrored, head == pin. Approver has no git at all.
+    rpc.err("git.consumer.pins", json!({"sessionId": approver}));
+    let pins = rpc.ok("git.consumer.pins", json!({"sessionId": readonly, "repo": "artifacts"}));
+    assert_eq!(pins["total"], 1, "{pins}");
+    assert_eq!(pins["items"][0]["state"], "mirrored");
+    assert_eq!(pins["items"][0]["pinnedCommit"], pin_sha);
+    assert_eq!(pins["items"][0]["headSha"], pin_sha);
+
+    // Run of the exported version carries the pin.
+    let run = rpc.ok("qapp.run", json!({
+        "sessionId": admin, "id": script_id, "version": 1, "input": {}}));
+    assert_eq!(run["pinnedCommit"], pin_sha, "{run}");
+    assert_eq!(run["gitPin"]["sourceVersion"], "1");
+
+    // Human commit moves main beyond the pin -> diverged (computed;
+    // stored state stays mirrored, DB version unchanged).
+    let divergent = rpc.ok("git.consumer.commit", json!({
+        "sessionId": admin, "slug": "artifacts", "branch": "main",
+        "message": "human edit",
+        "files": [{"path": source_path,
+                   "content": "def run(ctx, input):\n    return {\"v\": 2}\n"}]}));
+    let head_sha = divergent["commit"].as_str().unwrap().to_string();
+    assert_ne!(head_sha, pin_sha);
+    let pins = rpc.ok("git.consumer.pins", json!({"sessionId": operator}));
+    let pin = pins["items"].as_array().unwrap().iter()
+        .find(|p| p["consumerKind"] == "script").unwrap().clone();
+    assert_eq!(pin["state"], "diverged", "{pin}");
+    assert_eq!(pin["storedState"], "mirrored");
+    assert_eq!(pin["headSha"], head_sha);
+    assert_eq!(pin["pinnedCommit"], pin_sha);
+
+    // Import refuses branch names and short shas: pinned only.
+    for bad in ["main", &pin_sha[..12]] {
+        let (_, msg) = rpc.err("git.consumer.import_draft", json!({
+            "sessionId": admin, "consumerKind": "script",
+            "consumerId": script_id, "repo": "artifacts",
+            "path": source_path, "commitSha": bad}));
+        assert!(msg.contains("pinned"), "{bad}: {msg}");
+    }
+
+    // Import from the pinned commit mints a DRAFT v2; published v1
+    // is untouched and nothing is auto-published.
+    let imported = rpc.ok("git.consumer.import_draft", json!({
+        "sessionId": admin, "consumerKind": "script",
+        "consumerId": script_id, "repo": "artifacts",
+        "path": source_path, "commitSha": pin_sha}));
+    assert_eq!(imported["draft"], true, "{imported}");
+    assert_eq!(imported["published"], false);
+    assert_eq!(imported["version"], 2);
+    let def = rpc.ok("qapp.definition.get", json!({"sessionId": admin, "id": script_id}));
+    assert_eq!(def["lifecycle"], "draft");
+    assert_eq!(def["currentVersion"], 2);
+    let versions = def["versions"].as_array().unwrap();
+    let v1 = versions.iter().find(|v| v["version"] == 1).unwrap();
+    let v2 = versions.iter().find(|v| v["version"] == 2).unwrap();
+    assert!(!v1["publishedAt"].is_null(), "v1 stays published: {v1}");
+    assert!(v2["publishedAt"].is_null(), "v2 is draft only: {v2}");
+    assert!(v2["source"].as_str().unwrap().contains("\"v\": 1"), "{v2}");
+
+    // Import with no consumerId creates a new draft definition.
+    let created = rpc.ok("git.consumer.import_draft", json!({
+        "sessionId": admin, "consumerKind": "script",
+        "repo": "artifacts", "path": source_path,
+        "commitSha": head_sha, "name": "Imported Copy"}));
+    assert_eq!(created["created"], true, "{created}");
+    assert_eq!(created["slug"], "imported-copy");
+    let copy = rpc.ok("qapp.definition.get",
+        json!({"sessionId": admin, "id": created["consumerId"]}));
+    assert_eq!(copy["lifecycle"], "draft");
+    assert!(copy["versions"][0]["source"].as_str().unwrap().contains("\"v\": 2"));
+
+    // Check consumer: publish, export, pin, import draft.
+    let check = rpc.ok("assurance.definition.create", json!({
+        "sessionId": admin, "slug": "mirror-check", "name": "Mirror Check",
+        "intent": "device up",
+        "spec": {"target": {"selector": "all"},
+                 "observation": {"provider": "inventory", "type": "device.state",
+                                 "field": "observed.status"},
+                 "assertion": {"operator": "exists"}}}));
+    let check_id = check["id"].as_str().unwrap().to_string();
+    rpc.ok("assurance.definition.publish", json!({"sessionId": admin, "id": check_id}));
+    let check_export = rpc.ok("git.consumer.export", json!({
+        "sessionId": admin, "consumerKind": "check",
+        "consumerId": check_id, "repo": "artifacts"}));
+    assert_eq!(check_export["state"], "mirrored", "{check_export}");
+    let check_pin = check_export["pinnedCommit"].as_str().unwrap().to_string();
+    let check_import = rpc.ok("git.consumer.import_draft", json!({
+        "sessionId": admin, "consumerKind": "check",
+        "consumerId": check_id, "repo": "artifacts",
+        "path": format!("checks/{check_id}/spec.json"), "commitSha": check_pin}));
+    assert_eq!(check_import["version"], 2, "{check_import}");
+    assert_eq!(check_import["published"], false);
+    let check_def = rpc.ok("assurance.definition.get",
+        json!({"sessionId": admin, "id": check_id}));
+    assert_eq!(check_def["lifecycle"], "draft");
+    assert_eq!(check_def["currentVersion"], 2);
+
+    // Workflow consumer: export works; import is honestly
+    // unsupported (no draft lifecycle) and creates no version.
+    let wf_export = rpc.ok("git.consumer.export", json!({
+        "sessionId": admin, "consumerKind": "workflow",
+        "consumerId": "wf-scheduled-config-backup", "repo": "artifacts",
+        "version": 1}));
+    assert_eq!(wf_export["state"], "mirrored", "{wf_export}");
+    let wf_pin = wf_export["pinnedCommit"].as_str().unwrap().to_string();
+    let (_, msg) = rpc.err("git.consumer.import_draft", json!({
+        "sessionId": admin, "consumerKind": "workflow",
+        "consumerId": "wf-scheduled-config-backup", "repo": "artifacts",
+        "path": "workflows/wf-scheduled-config-backup/definition.json",
+        "commitSha": wf_pin}));
+    assert!(msg.contains("unsupported"), "{msg}");
+    let wf = rpc.ok("workflow.definition.get",
+        json!({"sessionId": admin, "id": "wf-scheduled-config-backup"}));
+    assert_eq!(wf["version"], 1, "{wf}");
+
+    // Failed export degrades the existing pin (kept commit, honest
+    // error); explicit re-export of v1 mirrors again.
+    rpc.err("git.consumer.export", json!({
+        "sessionId": admin, "consumerKind": "script",
+        "consumerId": "mirror-me", "repo": "artifacts", "version": 99}));
+    let pins = rpc.ok("git.consumer.pins",
+        json!({"sessionId": admin, "consumerKind": "script"}));
+    let pin = pins["items"].as_array().unwrap().iter()
+        .find(|p| p["consumerId"] == script_id).unwrap().clone();
+    assert_eq!(pin["state"], "degraded", "{pin}");
+    assert_eq!(pin["pinnedCommit"], pin_sha, "degraded keeps previous pin");
+    let re_export = rpc.ok("git.consumer.export", json!({
+        "sessionId": admin, "consumerKind": "script",
+        "consumerId": script_id, "repo": "artifacts", "version": 1}));
+    assert_eq!(re_export["state"], "mirrored", "{re_export}");
+    let pins = rpc.ok("git.consumer.pins",
+        json!({"sessionId": admin, "consumerKind": "script"}));
+    let pin = pins["items"].as_array().unwrap().iter()
+        .find(|p| p["consumerId"] == script_id).unwrap().clone();
+    assert_eq!(pin["state"], "mirrored", "{pin}");
+    assert_eq!(pin["headSha"], pin["pinnedCommit"]);
+}

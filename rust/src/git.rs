@@ -638,7 +638,40 @@ fn head_sha(b: &Broker, repo: &Repo) -> Option<String> {
 
 fn repo_json(e: &Engine, b: Option<&Broker>, repo: &Repo) -> Value {
     let head = b.and_then(|b| head_sha(b, repo));
-    let _ = e;
+    let mut consumer_pins: Vec<Value> = Vec::new();
+    if let Ok(mut stmt) = e.conn.prepare(
+        "SELECT consumer_kind,consumer_id,pinned_commit,source_version,state,updated_at \
+         FROM git_consumer_pins WHERE repo_id=?1 ORDER BY consumer_kind,consumer_id",
+    ) {
+        if let Ok(rows) = stmt.query_map(params![repo.id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        }) {
+            for (kind, cid, pinned, source_version, stored, updated_at) in rows.flatten() {
+                let state = if stored == "degraded" || pinned.is_empty() {
+                    "degraded"
+                } else if let Some(h) = &head {
+                    if h == &pinned { "mirrored" } else { "diverged" }
+                } else {
+                    stored.as_str()
+                };
+                consumer_pins.push(json!({
+                    "consumerKind": kind, "consumerId": cid,
+                    "repoId": repo.id, "repo": repo.slug,
+                    "pinnedCommit": pinned, "sourceVersion": source_version,
+                    "state": state, "storedState": stored,
+                    "headSha": head, "headKnown": head.is_some(),
+                    "updatedAt": updated_at,
+                }));
+            }
+        }
+    }
     json!({
         "id": repo.id, "slug": repo.slug, "displayName": repo.display_name, "name": repo.display_name,
         "description": repo.description, "defaultBranch": repo.default_branch, "state": repo.state,
@@ -647,6 +680,7 @@ fn repo_json(e: &Engine, b: Option<&Broker>, repo: &Repo) -> Value {
         "archivedAt": repo.archived_at, "quarantinedAt": repo.quarantined_at,
         "headSha": head, "empty": head.is_none(),
         "head": head.as_ref().map(|h| json!({"ref": format!("refs/heads/{}", repo.default_branch), "sha": h})),
+        "consumerPins": consumer_pins,
     })
 }
 
@@ -1767,6 +1801,764 @@ fn upsert_pin(e: &Engine, kind: &str, cid: &str, repo: &Repo, commit: &str, sour
 }
 
 // ---------------------------------------------------------------------------
+// S3 consumers: export / import-draft / pins (plan v2 §8, §11)
+//
+// DB remains truth for published versions. Export is an explicit
+// action (never hooked into publish, so a git failure can never
+// block publishing): it serialises the published version (or an
+// explicitly named version) under `<kind>s/<consumer-id>/...` via
+// the system consumer commit (secret/size/protection policy still
+// applies, no exemption) and the pin is recorded `mirrored` with
+// `source_version`. A failed export marks an existing pin
+// `degraded` (previous pinned commit kept) and returns the honest
+// error. Import reads only at a pinned full 40-hex commit (branch
+// names / short shas refused) and creates a DRAFT version only —
+// it never publishes and never overwrites a published version
+// (a fresh draft version is minted even if a draft already exists).
+// ---------------------------------------------------------------------------
+
+fn consumer_kind(p: &Value) -> Result<String, ApiError> {
+    let kind = req(p, "consumerKind")?;
+    if matches!(kind.as_str(), "script" | "check" | "workflow") {
+        Ok(kind)
+    } else {
+        Err(ApiError::validation(
+            "consumerKind must be script|check|workflow",
+        ))
+    }
+}
+
+fn mark_pin_degraded_if_exists(e: &Engine, kind: &str, consumer_id: &str) {
+    // Only an existing pin is degraded; a failed first export does
+    // not invent a pin (the secret-scan path in consumer_commit_inner
+    // is the one exception: it records the rejection as degraded).
+    let _ = e.conn.execute(
+        "UPDATE git_consumer_pins SET state='degraded',updated_at=?1 WHERE consumer_kind=?2 AND consumer_id=?3",
+        params![now_str(), kind, consumer_id],
+    );
+}
+
+/// Pin info for run/publish responses (S3 item: runs use pinned).
+/// Returns the pin only when it exists and, if `version` is given,
+/// its `source_version` matches that version — a pin for another
+/// version is not claimed for this run.
+pub(crate) fn consumer_pin_json(
+    e: &Engine,
+    kind: &str,
+    consumer_id: &str,
+    version: Option<i64>,
+) -> Option<Value> {
+    let row: Option<(String, String, Option<String>, String, Option<String>, String)> = e
+        .conn
+        .query_row(
+            "SELECT p.repo_id,p.pinned_commit,p.source_version,p.state,p.updated_at,r.slug \
+             FROM git_consumer_pins p JOIN git_repos r ON r.id=p.repo_id \
+             WHERE p.consumer_kind=?1 AND p.consumer_id=?2",
+            params![kind, consumer_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let (repo_id, pinned, source_version, state, updated_at, slug) = row?;
+    if let Some(v) = version {
+        if source_version.as_deref() != Some(v.to_string().as_str()) {
+            return None;
+        }
+    }
+    Some(json!({
+        "consumerKind": kind, "consumerId": consumer_id,
+        "repoId": repo_id, "repo": slug,
+        "pinnedCommit": pinned, "sourceVersion": source_version,
+        "state": state, "updatedAt": updated_at,
+    }))
+}
+
+fn path_safe_id(id: &str) -> Result<(), ApiError> {
+    if !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        && !id.contains("..")
+    {
+        Ok(())
+    } else {
+        Err(ApiError::validation(format!(
+            "consumer id '{id}' is not path-safe for git export (allowed: letters, digits, '.', '_', '-')"
+        )))
+    }
+}
+
+fn explicit_version(p: &Value) -> Result<Option<i64>, ApiError> {
+    match p.get("version") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .filter(|n| *n > 0)
+            .map(Some)
+            .ok_or_else(|| ApiError::validation("version must be a positive integer")),
+    }
+}
+
+fn latest_published_version(
+    e: &Engine,
+    table: &str,
+    def_id: &str,
+    kind: &str,
+) -> Result<i64, ApiError> {
+    // `table` is a fixed internal literal, never caller input.
+    let v: Option<i64> = e
+        .conn
+        .query_row(
+            &format!(
+                "SELECT MAX(version) FROM {table} WHERE definition_id=?1 AND published_at IS NOT NULL"
+            ),
+            params![def_id],
+            |r| r.get(0),
+        )
+        .map_err(ApiError::from)?;
+    v.ok_or_else(|| {
+        ApiError::validation(format!(
+            "no published {kind} version to export; publish first or pass an explicit version"
+        ))
+    })
+}
+
+/// Resolve + serialise one consumer version for export.
+/// Returns (canonical consumer id, version, files).
+fn consumer_export_files(
+    e: &Engine,
+    kind: &str,
+    consumer_id: &str,
+    version: Option<i64>,
+) -> Result<(String, i64, Vec<Value>), ApiError> {
+    match kind {
+        "script" => {
+            let def = crate::qapp::load_definition(e, consumer_id)?;
+            let def_id = def["id"].as_str().unwrap_or_default().to_string();
+            path_safe_id(&def_id)?;
+            let version = match version {
+                Some(v) => v,
+                None => latest_published_version(e, "qapp_definition_versions", &def_id, "script")?,
+            };
+            let ver = crate::qapp::load_version(e, &def_id, version)?;
+            let meta = json!({
+                "format": "molecule-git-consumer/1",
+                "consumerKind": "script", "consumerId": def_id,
+                "slug": def["slug"], "name": def["name"],
+                "description": def["description"], "version": version,
+                "inputSchema": ver["inputSchema"],
+                "outputSchema": ver["outputSchema"],
+                "inventoryReads": ver["inventoryReads"],
+                "outputKind": ver["outputKind"],
+                "timeoutSeconds": ver["timeoutSeconds"],
+                "sourceSha256": ver["sourceSha256"],
+                "publishedAt": ver["publishedAt"],
+            });
+            Ok((
+                def_id.clone(),
+                version,
+                vec![
+                    json!({"path": format!("scripts/{def_id}/source.py"),
+                           "content": ver["source"].as_str().unwrap_or_default()}),
+                    json!({"path": format!("scripts/{def_id}/meta.json"),
+                           "content": format!("{}\n", serde_json::to_string_pretty(&meta).unwrap_or_default())}),
+                ],
+            ))
+        }
+        "check" => {
+            let def = crate::assurance::get_definition(e, consumer_id)?;
+            let def_id = def["id"].as_str().unwrap_or_default().to_string();
+            path_safe_id(&def_id)?;
+            let version = match version {
+                Some(v) => v,
+                None => latest_published_version(e, "assurance_versions", &def_id, "check")?,
+            };
+            let spec = crate::assurance::get_spec(e, &def_id, version)?;
+            crate::assurance::validate_spec(&spec)?;
+            let published_at: Option<String> = e
+                .conn
+                .query_row(
+                    "SELECT published_at FROM assurance_versions WHERE definition_id=?1 AND version=?2",
+                    params![def_id, version],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(ApiError::from)?
+                .flatten();
+            let doc = json!({
+                "format": "molecule-git-consumer/1",
+                "consumerKind": "check", "consumerId": def_id,
+                "slug": def["slug"], "name": def["name"],
+                "intent": def["intent"], "version": version,
+                "publishedAt": published_at, "spec": spec,
+            });
+            Ok((
+                def_id.clone(),
+                version,
+                vec![json!({"path": format!("checks/{def_id}/spec.json"),
+                            "content": format!("{}\n", serde_json::to_string_pretty(&doc).unwrap_or_default())})],
+            ))
+        }
+        _ => {
+            // workflow: no draft/published lifecycle; versions are
+            // immutable rows, latest is the live definition.
+            path_safe_id(consumer_id)?;
+            let version = match version {
+                Some(v) => v,
+                None => {
+                    let v: Option<i64> = e
+                        .conn
+                        .query_row(
+                            "SELECT MAX(version) FROM workflow_definitions WHERE id=?1",
+                            params![consumer_id],
+                            |r| r.get(0),
+                        )
+                        .map_err(ApiError::from)?;
+                    v.ok_or_else(|| {
+                        ApiError::validation("workflow definition not found")
+                    })?
+                }
+            };
+            let row: Option<(String, i64, String, String, String, String, i64)> = e
+                .conn
+                .query_row(
+                    "SELECT name,enabled,trigger_json,steps_json,created_by,created_at,schema_version \
+                     FROM workflow_definitions WHERE id=?1 AND version=?2",
+                    params![consumer_id, version],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(ApiError::from)?;
+            let (name, enabled, trigger_json, steps_json, created_by, created_at, schema_version) =
+                row.ok_or_else(|| ApiError::validation("workflow definition version not found"))?;
+            let trigger: Value = serde_json::from_str(&trigger_json)
+                .map_err(|_| ApiError::unknown("stored workflow trigger is not valid JSON"))?;
+            let steps: Value = serde_json::from_str(&steps_json)
+                .map_err(|_| ApiError::unknown("stored workflow steps are not valid JSON"))?;
+            let doc = json!({
+                "format": "molecule-git-consumer/1",
+                "consumerKind": "workflow", "consumerId": consumer_id,
+                "id": consumer_id, "version": version, "name": name,
+                "enabled": enabled != 0, "schemaVersion": schema_version,
+                "trigger": trigger, "steps": steps,
+                "createdBy": created_by, "createdAt": created_at,
+            });
+            Ok((
+                consumer_id.to_string(),
+                version,
+                vec![json!({"path": format!("workflows/{consumer_id}/definition.json"),
+                            "content": format!("{}\n", serde_json::to_string_pretty(&doc).unwrap_or_default())})],
+            ))
+        }
+    }
+}
+
+fn consumer_export(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = e.require_any(p, "git.consumer.export", &[PERM_WRITE, PERM_ADMIN])?;
+    let kind = consumer_kind(p)?;
+    let consumer_id = req(p, "consumerId")?;
+    let repo = find_repo(e, &repo_ident(p)?)?;
+    let version = explicit_version(p)?;
+    // Canonical id for degraded marking even when addressed by slug
+    // and resolution then fails (pins are keyed by canonical id).
+    let addressed_id = match kind.as_str() {
+        "script" => crate::qapp::load_definition(e, &consumer_id)
+            .ok()
+            .and_then(|d| d["id"].as_str().map(|x| x.to_string()))
+            .unwrap_or_else(|| consumer_id.clone()),
+        "check" => crate::assurance::get_definition(e, &consumer_id)
+            .ok()
+            .and_then(|d| d["id"].as_str().map(|x| x.to_string()))
+            .unwrap_or_else(|| consumer_id.clone()),
+        _ => consumer_id.clone(),
+    };
+    let (canonical_id, version, files) =
+        match consumer_export_files(e, &kind, &consumer_id, version) {
+            Ok(v) => v,
+            Err(err) => {
+                mark_pin_degraded_if_exists(e, &kind, &addressed_id);
+                return Err(err);
+            }
+        };
+    let paths: Vec<Value> = files
+        .iter()
+        .filter_map(|f| f.get("path").cloned())
+        .collect();
+    let commit_req = ConsumerCommit {
+        repo_ident: repo.slug.clone(),
+        branch: repo.default_branch.clone(),
+        message: format!("Export {kind} {canonical_id} v{version}"),
+        files,
+        consumer_kind: Some(kind.clone()),
+        consumer_id: Some(canonical_id.clone()),
+        source_version: Some(version.to_string()),
+    };
+    match consumer_commit_system(e, &commit_req) {
+        Ok(result) => {
+            let _ = e.audit(
+                &ctx.username,
+                "git.consumer.export",
+                &repo.slug,
+                "success",
+                &format!("{kind} {canonical_id} v{version}"),
+            );
+            Ok(json!({
+                "consumerKind": kind, "consumerId": canonical_id,
+                "repo": repo.slug, "repoId": repo.id,
+                "branch": repo.default_branch,
+                "version": version, "sourceVersion": version.to_string(),
+                "commit": result["commit"], "pinnedCommit": result["commit"],
+                "operationId": result["operationId"],
+                "state": "mirrored", "paths": paths,
+            }))
+        }
+        Err(err) => {
+            // Honest failure: existing pin goes degraded (kept
+            // pinned commit), publish is never involved/blocked.
+            mark_pin_degraded_if_exists(e, &kind, &canonical_id);
+            let _ = e.audit(
+                &ctx.username,
+                "git.consumer.export",
+                &repo.slug,
+                "failure",
+                &format!("{kind} {canonical_id} v{version}"),
+            );
+            Err(err)
+        }
+    }
+}
+
+fn slugify(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let mut slug = out.trim_matches('-').to_string();
+    if slug.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        slug = format!("s-{slug}");
+    }
+    slug.truncate(64);
+    slug.trim_end_matches('-').to_string()
+}
+
+fn sibling_path(path: &str, name: &str) -> String {
+    match path.rfind('/') {
+        Some(i) => format!("{}/{name}", &path[..i]),
+        None => name.to_string(),
+    }
+}
+
+fn read_pinned_text(
+    e: &Engine,
+    repo_ident: &str,
+    sha: &str,
+    path: &str,
+) -> Result<String, ApiError> {
+    let v = read_pinned(e, repo_ident, sha, path)?;
+    v["content"]
+        .as_str()
+        .map(|x| x.to_string())
+        .ok_or_else(|| ApiError::validation("pinned file has no text content"))
+}
+
+fn import_script_draft(
+    e: &Engine,
+    ctx: &SessionCtx,
+    p: &Value,
+    repo_ident: &str,
+    sha: &str,
+    path: &str,
+    content: &str,
+) -> Result<Value, ApiError> {
+    let (source, meta): (String, Value) = if path.ends_with(".py") {
+        let meta = read_pinned_text(e, repo_ident, sha, &sibling_path(path, "meta.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .unwrap_or_else(|| json!({}));
+        (content.to_string(), meta)
+    } else if path.ends_with(".json") {
+        let meta: Value = serde_json::from_str(content)
+            .map_err(|_| ApiError::validation("script meta file is not valid JSON"))?;
+        let source = match meta.get("source").and_then(|v| v.as_str()) {
+            Some(src) => src.to_string(),
+            None => read_pinned_text(e, repo_ident, sha, &sibling_path(path, "source.py"))
+                .map_err(|_| {
+                    ApiError::validation(
+                        "script import needs a .py source file (or meta.json beside source.py at the pinned commit)",
+                    )
+                })?,
+        };
+        (source, meta)
+    } else {
+        return Err(ApiError::validation(
+            "script import path must be a .py source file (export layout: scripts/<id>/source.py)",
+        ));
+    };
+    if crate::secret_scan::value_looks_secret(&source) {
+        return Err(ApiError::validation(
+            "script import refused: suspected secret content in source (rejected-secret)",
+        ));
+    }
+    // Reuse the existing Script version validation (source size,
+    // schema subset, inventory-read allowlist, output kind, timeout).
+    let mut input = json!({"source": source});
+    for k in ["inputSchema", "outputSchema", "inventoryReads", "outputKind", "timeoutSeconds"] {
+        if let Some(v) = meta.get(k) {
+            input[k] = v.clone();
+        }
+    }
+    let change_note = format!("Imported draft from git {sha} {path}");
+    match s(p, "consumerId").filter(|x| !x.trim().is_empty()) {
+        Some(consumer_id) => {
+            let def = crate::qapp::load_definition(e, &consumer_id)?;
+            if def["owner"].as_str() != Some(ctx.username.as_str())
+                && !ctx.has(crate::qapp::PERM_QAPP_ADMIN)
+                && !ctx.has(PERM_ADMIN)
+            {
+                return Err(ApiError::denied(
+                    "only the script owner, a qapp:admin holder, or git:admin may import a draft into this definition",
+                ));
+            }
+            let def_id = def["id"].as_str().unwrap_or_default().to_string();
+            let current = def["currentVersion"].as_i64().unwrap_or(1);
+            let cur = crate::qapp::load_version(e, &def_id, current)?;
+            let base = crate::qapp::VersionInput {
+                source: cur["source"].as_str().unwrap_or_default().to_string(),
+                input_schema: cur["inputSchema"].clone(),
+                output_schema: cur["outputSchema"].clone(),
+                inventory_reads: cur["inventoryReads"].clone(),
+                output_kind: cur["outputKind"].as_str().unwrap_or("analysis").to_string(),
+                timeout_seconds: cur["timeoutSeconds"].as_i64().unwrap_or(30),
+            };
+            let v = crate::qapp::parse_version_input(&input, Some(&base))?;
+            let next: i64 = e
+                .conn
+                .query_row(
+                    "SELECT COALESCE(MAX(version),0)+1 FROM qapp_definition_versions WHERE definition_id=?1",
+                    params![def_id],
+                    |r| r.get(0),
+                )
+                .map_err(ApiError::from)?;
+            crate::itsm::in_tx(e, |e| {
+                crate::qapp::insert_version(e, &def_id, next, &v, &ctx.username, &change_note)?;
+                e.conn.execute(
+                    "UPDATE qapp_definitions SET lifecycle='draft',current_version=?2,updated_at=?3 WHERE id=?1",
+                    params![def_id, next, now_str()],
+                )?;
+                Ok(())
+            })?;
+            Ok(json!({"consumerKind": "script", "consumerId": def_id,
+                      "definitionId": def_id, "slug": def["slug"],
+                      "version": next, "draft": true, "published": false,
+                      "lifecycle": "draft"}))
+        }
+        None => {
+            let name = s(p, "name")
+                .or_else(|| meta.get("name").and_then(|v| v.as_str()).map(|x| x.to_string()))
+                .filter(|x| !x.trim().is_empty())
+                .ok_or_else(|| {
+                    ApiError::validation("name required when consumerId is absent (new script definition)")
+                })?;
+            // An explicit name means a new identity: derive its slug
+            // rather than reusing the exported definition's slug.
+            let slug = s(p, "slug")
+                .or_else(|| {
+                    if s(p, "name").is_some() {
+                        Some(slugify(&name))
+                    } else {
+                        meta.get("slug").and_then(|v| v.as_str()).map(|x| x.to_string())
+                    }
+                })
+                .unwrap_or_else(|| slugify(&name));
+            if !crate::qapp::valid_slug(&slug) {
+                return Err(ApiError::validation(
+                    "slug must start with a letter and contain only lowercase letters, digits, '-' or '_' (max 64)",
+                ));
+            }
+            let v = crate::qapp::parse_version_input(&input, None)?;
+            let id = crypto::new_uuid();
+            let t = now_str();
+            let description = s(p, "description")
+                .or_else(|| meta.get("description").and_then(|v| v.as_str()).map(|x| x.to_string()))
+                .unwrap_or_default();
+            crate::itsm::in_tx(e, |e| {
+                e.conn
+                    .execute(
+                        "INSERT INTO qapp_definitions(id,slug,name,description,owner,lifecycle,current_version,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'draft',1,?6,?6)",
+                        params![id, slug, name, description, ctx.username, t],
+                    )
+                    .map_err(|err| {
+                        if err.to_string().contains("UNIQUE") {
+                            ApiError::conflict("a script with this slug already exists")
+                        } else {
+                            ApiError::from(err)
+                        }
+                    })?;
+                crate::qapp::insert_version(e, &id, 1, &v, &ctx.username, &change_note)?;
+                Ok(())
+            })?;
+            Ok(json!({"consumerKind": "script", "consumerId": id,
+                      "definitionId": id, "slug": slug,
+                      "version": 1, "draft": true, "published": false,
+                      "lifecycle": "draft", "created": true}))
+        }
+    }
+}
+
+fn import_check_draft(
+    e: &Engine,
+    ctx: &SessionCtx,
+    p: &Value,
+    sha: &str,
+    path: &str,
+    content: &str,
+) -> Result<Value, ApiError> {
+    let doc: Value = serde_json::from_str(content)
+        .map_err(|_| ApiError::validation("check import file is not valid JSON"))?;
+    let spec = doc.get("spec").cloned().unwrap_or_else(|| doc.clone());
+    crate::assurance::validate_spec(&spec)?;
+    let _ = (sha, path);
+    match s(p, "consumerId").filter(|x| !x.trim().is_empty()) {
+        Some(consumer_id) => {
+            let def = crate::assurance::get_definition(e, &consumer_id)?;
+            if def["owner"].as_str() != Some(ctx.username.as_str())
+                && !ctx.has(crate::assurance::PERM_ADMIN)
+                && !ctx.has(PERM_ADMIN)
+            {
+                return Err(ApiError::denied(
+                    "only the check owner, an assurance:admin holder, or git:admin may import a draft into this definition",
+                ));
+            }
+            let def_id = def["id"].as_str().unwrap_or_default().to_string();
+            let next: i64 = e
+                .conn
+                .query_row(
+                    "SELECT COALESCE(MAX(version),0)+1 FROM assurance_versions WHERE definition_id=?1",
+                    params![def_id],
+                    |r| r.get(0),
+                )
+                .map_err(ApiError::from)?;
+            crate::itsm::in_tx(e, |e| {
+                e.conn.execute(
+                    "INSERT INTO assurance_versions(definition_id,version,spec_json,author,created_at) VALUES(?1,?2,?3,?4,?5)",
+                    params![def_id, next, spec.to_string(), ctx.username, now_str()],
+                )?;
+                e.conn.execute(
+                    "UPDATE assurance_definitions SET lifecycle='draft',current_version=?2,updated_at=?3 WHERE id=?1",
+                    params![def_id, next, now_str()],
+                )?;
+                Ok(())
+            })?;
+            Ok(json!({"consumerKind": "check", "consumerId": def_id,
+                      "definitionId": def_id, "slug": def["slug"],
+                      "version": next, "draft": true, "published": false,
+                      "lifecycle": "draft"}))
+        }
+        None => {
+            let name = s(p, "name")
+                .or_else(|| doc.get("name").and_then(|v| v.as_str()).map(|x| x.to_string()))
+                .filter(|x| !x.trim().is_empty())
+                .ok_or_else(|| {
+                    ApiError::validation("name required when consumerId is absent (new check definition)")
+                })?;
+            let slug = s(p, "slug")
+                .or_else(|| {
+                    if s(p, "name").is_some() {
+                        Some(slugify(&name))
+                    } else {
+                        doc.get("slug").and_then(|v| v.as_str()).map(|x| x.to_string())
+                    }
+                })
+                .unwrap_or_else(|| slugify(&name));
+            if slug.len() > 64
+                || slug.is_empty()
+                || !slug
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+            {
+                return Err(ApiError::validation("slug must be lowercase slug"));
+            }
+            let intent = s(p, "intent")
+                .or_else(|| doc.get("intent").and_then(|v| v.as_str()).map(|x| x.to_string()))
+                .unwrap_or_default();
+            let id = crypto::new_uuid();
+            let t = now_str();
+            crate::itsm::in_tx(e, |e| {
+                e.conn
+                    .execute(
+                        "INSERT INTO assurance_definitions(id,slug,name,intent,owner,lifecycle,current_version,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'draft',1,?6,?6)",
+                        params![id, slug, name, intent, ctx.username, t],
+                    )
+                    .map_err(|_| ApiError::conflict("a check with this slug already exists"))?;
+                e.conn.execute(
+                    "INSERT INTO assurance_versions(definition_id,version,spec_json,author,created_at) VALUES(?1,1,?2,?3,?4)",
+                    params![id, spec.to_string(), ctx.username, t],
+                )?;
+                Ok(())
+            })?;
+            Ok(json!({"consumerKind": "check", "consumerId": id,
+                      "definitionId": id, "slug": slug,
+                      "version": 1, "draft": true, "published": false,
+                      "lifecycle": "draft", "created": true}))
+        }
+    }
+}
+
+fn consumer_import_draft(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = e.require_any(p, "git.consumer.import_draft", &[PERM_WRITE, PERM_ADMIN])?;
+    let kind = consumer_kind(p)?;
+    let repo_ident = repo_ident(p)?;
+    let repo = find_repo(e, &repo_ident)?;
+    if repo.state == "quarantined" {
+        return Err(ApiError::validation("repository not found"));
+    }
+    let path = req(p, "path")?;
+    if !valid_path(&path) {
+        return Err(ApiError::validation("path invalid"));
+    }
+    let sha = s(p, "commitSha")
+        .or_else(|| s(p, "pinnedCommit"))
+        .or_else(|| s(p, "sha"))
+        .filter(|x| !x.trim().is_empty())
+        .ok_or_else(|| ApiError::validation("commitSha required (pinned full 40-hex commit)"))?;
+    if !valid_full_sha(&sha) {
+        return Err(ApiError::validation(
+            "commitSha must be a pinned full 40-hex commit sha; branch names and short shas are refused for import",
+        ));
+    }
+    // Pinned read through the broker (binary / >1 MiB refused).
+    let content = read_pinned_text(e, &repo.slug, &sha, &path)?;
+    let mut out = match kind.as_str() {
+        "script" => import_script_draft(e, &ctx, p, &repo.slug, &sha, &path, &content)?,
+        "check" => import_check_draft(e, &ctx, p, &sha, &path, &content)?,
+        _ => {
+            return Err(ApiError::validation(
+                "workflow import_draft is unsupported: workflow definitions have no draft lifecycle (a new version would supersede the latest version and change what runs); workflow export is supported, import creates no version and never overwrites a published definition",
+            ))
+        }
+    };
+    let _ = e.audit(
+        &ctx.username,
+        "git.consumer.import_draft",
+        &repo.slug,
+        "success",
+        &format!("{kind} {} draft v{} from {} {path}",
+            out["consumerId"].as_str().unwrap_or_default(),
+            out["version"].as_i64().unwrap_or_default(),
+            &sha[..12]),
+    );
+    out["repo"] = json!(repo.slug);
+    out["commitSha"] = json!(sha);
+    out["path"] = json!(path);
+    Ok(out)
+}
+
+/// Pins with computed state: stored `degraded` wins; otherwise
+/// `diverged` when the repo default-branch head has moved beyond
+/// the pinned commit, `mirrored` when head == pin. When the head
+/// cannot be read (broker unavailable / empty repo) the stored
+/// state is reported with `headKnown:false` — never faked.
+fn consumer_pins_list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    e.require_session(p, "git.consumer.pins", Some(PERM_READ))?;
+    let kind_filter = s(p, "consumerKind").filter(|x| !x.trim().is_empty());
+    if let Some(k) = &kind_filter {
+        if !matches!(k.as_str(), "script" | "check" | "workflow") {
+            return Err(ApiError::validation("consumerKind must be script|check|workflow"));
+        }
+    }
+    let repo_filter = match s(p, "repo").or_else(|| s(p, "slug")).or_else(|| s(p, "repoId")) {
+        Some(ident) if !ident.trim().is_empty() => Some(find_repo(e, &ident)?.id),
+        _ => None,
+    };
+    let b = broker();
+    let mut stmt = e
+        .conn
+        .prepare(
+            "SELECT p.consumer_kind,p.consumer_id,p.repo_id,p.pinned_commit,p.source_version,p.state,p.updated_at,r.slug,r.default_branch \
+             FROM git_consumer_pins p JOIN git_repos r ON r.id=p.repo_id \
+             WHERE (?1 IS NULL OR p.consumer_kind=?1) AND (?2 IS NULL OR p.repo_id=?2) \
+             ORDER BY p.consumer_kind,p.consumer_id LIMIT 500",
+        )
+        .map_err(ApiError::from)?;
+    let rows: Vec<(String, String, String, String, Option<String>, String, Option<String>, String, String)> =
+        stmt.query_map(params![kind_filter, repo_filter], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+            ))
+        })
+        .map_err(ApiError::from)?
+        .collect::<Result<_, _>>()
+        .map_err(ApiError::from)?;
+    drop(stmt);
+    let mut heads: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    let mut items = Vec::new();
+    for (kind, cid, repo_id, pinned, source_version, stored, updated_at, slug, default_branch) in rows {
+        let head = heads
+            .entry(repo_id.clone())
+            .or_insert_with(|| match (&b, find_repo(e, &repo_id)) {
+                (Ok(broker), Ok(repo)) => head_sha(broker, &repo),
+                _ => None,
+            })
+            .clone();
+        let state = if stored == "degraded" || pinned.is_empty() {
+            "degraded"
+        } else if let Some(h) = &head {
+            if h == &pinned {
+                "mirrored"
+            } else {
+                "diverged"
+            }
+        } else {
+            stored.as_str()
+        };
+        items.push(json!({
+            "consumerKind": kind, "consumerId": cid,
+            "repoId": repo_id, "repo": slug,
+            "defaultBranch": default_branch,
+            "pinnedCommit": pinned, "sourceVersion": source_version,
+            "state": state, "storedState": stored,
+            "headSha": head, "headKnown": head.is_some(),
+            "updatedAt": updated_at,
+        }));
+    }
+    Ok(json!({"available": b.is_ok(), "items": items, "total": items.len()}))
+}
+
+// ---------------------------------------------------------------------------
 // Backup foundation: bundle-per-repo under lock + manifest + journal
 // ---------------------------------------------------------------------------
 
@@ -1972,6 +2764,9 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
         "git.transport.read" => transport_read(e, p),
         "git.transport.abort" => transport_abort(e, p),
         "git.consumer.commit" => consumer_commit_rpc(e, p),
+        "git.consumer.export" => consumer_export(e, p),
+        "git.consumer.import_draft" => consumer_import_draft(e, p),
+        "git.consumer.pins" => consumer_pins_list(e, p),
         "git.backup.create" => backup_create(e, p),
         "git.backup.list" => backup_list(e, p),
         "git.reconcile" => {

@@ -1075,6 +1075,9 @@ export type MoleculeMethod =
   | "git.protection.set"
   | "git.push_operations.list"
   | "git.clone_info"
+  | "git.consumer.export"
+  | "git.consumer.import_draft"
+  | "git.consumer.pins"
   | "api.token.create"
   | "api.token.list"
   | "api.token.revoke"
@@ -1650,6 +1653,10 @@ export interface MoleculeApi {
   setGitProtection(req: any): Promise<ApiResult<any>>;
   listGitPushOperations(req: any): Promise<ApiResult<any>>;
   getGitCloneInfo(req: any): Promise<ApiResult<any>>;
+  // #78 S3 consumers: export / import-draft / pins (09-git.md)
+  exportGitConsumer(req: any): Promise<ApiResult<any>>;
+  importGitConsumerDraft(req: any): Promise<ApiResult<any>>;
+  listGitConsumerPins(req: any): Promise<ApiResult<any>>;
   // #34 API tokens T1: docs/schema/10-public-api.md (verify is internal-only, not exposed)
   createApiToken(req: any): Promise<ApiResult<any>>;
   listApiTokens(req: any): Promise<ApiResult<any>>;

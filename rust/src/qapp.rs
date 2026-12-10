@@ -69,7 +69,7 @@ pub fn contains_secret_ref(v: &Value) -> bool {
     }
 }
 
-fn valid_slug(slug: &str) -> bool {
+pub(crate) fn valid_slug(slug: &str) -> bool {
     !slug.is_empty()
         && slug.len() <= 64
         && slug
@@ -159,16 +159,16 @@ fn validate_inventory_reads(reads: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
-struct VersionInput {
-    source: String,
-    input_schema: Value,
-    output_schema: Value,
-    inventory_reads: Value,
-    output_kind: String,
-    timeout_seconds: i64,
+pub(crate) struct VersionInput {
+    pub(crate) source: String,
+    pub(crate) input_schema: Value,
+    pub(crate) output_schema: Value,
+    pub(crate) inventory_reads: Value,
+    pub(crate) output_kind: String,
+    pub(crate) timeout_seconds: i64,
 }
 
-fn parse_version_input(p: &Value, base: Option<&VersionInput>) -> Result<VersionInput, ApiError> {
+pub(crate) fn parse_version_input(p: &Value, base: Option<&VersionInput>) -> Result<VersionInput, ApiError> {
     let source = match s(p, "source") {
         Some(v) => v,
         None => base
@@ -255,7 +255,7 @@ fn definition_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
 const DEF_COLS: &str =
     "id,slug,name,description,owner,lifecycle,current_version,created_at,updated_at";
 
-fn load_definition(e: &Engine, id_or_slug: &str) -> Result<Value, ApiError> {
+pub(crate) fn load_definition(e: &Engine, id_or_slug: &str) -> Result<Value, ApiError> {
     e.conn
         .query_row(
             &format!("SELECT {DEF_COLS} FROM qapp_definitions WHERE id=?1 OR slug=?1"),
@@ -286,7 +286,7 @@ fn version_row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
 }
 const VER_COLS: &str = "definition_id,version,source_text,source_sha256,input_schema_json,output_schema_json,inventory_reads_json,output_kind,timeout_seconds,author,published_at,change_note,created_at";
 
-fn load_version(e: &Engine, definition_id: &str, version: i64) -> Result<Value, ApiError> {
+pub(crate) fn load_version(e: &Engine, definition_id: &str, version: i64) -> Result<Value, ApiError> {
     e.conn
         .query_row(
             &format!("SELECT {VER_COLS} FROM qapp_definition_versions WHERE definition_id=?1 AND version=?2"),
@@ -298,7 +298,7 @@ fn load_version(e: &Engine, definition_id: &str, version: i64) -> Result<Value, 
         .ok_or_else(|| ApiError::validation("qapp version not found"))
 }
 
-fn insert_version(
+pub(crate) fn insert_version(
     e: &Engine,
     definition_id: &str,
     version: i64,
@@ -452,6 +452,9 @@ pub fn definition_publish(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         return Err(ApiError::conflict("this qapp version is already published and immutable"));
     }
     let t = now_str();
+    // S3: if this version was exported to git, surface its pin.
+    // Export is explicit and never blocks publish; no pin = no field.
+    let git_pin = crate::git::consumer_pin_json(e, "script", &def_id, Some(version));
     crate::itsm::in_tx(e, |e| {
         e.conn.execute(
             "UPDATE qapp_definition_versions SET published_at=?3 WHERE definition_id=?1 AND version=?2 AND published_at IS NULL",
@@ -461,7 +464,11 @@ pub fn definition_publish(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             "UPDATE qapp_definitions SET lifecycle='published',updated_at=?2 WHERE id=?1",
             params![def_id, t],
         )?;
-        e.audit(&ctx.username, "qapp.definition.publish", &def_id, "ok", &format!("v{version}"))?;
+        e.audit(&ctx.username, "qapp.definition.publish", &def_id, "ok",
+            &match &git_pin {
+                Some(pin) => format!("v{version} pinnedCommit={}", &pin["pinnedCommit"].as_str().unwrap_or_default()[..12.min(pin["pinnedCommit"].as_str().unwrap_or_default().len())]),
+                None => format!("v{version}"),
+            })?;
         crate::events::emit_aaa(
             e,
             "molecule.qapp.definition_published",
@@ -472,7 +479,12 @@ pub fn definition_publish(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         )?;
         Ok(())
     })?;
-    definition_get(e, &json!({"sessionId": p["sessionId"], "id": def_id}))
+    let mut out = definition_get(e, &json!({"sessionId": p["sessionId"], "id": def_id}))?;
+    if let Some(pin) = git_pin {
+        out["pinnedCommit"] = pin["pinnedCommit"].clone();
+        out["gitPin"] = pin;
+    }
+    Ok(out)
 }
 
 pub fn definition_deprecate(e: &Engine, p: &Value) -> Result<Value, ApiError> {
@@ -995,6 +1007,9 @@ pub fn run_qapp(
             "this qapp declares inventory reads; running it also requires itsm.cmdb:read (snapshot is bounded by caller permissions)",
         ));
     }
+    // S3: run record pins the version; if that version was
+    // exported, the response/audit also carry the git pin.
+    let git_pin = crate::git::consumer_pin_json(e, "script", &def_id, Some(version));
     let run_id = uuid::Uuid::new_v4().to_string();
     let started = now_str();
     let start = std::time::Instant::now();
@@ -1102,7 +1117,11 @@ pub fn run_qapp(
             if status == "completed" { "qapp.run.completed" } else { "qapp.run.failed" },
             &def_id,
             if status == "completed" { "ok" } else { "failed" },
-            error_code.as_deref().unwrap_or(""),
+            &match (&git_pin, error_code.as_deref()) {
+                (Some(pin), _) => format!("pinnedCommit={}", &pin["pinnedCommit"].as_str().unwrap_or_default()[..12.min(pin["pinnedCommit"].as_str().unwrap_or_default().len())]),
+                (None, Some(code)) => code.to_string(),
+                (None, None) => String::new(),
+            },
         )?;
         crate::events::emit_aaa(
             e,
@@ -1122,13 +1141,19 @@ pub fn run_qapp(
         )?;
         Ok(())
     })?;
-    e.conn
+    let mut out = e
+        .conn
         .query_row(
             &format!("SELECT {RUN_COLS} FROM qapp_runs WHERE id=?1"),
             params![run_id],
             run_row,
         )
-        .map_err(ApiError::from)
+        .map_err(ApiError::from)?;
+    if let Some(pin) = git_pin {
+        out["pinnedCommit"] = pin["pinnedCommit"].clone();
+        out["gitPin"] = pin;
+    }
+    Ok(out)
 }
 
 pub fn run_rpc(e: &Engine, p: &Value) -> Result<Value, ApiError> {
