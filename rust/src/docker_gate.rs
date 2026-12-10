@@ -1464,7 +1464,7 @@ pub const READ_METHODS: &[&str] = &[
     "git.repo.list","git.repo.get","git.tree.list","git.file.get","git.commit.list",
     "git.commit.get","git.diff.get","git.ref.list","git.protection.list",
     "git.push_operations.list","git.clone_info","git.backup.list",
-    "api.token.list","api.token.verify","api.token.policy.get","api.posture.get",
+    "api.token.list","api.token.verify","api.token.policy.get","api.posture.get","api.http.request",
     // Git transport: classified Read so clone/fetch may continue
     // while gated; the transport itself refuses receive-pack when
     // gated/maintenance (plan v2 §5.1), enforced in git.rs.

@@ -1,0 +1,56 @@
+openapi: 3.1.0
+info:
+  title: Molecule Public API
+  version: v1
+  description: |
+    T3 substrate (#34 plan v2). Bearer mol_ token auth, posture
+    disabled by default, plaintext LAN only via expiring Admin ack
+    or reverse-proxy HTTPS. Error envelope
+    {error:{code,message,requestId}}. Cursor pagination
+    limit default 50 max 200 {items,nextCursor}. ETag is integer
+    expectedVersion; If-Match missing 428, mismatch 412,
+    wildcard/weak 422. Idempotency-Key retained-result replay 24h,
+    reuse with different request 422, in-flight 409.
+    Body cap 1 MiB (413). Rate 600 read/min, 120 run/min per token,
+    429 + Retry-After. Resource routes arrive in T4/T5.
+servers:
+  - url: /api/v1
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/meta:
+    get:
+      summary: API metadata, capabilities, limits, ack posture
+      responses:
+        '200': {description: Meta}
+        '401': {description: Invalid token}
+        '403': {description: API disabled or plaintext refused}
+  /api/v1/health:
+    get:
+      summary: Health (detail only when enabled/authenticated posture allows)
+      security: []
+      responses:
+        '200': {description: OK}
+        '403': {description: API disabled}
+  /api/v1/openapi.yaml:
+    get:
+      summary: This document (authenticated)
+      responses:
+        '200': {description: OpenAPI YAML}
+        '401': {description: Invalid token}
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Molecule API token mol_<prefix>_<secret>
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: {type: string}
+            message: {type: string}
+            requestId: {type: string}

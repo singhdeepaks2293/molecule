@@ -75,6 +75,8 @@ services:
       # same engine-owned / web-traverse tmpfs dir. Only
       # git.transport.* calls use it; browser RPC stays on app.sock.
       MOLECULE_GIT_RPC_SOCKET: "/run/molecule-app/git.sock"
+      MOLECULE_API_RPC_SOCKET: "/run/molecule-app/api.sock"
+      MOLECULE_API_HTTP_ENABLED: "1"
       # Comma-separated CIDRs of reverse proxies whose
       # x-forwarded-proto the web-server may trust (empty = trust
       # none; direct plain HTTP then needs the plaintext ack).

@@ -688,7 +688,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "api.token.create","api.token.list","api.token.revoke","api.token.revokeAll",
     "api.token.releaseQuarantine","api.token.verify","api.token.policy.get",
     "api.token.policy.set","api.token.sweep",
-    "api.posture.get","api.posture.set",
+    "api.posture.get","api.posture.set","api.http.request",
     "git.transport.begin","git.transport.write","git.transport.finish",
     "git.transport.read","git.transport.abort",
 ];
@@ -717,6 +717,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         }
     }
     if method.starts_with("inventory.") { return match method { "inventory.list"=>crate::inventory::list(engine,params),"inventory.get"=>crate::inventory::get_one(engine,params),"inventory.create"=>crate::inventory::create(engine,params),"inventory.update"=>crate::inventory::update(engine,params),"inventory.delete"=>crate::inventory::delete(engine,params),"inventory.observe"=>crate::inventory::observe(engine,params),"inventory.validateStepIo"=>crate::inventory::validate_step_io(engine,params),_=>Err(ApiError::validation("unknown inventory method")) }; }
+    if method == "api.http.request" { return crate::public_api::dispatch(engine, method, params); }
     if method.starts_with("api.token.") || method.starts_with("api.posture.") {
         return crate::tokens::dispatch(engine, method, params);
     }

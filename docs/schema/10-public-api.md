@@ -1,4 +1,4 @@
-# Public API + API tokens (issue #34, plan v2, schema v39)
+# Public API + API tokens (issue #34, plan v2, schema v40)
 
 One token system, two consumers: Git smart HTTP (#78 S2, Basic
 auth `username:mol_…`, **live in T2, default OFF**) and the public
@@ -110,3 +110,22 @@ requires reverse-proxy HTTPS (preferred) or the expiring (≤30 d),
 per-surface, audited plaintext acknowledgement of plan §5.3 —
 tokens over plain HTTP on a LAN are sniffable by anyone on the
 segment. The GUI token panel carries this warning permanently.
+
+## T3 API substrate (schema v40)
+
+`GET /api/v1/meta|health|openapi.yaml` only (resources T4/T5).
+Web bridge forwards `/api/v1/*` over dedicated api Unix socket
+(`MOLECULE_API_RPC_SOCKET`, Docker `/run/molecule-app/api.sock`);
+only `api.http.request` exists there, browser RPC cannot call it.
+Rust route table + NEVER list in `rust/src/public_api.rs`;
+hand-authored `docs/schema/openapi.yaml` embedded, bijection test.
+Posture: `api` surface disabled by default, separate enable +
+plaintext ack (≤30d, optional CIDR) like git; master switch
+`MOLECULE_API_HTTP_ENABLED` (compose ships 1, posture off).
+Bearer token verified in-engine, rate/audit per call, requestId
+echoed. Error envelope `{error:{code,message,requestId}}`, body
+cap 1 MiB. Cursor pagination + ETag=`expectedVersion` helpers
+(limit 50/200, If-Match missing 428/mismatch 412/wildcard 422)
+ready for T4/T5. Migration v40 `api_idempotency` dedicated
+retained-result replay table (24h, claim/complete/abandon,
+reuse 422, in-flight 409); sweep prunes expired.

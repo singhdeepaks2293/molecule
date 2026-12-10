@@ -28,6 +28,7 @@ mod itsm_step8;
 mod itsm_step9;
 mod kafka;
 mod migrations;
+mod public_api;
 mod qapp;
 mod relay;
 mod search;
@@ -134,6 +135,8 @@ enum Channel {
     /// git.transport.* — that separation is the web tier's internal
     /// authentication, so token verify is never a public oracle.
     GitSocket,
+    /// Dedicated public-API socket (#34 T3): only api.http.request.
+    ApiSocket,
 }
 
 fn handle_line(engine: &engine::Engine, line: &str, channel: Channel) -> Value {
@@ -168,6 +171,12 @@ fn handle_line(engine: &engine::Engine, line: &str, channel: Channel) -> Value {
             -32601,
             &format!("Method not allowed on the git transport channel: {method}"),
         );
+    }
+    if channel == Channel::ApiSocket && method != "api.http.request" {
+        return jsonrpc_error(&id, -32601, &format!("Method not allowed on the api channel: {method}"));
+    }
+    if channel != Channel::ApiSocket && method == "api.http.request" {
+        return jsonrpc_error(&id, -32601, &format!("Method not allowed on this channel: {method}"));
     }
     if channel != Channel::GitSocket && method.starts_with("git.transport.") {
         return jsonrpc_error(
@@ -565,6 +574,7 @@ fn main() {
         ("MOLECULE_INTERNAL_RPC_SOCKET", Channel::InternalSocket),
         ("MOLECULE_APP_RPC_SOCKET", Channel::AppSocket),
         ("MOLECULE_GIT_RPC_SOCKET", Channel::GitSocket),
+        ("MOLECULE_API_RPC_SOCKET", Channel::ApiSocket),
     ] {
         match std::env::var(env_name) {
             Ok(path) if !path.trim().is_empty() => {
@@ -580,7 +590,7 @@ fn main() {
             _ => {
                 // Git socket is optional: absent = transport
                 // unavailable, never a startup failure.
-                if docker && channel != Channel::GitSocket {
+                if docker && channel != Channel::GitSocket && channel != Channel::ApiSocket {
                     socket_errors.push(format!("{env_name} is not configured"));
                 }
             }

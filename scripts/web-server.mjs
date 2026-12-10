@@ -129,6 +129,9 @@ const DATA_DIR = dataDir();
 const GIT_SOCKET =
   process.env.MOLECULE_GIT_RPC_SOCKET ||
   (DOCKER_MODE ? "/run/molecule-app/git.sock" : join(DATA_DIR, "git.sock"));
+const API_SOCKET =
+  process.env.MOLECULE_API_RPC_SOCKET ||
+  (DOCKER_MODE ? "/run/molecule-app/api.sock" : join(DATA_DIR, "api.sock"));
 const TRUSTED_PROXIES = (process.env.MOLECULE_TRUSTED_PROXIES ?? "")
   .split(",")
   .map((s) => s.trim())
@@ -176,6 +179,7 @@ function makeChannel(label) {
 }
 const appChannel = makeChannel("engine");
 const gitChannel = makeChannel("git engine");
+const apiChannel = makeChannel("api engine");
 
 function failPending(channel, reason) {
   for (const [id, entry] of channel.pending) {
@@ -245,6 +249,32 @@ function engineCall(method, params, timeoutMs = RPC_TIMEOUT_MS) {
 function gitCall(method, params, timeoutMs = GIT_RPC_TIMEOUT_MS) {
   return channelCall(gitChannel, GIT_SOCKET, method, params, timeoutMs);
 }
+function apiCall(method, params, timeoutMs = RPC_TIMEOUT_MS) {
+  return channelCall(apiChannel, API_SOCKET, method, params, timeoutMs);
+}
+// Public REST API (#34 T3): dumb forwarder, Rust decides routes.
+// Bearer token forwarded over dedicated api socket only, never logged.
+async function handlePublicApi(req,res,url,path){
+  const rid=String(req.headers["x-request-id"]||"").slice(0,128)||undefined;
+  let raw=""; let size=0; let tooLarge=false;
+  for await (const chunk of req){ size+=chunk.length; if(size>1024*1024){tooLarge=true;} else raw+=chunk; }
+  if(tooLarge){res.writeHead(413,{"content-type":"application/json"});res.end(JSON.stringify({error:{code:"PAYLOAD_TOO_LARGE",message:"body cap 1 MiB",requestId:rid??null}}));return;}
+  let body=null;
+  if(raw){ try{body=JSON.parse(raw);}catch{res.writeHead(422,{"content-type":"application/json"});res.end(JSON.stringify({error:{code:"VALIDATION_FAILED",message:"invalid JSON",requestId:rid??null}}));return;} }
+  const auth=String(req.headers.authorization||"");
+  const token=auth.startsWith("Bearer ")?auth.slice(7).trim():null;
+  const sourceIp=String(req.socket.remoteAddress??"").replace(/^::ffff:/i,"");
+  try{
+    const msg=await apiCall("api.http.request",{method:req.method,path,query:Object.fromEntries(url.searchParams),body,token,sourceIp,forwardedProto:req.headers["x-forwarded-proto"]?.split(",")[0]?.trim()||null,proxyTrusted:isTrustedProxy(sourceIp),requestId:rid,ifMatch:req.headers["if-match"]||null,idempotencyKey:req.headers["idempotency-key"]||null});
+    const data=msg?.result?.data;
+    if(!data||typeof data.status!=="number") throw new Error("bad api reply");
+    const headers={"content-type":data.headers?.["content-type"]||"application/json","x-request-id":data.headers?.["x-request-id"]||rid||""};
+    for(const k of ["www-authenticate","retry-after","allow","etag","idempotency-replayed"]) if(data.headers?.[k]) headers[k]=data.headers[k];
+    console.log(`${req.method} ${path} -> ${data.status}`);
+    res.writeHead(data.status,headers);
+    res.end(data.bodyText!==undefined?data.bodyText:JSON.stringify(data.body??{}));
+  }catch{res.writeHead(502,{"content-type":"application/json"});res.end(JSON.stringify({error:{code:"ENGINE_UNAVAILABLE",message:"API engine unavailable",requestId:rid??null}}));}
+}
 
 // ---- dev transport: stdio child (non-Docker only) ----
 
@@ -259,6 +289,7 @@ function startEngineChild() {
       // <DATA_DIR>/git.sock (or the operator's explicit path) and
       // this server connects there — never over stdio.
       MOLECULE_GIT_RPC_SOCKET: GIT_SOCKET,
+      MOLECULE_API_RPC_SOCKET: API_SOCKET,
     },
     stdio: ["pipe", "pipe", "inherit"], // engine logs go to our stderr
   });
@@ -274,6 +305,9 @@ function startEngineChild() {
     if (gitChannel.socket) gitChannel.socket.destroy();
     gitChannel.sendLine = null;
     failPending(gitChannel, "Engine unavailable");
+    if (apiChannel.socket) apiChannel.socket.destroy();
+    apiChannel.sendLine = null;
+    failPending(apiChannel, "Engine unavailable");
   };
   engineChild.on("exit", (code, signal) => onDown(`exited (code=${code} signal=${signal})`));
   engineChild.on("error", (err) => onDown(`spawn failed: ${err.message}`));
@@ -1600,6 +1634,7 @@ const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const path = url.pathname;
 
+    if (path === "/api/v1" || path.startsWith("/api/v1/")) { await handlePublicApi(req,res,url,path); return; }
     if (path === "/git" || path.startsWith("/git/")) {
       await handleGit(req, res, url, path);
       return;
@@ -1651,7 +1686,7 @@ const server = createServer(async (req, res) => {
       // Git transport is reachable ONLY via /git/* over the
       // dedicated git socket — never via browser RPC on the app
       // socket, whatever token a caller presents here.
-      if (body.method.startsWith("git.transport.")) {
+      if (body.method.startsWith("git.transport.") || body.method === "api.http.request") {
         console.log(`POST /api/rpc ${body.method} -> 403`);
         res.writeHead(403, { "content-type": "application/json" });
         res.end(JSON.stringify(jsonRpcError(id, -32000, "Git transport is not available over /api/rpc")));

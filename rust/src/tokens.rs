@@ -1025,10 +1025,8 @@ fn posture_get(e: &Engine, p: &Value) -> Result<Value, ApiError> {
 fn posture_set(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let ctx = e.require_session(p, "api.posture.set", Some(PERM_API_ADMIN))?;
     let surface = s(p, "surface").unwrap_or_else(|| "git".into());
-    if surface != "git" {
-        return Err(ApiError::validation(
-            "only the git surface can be configured in T2; the REST API surface arrives in T3",
-        ));
+    if surface != "git" && surface != "api" {
+        return Err(ApiError::validation("surface must be api or git"));
     }
     let cur = posture_row(e, &surface);
     let enabled = p
@@ -1162,6 +1160,7 @@ fn sweep(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             params![fmt(now)],
         )
         .map_err(ApiError::from)?;
+    let idempotency_pruned = e.conn.execute("DELETE FROM api_idempotency WHERE expires_at<?1", params![fmt(now)]).unwrap_or(0);
     let failures_pruned = e
         .conn
         .execute(
@@ -1174,10 +1173,10 @@ fn sweep(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         "api.token.sweep",
         "api_tokens",
         "success",
-        &format!("wiped={wiped} purged={purged} acksExpired={acks_expired} failuresPruned={failures_pruned}"),
+        &format!("wiped={wiped} purged={purged} acksExpired={acks_expired} failuresPruned={failures_pruned} idempotencyPruned={idempotency_pruned}"),
     );
     Ok(
-        json!({"wiped": wiped, "purged": purged, "acksExpired": acks_expired, "failuresPruned": failures_pruned}),
+        json!({"wiped": wiped, "purged": purged, "acksExpired": acks_expired, "failuresPruned": failures_pruned, "idempotencyPruned": idempotency_pruned}),
     )
 }
 

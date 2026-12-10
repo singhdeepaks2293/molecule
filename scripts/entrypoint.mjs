@@ -98,6 +98,7 @@ const DATA_DIR = process.env.MOLECULE_DATA_DIR ?? "/app/data";
 const RPC_DIR = process.env.MOLECULE_RPC_DIR ?? "/rpc";
 const APP_SOCKET = process.env.MOLECULE_APP_RPC_SOCKET ?? "/run/molecule-app/app.sock";
 const GIT_SOCKET = process.env.MOLECULE_GIT_RPC_SOCKET ?? "/run/molecule-app/git.sock";
+const API_SOCKET = process.env.MOLECULE_API_RPC_SOCKET ?? "/run/molecule-app/api.sock";
 const INTERNAL_SOCKET = process.env.MOLECULE_INTERNAL_RPC_SOCKET ?? join(RPC_DIR, "engine.sock");
 const REPO_DIR = process.env.MOLECULE_REPO_DIR ?? "/repo";
 const RUNTIME_DIR = process.env.MOLECULE_RUNTIME_DIR ?? "/run/molecule";
@@ -288,6 +289,7 @@ function engineEnv() {
   // Explicit, not just copied: the engine must listen for git
   // transport exactly where the web-server connects.
   env.MOLECULE_GIT_RPC_SOCKET = GIT_SOCKET;
+  env.MOLECULE_API_RPC_SOCKET = API_SOCKET;
   env.MOLECULE_INTERNAL_RPC_SOCKET = INTERNAL_SOCKET;
   env.MOLECULE_REPO_DIR = REPO_DIR;
   return env;
@@ -309,6 +311,7 @@ function webEnv() {
   }
   env.MOLECULE_APP_RPC_SOCKET = APP_SOCKET;
   env.MOLECULE_GIT_RPC_SOCKET = GIT_SOCKET;
+  env.MOLECULE_API_RPC_SOCKET = API_SOCKET;
   return env;
 }
 

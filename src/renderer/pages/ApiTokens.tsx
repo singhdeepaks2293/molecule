@@ -112,9 +112,11 @@ export function ApiTokensPanel() {
     typeof gitPosture?.ackExpiresAt === "string" &&
     Date.parse(gitPosture.ackExpiresAt) > Date.now();
 
-  async function setPosture(params: AnyObj, okMsg: string) {
+  const apiPosture: AnyObj | null = postureData?.posture?.api ?? null;
+  const apiAckLive = typeof apiPosture?.ackExpiresAt === "string" && Date.parse(apiPosture.ackExpiresAt) > Date.now();
+  async function setPosture(params: AnyObj, okMsg: string, surface = "git") {
     setPostureBusy(true);
-    const res = await getApi().setApiPosture({ surface: "git", ...params });
+    const res = await getApi().setApiPosture({ surface, ...params });
     setPostureBusy(false);
     if (!res.ok) {
       toast.error(res.error?.message ?? "Posture update was refused.");
@@ -192,8 +194,7 @@ export function ApiTokensPanel() {
       <div role="alert" style={banner("warning")}>
         Tokens authenticate <strong>Git smart HTTP</strong> (clone / fetch /
         push) when an administrator has enabled that surface below; the
-        REST API (<span className="mono">/api/v1</span>, T3) does not exist
-        yet. Over <strong>plain HTTP on a LAN, tokens are sniffable by
+        REST API (<span className="mono">/api/v1</span>) when enabled below (meta/health in T3). Over <strong>plain HTTP on a LAN, tokens are sniffable by
         anyone on the segment</strong> — use loopback or a reverse-proxy
         HTTPS origin, or a time-boxed plaintext acknowledgement. A token is
         shown <strong>once</strong>; only its hash is stored.
@@ -278,6 +279,23 @@ export function ApiTokensPanel() {
             )}
           </>
         )}
+      </Card>
+
+      <Card>
+        <h3>REST API posture</h3>
+        {!apiPosture ? <p role="status">REST API posture is unavailable — unknown, not disabled.</p> : (<>
+          <p>Public API <span className="mono">/api/v1</span> is <Badge tone={apiPosture.enabled ? "ok" : "muted"}>{apiPosture.enabled ? "enabled" : "disabled"}</Badge> (meta/health/OpenAPI in T3; resources in T4).</p>
+          {apiAckLive ? <div role="alert" style={banner("warning")}><strong>Plaintext HTTP acknowledged</strong> until {fmtWhen(apiPosture.ackExpiresAt)}{apiPosture.ackCidr ? <> for CIDR <span className="mono">{apiPosture.ackCidr}</span></> : " for any source"}. Bearer tokens are sniffable on the segment.</div>
+          : <p>No live plaintext acknowledgement: non-loopback plain-HTTP API access is refused.</p>}
+          {isAdmin ? <div style={{display:"flex",gap:"var(--space-2)",flexWrap:"wrap"}}>
+            {apiPosture.enabled
+              ? <Button variant="danger" loading={postureBusy} onClick={() => void setPosture({enabled:false},"REST API disabled.","api")}>Disable REST API</Button>
+              : <Button variant="primary" loading={postureBusy} onClick={() => void setPosture({enabled:true},"REST API enabled.","api")}>Enable REST API</Button>}
+            {apiAckLive
+              ? <Button loading={postureBusy} onClick={() => void setPosture({revokeAck:true},"API plaintext acknowledgement revoked.","api")}>Revoke API ack</Button>
+              : <Button loading={postureBusy} onClick={() => void setPosture({ackPlaintextDays:30},"API plaintext acknowledged 30 days.","api")}>Acknowledge API plaintext 30d</Button>}
+          </div> : <p>Only an api:admin can change this posture.</p>}
+        </>)}
       </Card>
 
       {created ? (
