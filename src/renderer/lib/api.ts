@@ -754,6 +754,12 @@ export interface RendererApi {
   exportGitConsumer(req?: any): Promise<ApiResult<any>>;
   importGitConsumerDraft(req?: any): Promise<ApiResult<any>>;
   listGitConsumerPins(req?: any): Promise<ApiResult<any>>;
+  createGitBackup(req?: any): Promise<ApiResult<any>>;
+  listGitBackups(req?: any): Promise<ApiResult<any>>;
+  restoreGitBackup(req?: any): Promise<ApiResult<any>>;
+  runGitGc(req?: any): Promise<ApiResult<any>>;
+  listGitQuarantine(req?: any): Promise<ApiResult<any>>;
+  purgeGitQuarantine(req?: any): Promise<ApiResult<any>>;
   // #34 API tokens T1
   createApiToken(req?: any): Promise<ApiResult<any>>;
   listApiTokens(req?: any): Promise<ApiResult<any>>;
@@ -3142,6 +3148,12 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     exportGitConsumer: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).exportGitConsumer({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     importGitConsumerDraft: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).importGitConsumerDraft({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listGitConsumerPins: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listGitConsumerPins({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    createGitBackup: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).createGitBackup({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    listGitBackups: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listGitBackups({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    restoreGitBackup: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).restoreGitBackup({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    runGitGc: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).runGitGc({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    listGitQuarantine: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listGitQuarantine({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    purgeGitQuarantine: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).purgeGitQuarantine({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     createApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).createApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listApiTokens: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listApiTokens({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     revokeApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).revokeApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

@@ -1474,7 +1474,24 @@ pub fn reconcile(e: &Engine) -> Result<Value, ApiError> {
         let _ = e.audit(&actor, "git.push.reconcile", &repo.slug, "success", &format!("op {op_id} -> {outcome}"));
         results.push(json!({"operationId": op_id, "repo": repo.slug, "outcome": outcome}));
     }
-    Ok(json!({"reconciled": results}))
+    // Diverged sweep + opportunistic gc --auto tick (one repo).
+    let ctx = SessionCtx {
+        id: "system:git-reconcile".to_string(),
+        username: "system:git-reconcile".to_string(),
+        roles: vec!["system".to_string()],
+        permissions: vec![PERM_ADMIN.to_string()],
+        mfa_verified: true,
+    };
+    if let Ok(mut stmt) = e.conn.prepare(&format!(
+        "SELECT {REPO_COLS} FROM git_repos WHERE state != 'quarantined' ORDER BY slug")) {
+        if let Ok(rows) = stmt.query_map([], repo_from_row) {
+            for repo in rows.flatten() {
+                detect_diverged(e, &ctx, &b, &repo);
+            }
+        }
+    }
+    let gc = gc_auto_tick(e);
+    Ok(json!({"reconciled": results, "gc": gc}))
 }
 
 fn repo_has_ambiguous(e: &Engine, repo_id: &str) -> bool {
@@ -1746,6 +1763,8 @@ fn consumer_commit_inner(
                     "consumerKind": kind, "consumerId": cid, "pinnedCommit": new_sha,
                 }));
             }
+            // Head may have moved beyond other consumers' pins.
+            detect_diverged(e, ctx, &b, &repo);
             release_reservation(e, &op_id);
             op_transition(e, &op_id, "completed", Some("accepted"), None);
             Ok(json!({
@@ -1788,14 +1807,14 @@ fn upsert_pin(e: &Engine, kind: &str, cid: &str, repo: &Repo, commit: &str, sour
             params![kind, cid], |r| r.get(0)).optional().ok().flatten();
         if let Some(prev) = existing {
             let _ = e.conn.execute(
-                "UPDATE git_consumer_pins SET state='degraded',updated_at=?1 WHERE consumer_kind=?2 AND consumer_id=?3",
+                "UPDATE git_consumer_pins SET state='degraded',diverged_notified_head=NULL,updated_at=?1 WHERE consumer_kind=?2 AND consumer_id=?3",
                 params![now_str(), kind, cid]);
             let _ = prev;
             return;
         }
     }
     let _ = e.conn.execute(
-        "INSERT INTO git_consumer_pins(consumer_kind,consumer_id,repo_id,pinned_commit,source_version,state,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(consumer_kind,consumer_id) DO UPDATE SET repo_id=?3,pinned_commit=?4,source_version=?5,state=?6,updated_at=?7",
+        "INSERT INTO git_consumer_pins(consumer_kind,consumer_id,repo_id,pinned_commit,source_version,state,diverged_notified_head,updated_at) VALUES (?1,?2,?3,?4,?5,?6,NULL,?7) ON CONFLICT(consumer_kind,consumer_id) DO UPDATE SET repo_id=?3,pinned_commit=?4,source_version=?5,state=?6,diverged_notified_head=NULL,updated_at=?7",
         params![kind, cid, repo.id, commit, source_version, state, now_str()],
     );
 }
@@ -2484,7 +2503,7 @@ fn consumer_import_draft(e: &Engine, p: &Value) -> Result<Value, ApiError> {
 /// cannot be read (broker unavailable / empty repo) the stored
 /// state is reported with `headKnown:false` — never faked.
 fn consumer_pins_list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
-    e.require_session(p, "git.consumer.pins", Some(PERM_READ))?;
+    let ctx = e.require_session(p, "git.consumer.pins", Some(PERM_READ))?;
     let kind_filter = s(p, "consumerKind").filter(|x| !x.trim().is_empty());
     if let Some(k) = &kind_filter {
         if !matches!(k.as_str(), "script" | "check" | "workflow") {
@@ -2496,6 +2515,17 @@ fn consumer_pins_list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         _ => None,
     };
     let b = broker();
+    // Pins-read divergence detection (deduped event, v41 marker).
+    if let Ok(broker) = &b {
+        if let Ok(mut stmt) = e.conn.prepare(&format!(
+            "SELECT {REPO_COLS} FROM git_repos WHERE state != 'quarantined' ORDER BY slug")) {
+            if let Ok(rows) = stmt.query_map([], repo_from_row) {
+                for repo in rows.flatten() {
+                    detect_diverged(e, &ctx, broker, &repo);
+                }
+            }
+        }
+    }
     let mut stmt = e
         .conn
         .prepare(
@@ -2592,11 +2622,42 @@ fn backup_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             let refs = refresh_refs_cache(e, &b, repo);
             let ref_map: serde_json::Map<String, Value> = refs.iter()
                 .map(|(n, sha)| (n.clone(), json!(sha))).collect();
+            // S4: full DB-row metadata in the manifest (additive
+            // fields, format stays molecule-git-backup/1) so restore
+            // can rebuild repos/protection/pins even when the DB
+            // rows are gone. Empty repos carry them too.
+            let protection: Vec<Value> = protections(e, &repo.id).iter().map(|r| json!({
+                "pattern": r.pattern, "allowDirectPush": r.allow_direct_push,
+                "allowForce": r.allow_force, "allowDelete": r.allow_delete,
+            })).collect();
+            let mut pins = Vec::new();
+            if let Ok(mut stmt) = e.conn.prepare(
+                "SELECT consumer_kind,consumer_id,pinned_commit,source_version,state FROM git_consumer_pins WHERE repo_id=?1") {
+                if let Ok(rows) = stmt.query_map(params![repo.id], |r| {
+                    Ok(json!({"consumerKind": r.get::<_, String>(0)?, "consumerId": r.get::<_, String>(1)?,
+                        "pinnedCommit": r.get::<_, String>(2)?, "sourceVersion": r.get::<_, Option<String>>(3)?,
+                        "state": r.get::<_, String>(4)?}))
+                }) {
+                    pins = rows.flatten().collect();
+                }
+            }
+            let meta = json!({
+                "displayName": repo.display_name, "description": repo.description,
+                "ownerKind": repo.owner_kind, "ownerRef": repo.owner_ref,
+                "createdBy": repo.created_by, "createdAt": repo.created_at,
+                "archivedAt": repo.archived_at,
+            });
             if refs.is_empty() {
-                manifest_repos.push(json!({
+                let mut entry = json!({
                     "repoId": repo.id, "slug": repo.slug, "state": repo.state,
+                    "defaultBranch": repo.default_branch,
                     "bundle": Value::Null, "empty": true, "refs": ref_map,
-                }));
+                    "protection": protection, "consumerPins": pins,
+                });
+                if let (Some(o), Some(m)) = (entry.as_object_mut(), meta.as_object()) {
+                    for (k, v) in m { o.insert(k.clone(), v.clone()); }
+                }
+                manifest_repos.push(entry);
                 continue;
             }
             // fsck before bundling; a corrupt repo fails the backup.
@@ -2617,27 +2678,16 @@ fn backup_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             }
             let sha = sha256_file(&bundle_path)?;
             let size = std::fs::metadata(&bundle_path).map(|m| m.len() as i64).unwrap_or(0);
-            let protection: Vec<Value> = protections(e, &repo.id).iter().map(|r| json!({
-                "pattern": r.pattern, "allowDirectPush": r.allow_direct_push,
-                "allowForce": r.allow_force, "allowDelete": r.allow_delete,
-            })).collect();
-            let mut pins = Vec::new();
-            if let Ok(mut stmt) = e.conn.prepare(
-                "SELECT consumer_kind,consumer_id,pinned_commit,source_version,state FROM git_consumer_pins WHERE repo_id=?1") {
-                if let Ok(rows) = stmt.query_map(params![repo.id], |r| {
-                    Ok(json!({"consumerKind": r.get::<_, String>(0)?, "consumerId": r.get::<_, String>(1)?,
-                        "pinnedCommit": r.get::<_, String>(2)?, "sourceVersion": r.get::<_, Option<String>>(3)?,
-                        "state": r.get::<_, String>(4)?}))
-                }) {
-                    pins = rows.flatten().collect();
-                }
-            }
-            manifest_repos.push(json!({
+            let mut entry = json!({
                 "repoId": repo.id, "slug": repo.slug, "state": repo.state,
                 "defaultBranch": repo.default_branch, "bundle": bundle_name,
                 "bundleSha256": sha, "sizeBytes": size, "refs": ref_map,
                 "protection": protection, "consumerPins": pins,
-            }));
+            });
+            if let (Some(o), Some(m)) = (entry.as_object_mut(), meta.as_object()) {
+                for (k, v) in m { o.insert(k.clone(), v.clone()); }
+            }
+            manifest_repos.push(entry);
         }
         let _ = e.conn.execute(
             "UPDATE git_backup_journal SET state='bundled',updated_at=?1 WHERE id=?2",
@@ -2702,13 +2752,686 @@ fn backup_list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         Ok(json!({"id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?,
             "state": r.get::<_, String>(2)?, "manifestSha256": r.get::<_, Option<String>>(3)?,
             "detail": r.get::<_, Option<String>>(4)?, "createdAt": r.get::<_, String>(5)?,
-            "updatedAt": r.get::<_, String>(6)?}))
+            "updatedAt": r.get::<_, String>(6)?,
+            "restorable": r.get::<_, String>(1)? == "backup" && r.get::<_, String>(2)? == "completed"}))
     }).map_err(ApiError::from)?;
     let mut items = Vec::new();
     for r in rows {
         items.push(r.map_err(ApiError::from)?);
     }
     Ok(json!({"items": items}))
+}
+
+// ---------------------------------------------------------------------------
+// S4: restore / gc / quarantine purge / diverged events (plan §10, §13 S4)
+// ---------------------------------------------------------------------------
+
+/// Emit `git.consumer.diverged` once per mirrored->diverged
+/// transition (dedup: `diverged_notified_head`, migration v41).
+/// A pin whose head returns to the pinned commit transitions back
+/// to mirrored and the dedup marker clears, so a later divergence
+/// emits again. Degraded pins are left alone (their own event).
+/// Returns how many diverged events were emitted.
+fn detect_diverged(e: &Engine, ctx: &SessionCtx, b: &Broker, repo: &Repo) -> usize {
+    let Some(head) = head_sha(b, repo) else { return 0 };
+    let mut stmt = match e.conn.prepare(
+        "SELECT consumer_kind,consumer_id,pinned_commit,state,diverged_notified_head \
+         FROM git_consumer_pins WHERE repo_id=?1",
+    ) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    let pins: Vec<(String, String, String, String, Option<String>)> = stmt
+        .query_map(params![repo.id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default();
+    drop(stmt);
+    let mut emitted = 0;
+    for (kind, cid, pinned, stored, notified) in pins {
+        if stored == "degraded" || pinned.is_empty() {
+            continue;
+        }
+        if head == pinned {
+            if stored != "mirrored" || notified.is_some() {
+                let _ = e.conn.execute(
+                    "UPDATE git_consumer_pins SET state='mirrored',diverged_notified_head=NULL,updated_at=?1 WHERE consumer_kind=?2 AND consumer_id=?3",
+                    params![now_str(), kind, cid]);
+            }
+        } else if notified.as_deref() != Some(head.as_str()) {
+            let _ = e.conn.execute(
+                "UPDATE git_consumer_pins SET state='diverged',diverged_notified_head=?1,updated_at=?2 WHERE consumer_kind=?3 AND consumer_id=?4",
+                params![head, now_str(), kind, cid]);
+            emit(e, ctx, "git.consumer.diverged", repo, json!({
+                "consumerKind": kind, "consumerId": cid,
+                "pinnedCommit": pinned, "headSha": head,
+            }));
+            emitted += 1;
+        }
+    }
+    emitted
+}
+
+fn journal_update(e: &Engine, id: &str, state: &str, detail: Option<&str>) {
+    let _ = e.conn.execute(
+        "UPDATE git_backup_journal SET state=?1,detail=COALESCE(?2,detail),updated_at=?3 WHERE id=?4",
+        params![state, detail, now_str(), id]);
+}
+
+/// Ref map of a bare repo dir (for-each-ref), sorted by ref name.
+fn ref_map_of(b: &Broker, path: &Path) -> Vec<(String, String)> {
+    let mut refs = Vec::new();
+    if let Some(txt) = b.try_text(path, &["for-each-ref", "--format=%(refname) %(objectname)"]) {
+        for line in txt.lines() {
+            if let Some((name, sha)) = line.split_once(' ') {
+                refs.push((name.to_string(), sha.to_string()));
+            }
+        }
+    }
+    refs.sort();
+    refs
+}
+
+/// `git.backup.restore` (Admin, typed confirm `RESTORE`): staged
+/// restore from a completed backup journal/manifest. Manifest sha
+/// vs journal, schema pairing, per-bundle sha256, `bundle verify`,
+/// `clone --mirror` into staging under the git root, full fsck and
+/// ref-map equality are all verified BEFORE any swap. A mismatched
+/// pair (manifest hash / journal / schema) is refused unless
+/// `force:true` with the typed confirm, audited as forced; bundle /
+/// fsck / ref-map mismatches are integrity failures and are never
+/// forced — that repo is reported failed and the rest still restore
+/// (partial is explicit, per-repo outcomes in the journal detail).
+/// Existing live dirs are moved to quarantine-repos (never deleted,
+/// never adopted); orphan dirs under repos/ with no DB row and not
+/// in the manifest are quarantined too.
+fn backup_restore(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = e.require_session(p, "git.backup.restore", Some(PERM_ADMIN))?;
+    if e.maintenance_mode.load(Ordering::SeqCst) {
+        return Err(ApiError::maintenance_mode("git writes refused during maintenance/update"));
+    }
+    let confirm = s(p, "confirm").or_else(|| s(p, "typedConfirm")).unwrap_or_default();
+    if confirm != "RESTORE" {
+        return Err(ApiError::validation("typed confirmation must be RESTORE"));
+    }
+    let force = p.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+    let backup_id = s(p, "journalId").or_else(|| s(p, "backupId")).or_else(|| s(p, "id"))
+        .filter(|x| valid_uuid(x))
+        .ok_or_else(|| ApiError::validation("journalId (backup journal id) required"))?;
+    let b = broker()?;
+    let set_dir = b.root.join("bundles").join(&backup_id);
+    let manifest_path = set_dir.join("manifest.json");
+    let manifest_text = std::fs::read_to_string(&manifest_path)
+        .map_err(|_| ApiError::validation("backup manifest not found for that journalId"))?;
+    let manifest: Value = serde_json::from_str(&manifest_text)
+        .map_err(|_| ApiError::validation("backup manifest is not valid JSON"))?;
+    if manifest["format"].as_str() != Some("molecule-git-backup/1") {
+        return Err(ApiError::validation("backup manifest format not recognised"));
+    }
+    // Pairing checks (mismatched pair -> refuse unless force+audit).
+    let mut pair_problems: Vec<String> = Vec::new();
+    let journal: Option<(String, String, Option<String>)> = e.conn.query_row(
+        "SELECT kind,state,manifest_sha256 FROM git_backup_journal WHERE id=?1",
+        params![backup_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).optional().map_err(ApiError::from)?;
+    match &journal {
+        None => pair_problems.push("no backup journal row for this set (unpaired bundle set)".into()),
+        Some((kind, state, sha)) => {
+            if kind != "backup" || state != "completed" {
+                pair_problems.push(format!("journal is {kind}/{state}, not a completed backup"));
+            }
+            if sha.as_deref() != Some(sha256_bytes(manifest_text.as_bytes()).as_str()) {
+                pair_problems.push("manifest sha256 does not match the journal record".into());
+            }
+        }
+    }
+    if manifest["journalId"].as_str() != Some(backup_id.as_str()) {
+        pair_problems.push("manifest journalId does not match the selected backup".into());
+    }
+    let manifest_schema = manifest["schemaVersion"].as_i64().unwrap_or(-1);
+    if manifest_schema != e.schema_version as i64 {
+        pair_problems.push(format!(
+            "manifest schemaVersion {manifest_schema} != current schema {}", e.schema_version));
+    }
+    if !pair_problems.is_empty() && !force {
+        return Err(ApiError::conflict(format!(
+            "restore refused: mismatched backup pair ({}); pass force:true with the typed RESTORE confirm to override (audited)",
+            pair_problems.join("; "))));
+    }
+    let restore_id = crypto::new_uuid();
+    let now = now_str();
+    e.conn.execute(
+        "INSERT INTO git_backup_journal(id,kind,state,manifest_path,manifest_sha256,created_at,updated_at) VALUES (?1,'restore','started',?2,?3,?4,?4)",
+        params![restore_id, manifest_path.to_string_lossy(),
+                sha256_bytes(manifest_text.as_bytes()), now],
+    ).map_err(ApiError::from)?;
+    if force && !pair_problems.is_empty() {
+        let _ = e.audit(&ctx.username, "git.backup.restore", &backup_id, "success",
+            &format!("FORCED restore of mismatched pair: {}", pair_problems.join("; ")));
+    }
+    let manifest_repos = manifest["repos"].as_array().cloned().unwrap_or_default();
+    let staging_root = b.root.join("tmp").join(format!("restore-{restore_id}"));
+    let _ = std::fs::create_dir_all(&staging_root);
+    // Phase 1: stage + verify every repo; nothing is swapped yet.
+    struct Staged { entry: Value, staging: PathBuf }
+    let mut staged: Vec<Staged> = Vec::new();
+    let mut outcomes: Vec<Value> = Vec::new();
+    for entry in &manifest_repos {
+        let slug = entry["slug"].as_str().unwrap_or_default().to_string();
+        let repo_id = entry["repoId"].as_str().unwrap_or_default().to_string();
+        let fail = |outcomes: &mut Vec<Value>, reason: &str| {
+            outcomes.push(json!({"repoId": repo_id, "slug": slug,
+                "outcome": "failed", "reason": reason}));
+        };
+        if !valid_uuid(&repo_id) || !valid_slug(&slug) {
+            fail(&mut outcomes, "manifest repo id/slug invalid");
+            continue;
+        }
+        // Slug owned by a different repo id: refuse that repo.
+        let slug_owner: Option<String> = e.conn.query_row(
+            "SELECT id FROM git_repos WHERE slug=?1", params![slug], |r| r.get(0),
+        ).optional().map_err(ApiError::from)?;
+        if slug_owner.as_deref().is_some_and(|o| o != repo_id) {
+            fail(&mut outcomes, "slug is owned by a different repository id");
+            continue;
+        }
+        let staging = staging_root.join(format!("{repo_id}.git"));
+        let empty = entry["empty"].as_bool().unwrap_or(false)
+            || entry["bundle"].is_null();
+        let stage_result = (|| -> Result<(), String> {
+            if empty {
+                let branch = entry["defaultBranch"].as_str().unwrap_or("main");
+                hardened_init(&b, &staging, branch).map_err(|x| x.message)?;
+            } else {
+                let bundle_name = entry["bundle"].as_str()
+                    .ok_or("manifest bundle name missing")?;
+                // Bundle name is a plain file name, never a path.
+                if bundle_name.contains('/') || bundle_name.contains('\\')
+                    || bundle_name != format!("{repo_id}.bundle") {
+                    return Err("manifest bundle name invalid".into());
+                }
+                let bundle_path = set_dir.join(bundle_name);
+                let expect = entry["bundleSha256"].as_str()
+                    .ok_or("manifest bundleSha256 missing")?;
+                let actual = sha256_file(&bundle_path)
+                    .map_err(|_| "bundle file missing/unreadable".to_string())?;
+                if actual != expect {
+                    return Err("bundle sha256 mismatch (integrity failure, never forced)".into());
+                }
+                let bundle_str = bundle_path.to_string_lossy().to_string();
+                // bundle verify needs a repo context; use a scratch
+                // init so a wiped live repo is not required.
+                let scratch = staging_root.join(format!("{repo_id}.verify.git"));
+                hardened_init(&b, &scratch, "main").map_err(|x| x.message)?;
+                let (vok, _) = b.run(Some(&scratch),
+                    &["bundle", "verify", &bundle_str], None, &[], 300, 1024 * 1024)
+                    .map_err(|x| x.message)?;
+                let _ = std::fs::remove_dir_all(&scratch);
+                if !vok {
+                    return Err("git bundle verify failed".into());
+                }
+                let staging_str = staging.to_string_lossy().to_string();
+                // Broker runs protocol.allow=never; cloning our own
+                // verified bundle file needs the file transport for
+                // this one operation (unset again when hardening).
+                let (cok, _) = b.run(None,
+                    &["clone", "--mirror", "--config=protocol.file.allow=always",
+                      "--", &bundle_str, &staging_str],
+                    None, &[], 300, 1024 * 1024).map_err(|x| x.message)?;
+                if !cok {
+                    return Err("clone --mirror from bundle failed".into());
+                }
+                // Harden the restored repo like a fresh create
+                // (clone --mirror writes its own config/remotes).
+                let _ = b.run(Some(&staging), &["remote", "remove", "origin"],
+                    None, &[], 30, 65536);
+                let _ = b.run(Some(&staging),
+                    &["config", "--unset", "protocol.file.allow"],
+                    None, &[], 30, 65536);
+                for (k, v) in [
+                    ("transfer.fsckObjects", "true"), ("fetch.fsckObjects", "true"),
+                    ("receive.fsckObjects", "true"), ("core.logAllRefUpdates", "true"),
+                    ("protocol.allow", "never"), ("uploadpack.allowAnySHA1InWant", "false"),
+                    ("receive.advertisePushOptions", "false"), ("gc.auto", "6700"),
+                ] {
+                    let _ = b.run(Some(&staging), &["config", k, v], None, &[], 30, 65536);
+                }
+                let hooks = staging.join("hooks");
+                if let Ok(rd) = std::fs::read_dir(&hooks) {
+                    for h in rd.flatten() { let _ = std::fs::remove_file(h.path()); }
+                }
+                let branch = entry["defaultBranch"].as_str().unwrap_or("main");
+                let _ = b.run(Some(&staging),
+                    &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
+                    None, &[], 30, 65536);
+            }
+            let (fsck_ok, _) = b.run(Some(&staging), &["fsck", "--full"],
+                None, &[], 300, 1024 * 1024).map_err(|x| x.message)?;
+            if !fsck_ok {
+                return Err("git fsck failed on staged restore".into());
+            }
+            // Ref-map equality with the manifest.
+            let want: Vec<(String, String)> = entry["refs"].as_object()
+                .map(|m| m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect())
+                .unwrap_or_default();
+            let mut want_sorted = want.clone();
+            want_sorted.sort();
+            if ref_map_of(&b, &staging) != want_sorted {
+                return Err("staged ref map does not match manifest (integrity failure, never forced)".into());
+            }
+            Ok(())
+        })();
+        match stage_result {
+            Ok(()) => staged.push(Staged { entry: entry.clone(), staging }),
+            Err(reason) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                fail(&mut outcomes, &reason);
+            }
+        }
+    }
+    journal_update(e, &restore_id, "verified", None);
+    // Orphan dirs under repos/: no DB row, not in this manifest ->
+    // quarantine, never adopt. (Manifest repos are swapped below.)
+    let manifest_ids: std::collections::HashSet<String> = manifest_repos.iter()
+        .filter_map(|r| r["repoId"].as_str().map(|s| s.to_string())).collect();
+    let mut quarantined_orphans: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(b.root.join("repos")) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            let Some(id) = name.strip_suffix(".git") else { continue };
+            if manifest_ids.contains(id) { continue; }
+            let known: bool = valid_uuid(id) && e.conn.query_row(
+                "SELECT COUNT(*) FROM git_repos WHERE id=?1", params![id],
+                |r| r.get::<_, i64>(0)).unwrap_or(0) > 0;
+            if !known {
+                let dst = b.root.join("quarantine-repos")
+                    .join(format!("orphan-{name}"));
+                if !dst.exists() && std::fs::rename(ent.path(), &dst).is_ok() {
+                    quarantined_orphans.push(name);
+                }
+            }
+        }
+    }
+    // Phase 2: swap verified staging into place + restore DB rows.
+    for st in staged {
+        let entry = &st.entry;
+        let repo_id = entry["repoId"].as_str().unwrap_or_default().to_string();
+        let slug = entry["slug"].as_str().unwrap_or_default().to_string();
+        let swap = (|| -> Result<Value, String> {
+            let _lock = acquire_lock(&b, &repo_id, &restore_id)
+                .map_err(|x| x.message)?;
+            let dest = b.repo_path(&repo_id).map_err(|x| x.message)?;
+            let mut preserved: Option<String> = None;
+            if dest.exists() {
+                let qname = format!("{repo_id}.git.pre-restore-{}", &restore_id[..8]);
+                let qdst = b.root.join("quarantine-repos").join(&qname);
+                std::fs::rename(&dest, &qdst)
+                    .map_err(|_| "could not quarantine existing repo dir".to_string())?;
+                preserved = Some(qname);
+            }
+            if let Err(err) = std::fs::rename(&st.staging, &dest) {
+                // Roll the preserved dir back; never leave a hole.
+                if let Some(qname) = &preserved {
+                    let _ = std::fs::rename(
+                        b.root.join("quarantine-repos").join(qname), &dest);
+                }
+                return Err(format!("swap into place failed: {err}"));
+            }
+            let _ = std::fs::set_permissions(&dest,
+                std::fs::Permissions::from_mode(0o700));
+            // DB rows from the manifest (additive fields; old
+            // manifests without them restore with honest defaults).
+            let state = entry["state"].as_str()
+                .filter(|s| matches!(*s, "active" | "archived"))
+                .unwrap_or("active");
+            let display = entry["displayName"].as_str().unwrap_or(&slug);
+            let description = entry["description"].as_str();
+            let branch = entry["defaultBranch"].as_str().unwrap_or("main");
+            let owner_kind = entry["ownerKind"].as_str()
+                .filter(|s| matches!(*s, "user" | "system")).unwrap_or("user");
+            let owner_ref = entry["ownerRef"].as_str();
+            let created_by = entry["createdBy"].as_str();
+            let created_at = entry["createdAt"].as_str().unwrap_or(&now);
+            let archived_at = entry["archivedAt"].as_str();
+            let size = dir_size(&dest);
+            e.conn.execute(
+                "INSERT INTO git_repos(id,slug,display_name,description,default_branch,state,owner_kind,owner_ref,size_bytes,created_by,created_at,updated_at,archived_at,quarantined_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,NULL) \
+                 ON CONFLICT(id) DO UPDATE SET slug=?2,display_name=?3,description=?4,default_branch=?5,state=?6,owner_kind=?7,owner_ref=?8,size_bytes=?9,updated_at=?12,archived_at=?13,quarantined_at=NULL",
+                params![repo_id, slug, display, description, branch, state,
+                        owner_kind, owner_ref, size, created_by, created_at,
+                        now, archived_at],
+            ).map_err(|x| x.to_string())?;
+            // Protection + pins replace wholesale from the manifest.
+            let _ = e.conn.execute(
+                "DELETE FROM git_protected_branches WHERE repo_id=?1", params![repo_id]);
+            if let Some(rows) = entry["protection"].as_array() {
+                for r in rows {
+                    if let Some(pattern) = r["pattern"].as_str() {
+                        let _ = e.conn.execute(
+                            "INSERT OR IGNORE INTO git_protected_branches(repo_id,pattern,allow_direct_push,allow_force,allow_delete) VALUES (?1,?2,?3,?4,?5)",
+                            params![repo_id, pattern,
+                                r["allowDirectPush"].as_str().unwrap_or("admin"),
+                                r["allowForce"].as_bool().unwrap_or(false) as i64,
+                                r["allowDelete"].as_bool().unwrap_or(false) as i64]);
+                    }
+                }
+            }
+            if protections(e, &repo_id).is_empty() {
+                let _ = e.conn.execute(
+                    "INSERT OR IGNORE INTO git_protected_branches(repo_id,pattern,allow_direct_push,allow_force,allow_delete) VALUES (?1,?2,'admin',0,0)",
+                    params![repo_id, branch]);
+            }
+            if let Some(pins) = entry["consumerPins"].as_array() {
+                for pin in pins {
+                    if let (Some(kind), Some(cid), Some(commit)) = (
+                        pin["consumerKind"].as_str(), pin["consumerId"].as_str(),
+                        pin["pinnedCommit"].as_str()) {
+                        let pstate = pin["state"].as_str()
+                            .filter(|s| matches!(*s, "mirrored" | "diverged" | "degraded"))
+                            .unwrap_or("mirrored");
+                        let _ = e.conn.execute(
+                            "INSERT INTO git_consumer_pins(consumer_kind,consumer_id,repo_id,pinned_commit,source_version,state,diverged_notified_head,updated_at) VALUES (?1,?2,?3,?4,?5,?6,NULL,?7) \
+                             ON CONFLICT(consumer_kind,consumer_id) DO UPDATE SET repo_id=?3,pinned_commit=?4,source_version=?5,state=?6,diverged_notified_head=NULL,updated_at=?7",
+                            params![kind, cid, repo_id, commit,
+                                    pin["sourceVersion"].as_str(), pstate, now]);
+                    }
+                }
+            }
+            if let Ok(repo) = find_repo(e, &repo_id) {
+                refresh_refs_cache(e, &b, &repo);
+                emit(e, &ctx, "git.backup.restored", &repo,
+                    json!({"backupJournalId": backup_id, "restoreJournalId": restore_id}));
+            }
+            Ok(json!({"repoId": repo_id, "slug": slug, "outcome": "restored",
+                "state": state, "sizeBytes": size,
+                "preservedPreviousAs": preserved}))
+        })();
+        match swap {
+            Ok(v) => outcomes.push(v),
+            Err(reason) => outcomes.push(json!({
+                "repoId": repo_id, "slug": slug,
+                "outcome": "failed", "reason": reason})),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&staging_root);
+    let restored = outcomes.iter().filter(|o| o["outcome"] == "restored").count();
+    let failed = outcomes.len() - restored;
+    let final_state = if failed == 0 { "completed" } else { "failed" };
+    let detail = json!({"backupJournalId": backup_id, "forced": force && !pair_problems.is_empty(),
+        "pairProblems": pair_problems, "outcomes": outcomes,
+        "quarantinedOrphans": quarantined_orphans}).to_string();
+    journal_update(e, &restore_id, final_state, Some(&detail));
+    let _ = e.audit(&ctx.username, "git.backup.restore", &backup_id,
+        if failed == 0 { "success" } else { "denied" },
+        &format!("restore {restore_id}: {restored} restored, {failed} failed{}",
+            if force && !pair_problems.is_empty() { " (forced mismatched pair)" } else { "" }));
+    Ok(json!({
+        "journalId": restore_id, "restoreJournalId": restore_id,
+        "backupJournalId": backup_id,
+        "state": if failed == 0 { "completed" } else { "partial" },
+        "journalState": final_state,
+        "forced": force && !pair_problems.is_empty(),
+        "restored": restored, "failed": failed,
+        "outcomes": outcomes, "quarantinedOrphans": quarantined_orphans,
+    }))
+}
+
+/// `git.gc` (Admin): `git gc` per repo under the writer lock,
+/// sizes before/after. `auto:true` runs `gc --auto` (the tick
+/// form; never `--prune=now`). One repo via slug/repoId, else all
+/// non-quarantined. Busy/missing repos are reported, not hidden.
+fn git_gc(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = e.require_session(p, "git.gc", Some(PERM_ADMIN))?;
+    if e.maintenance_mode.load(Ordering::SeqCst) {
+        return Err(ApiError::maintenance_mode("git writes refused during maintenance/update"));
+    }
+    let b = broker()?;
+    let auto = p.get("auto").and_then(|v| v.as_bool()).unwrap_or(false);
+    let repos: Vec<Repo> = match s(p, "repoId").or_else(|| s(p, "slug")).or_else(|| s(p, "repo")) {
+        Some(ident) => vec![find_repo(e, &ident)?],
+        None => {
+            let mut stmt = e.conn.prepare(&format!(
+                "SELECT {REPO_COLS} FROM git_repos WHERE state != 'quarantined' ORDER BY slug"))
+                .map_err(ApiError::from)?;
+            let rows = stmt.query_map([], repo_from_row).map_err(ApiError::from)?;
+            rows.flatten().collect()
+        }
+    };
+    let mut items = Vec::new();
+    for repo in &repos {
+        if repo.state == "quarantined" {
+            items.push(json!({"repoId": repo.id, "slug": repo.slug,
+                "outcome": "skipped", "reason": "quarantined"}));
+            continue;
+        }
+        let path = b.repo_path(&repo.id)?;
+        if !path.exists() {
+            items.push(json!({"repoId": repo.id, "slug": repo.slug,
+                "outcome": "skipped", "reason": "repository directory missing (unavailable, not empty)"}));
+            continue;
+        }
+        let _lock = match acquire_lock(&b, &repo.id, "git.gc") {
+            Ok(l) => l,
+            Err(_) => {
+                items.push(json!({"repoId": repo.id, "slug": repo.slug,
+                    "outcome": "skipped", "reason": "repository busy (push/backup in progress)"}));
+                continue;
+            }
+        };
+        let before = dir_size(&path);
+        let args: Vec<&str> = if auto { vec!["gc", "--auto", "--quiet"] }
+            else { vec!["gc", "--quiet"] };
+        let (ok, _) = b.run(Some(&path), &args, None, &[], 300, 1024 * 1024)?;
+        let after = dir_size(&path);
+        if ok {
+            let _ = e.conn.execute(
+                "UPDATE git_repos SET size_bytes=?1,updated_at=?2 WHERE id=?3",
+                params![after, now_str(), repo.id]);
+        }
+        items.push(json!({"repoId": repo.id, "slug": repo.slug,
+            "outcome": if ok { "completed" } else { "failed" },
+            "auto": auto, "sizeBeforeBytes": before, "sizeAfterBytes": after,
+            "reclaimedBytes": before - after}));
+    }
+    let _ = e.audit(&ctx.username, "git.gc", "git", "success",
+        &format!("gc{} {} repo(s)", if auto { " --auto" } else { "" }, items.len()));
+    Ok(json!({"items": items, "auto": auto}))
+}
+
+/// Opportunistic gc tick: one repo per call, `gc --auto` under the
+/// writer lock, skipped silently when busy/unavailable. Driven
+/// from `git.reconcile` (the Admin sweep entry point; there is no
+/// periodic engine tick to hook — see docs 09-git S4).
+pub fn gc_auto_tick(e: &Engine) -> Value {
+    let Ok(b) = broker() else { return json!({"outcome": "unavailable"}) };
+    let repo: Option<Repo> = e.conn.query_row(
+        &format!("SELECT {REPO_COLS} FROM git_repos WHERE state != 'quarantined' ORDER BY updated_at ASC LIMIT 1"),
+        [], repo_from_row).optional().ok().flatten();
+    let Some(repo) = repo else { return json!({"outcome": "no-repos"}) };
+    let Ok(path) = b.repo_path(&repo.id) else { return json!({"outcome": "unavailable"}) };
+    if !path.exists() {
+        return json!({"outcome": "skipped", "slug": repo.slug, "reason": "directory missing"});
+    }
+    let Ok(_lock) = acquire_lock(&b, &repo.id, "git.gc.tick") else {
+        return json!({"outcome": "skipped", "slug": repo.slug, "reason": "busy"});
+    };
+    let before = dir_size(&path);
+    let ok = b.run(Some(&path), &["gc", "--auto", "--quiet"], None, &[], 300, 65536)
+        .map(|(ok, _)| ok).unwrap_or(false);
+    let after = dir_size(&path);
+    if ok {
+        let _ = e.conn.execute(
+            "UPDATE git_repos SET size_bytes=?1 WHERE id=?2", params![after, repo.id]);
+    }
+    json!({"outcome": if ok { "completed" } else { "failed" }, "slug": repo.slug,
+        "auto": true, "sizeBeforeBytes": before, "sizeAfterBytes": after})
+}
+
+fn dir_age_days(path: &Path) -> Option<f64> {
+    let m = std::fs::metadata(path).ok()?;
+    let modified = m.modified().ok()?;
+    let age = std::time::SystemTime::now().duration_since(modified).ok()?;
+    Some(age.as_secs_f64() / 86400.0)
+}
+
+fn quarantine_items(e: &Engine, b: &Broker) -> Vec<Value> {
+    let mut items = Vec::new();
+    let mut known_ids = std::collections::HashSet::new();
+    if let Ok(mut stmt) = e.conn.prepare(&format!(
+        "SELECT {REPO_COLS} FROM git_repos WHERE state='quarantined' ORDER BY slug")) {
+        if let Ok(rows) = stmt.query_map([], repo_from_row) {
+            for repo in rows.flatten() {
+                known_ids.insert(repo.id.clone());
+                let path = b.quarantine_path(&repo.id);
+                items.push(json!({
+                    "kind": "repo", "repoId": repo.id, "slug": repo.slug,
+                    "displayName": repo.display_name, "state": repo.state,
+                    "quarantinedAt": repo.quarantined_at,
+                    "ageDays": dir_age_days(&path),
+                    "sizeBytes": if path.exists() { dir_size(&path) } else { 0 },
+                    "dirPresent": path.exists(),
+                }));
+            }
+        }
+    }
+    // Orphan / preserved dirs in quarantine-repos (no DB row).
+    if let Ok(rd) = std::fs::read_dir(b.root.join("quarantine-repos")) {
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            let id = name.strip_suffix(".git").unwrap_or(&name);
+            if known_ids.contains(id) { continue; }
+            items.push(json!({
+                "kind": "orphan", "name": name,
+                "ageDays": dir_age_days(&ent.path()),
+                "sizeBytes": dir_size(&ent.path()),
+            }));
+        }
+    }
+    // Stale receive-quarantine dirs (push object quarantine).
+    if let Ok(rd) = std::fs::read_dir(b.root.join("receive-quarantine")) {
+        for ent in rd.flatten() {
+            items.push(json!({
+                "kind": "receive", "name": ent.file_name().to_string_lossy(),
+                "ageDays": dir_age_days(&ent.path()),
+                "sizeBytes": dir_size(&ent.path()),
+            }));
+        }
+    }
+    items
+}
+
+/// `git.quarantine.list` (Admin): quarantined repos + orphan dirs
+/// + receive-quarantine dirs, with ages and sizes.
+fn quarantine_list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    e.require_session(p, "git.quarantine.list", Some(PERM_ADMIN))?;
+    let b = broker()?;
+    let items = quarantine_items(e, &b);
+    Ok(json!({"items": items, "total": items.len()}))
+}
+
+/// `git.quarantine.purge` (Admin, typed confirm `PURGE`): deletes
+/// quarantined repos older than `olderThanDays` (default 30; 0 =
+/// all), or one selected repo (repoId/slug, any age), plus orphan
+/// quarantine dirs and receive-quarantine dirs older than the same
+/// cutoff. Purging a repo deletes its DB row/protection/pins/
+/// refs-cache. Active/archived repos are never purged.
+fn quarantine_purge(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = e.require_session(p, "git.quarantine.purge", Some(PERM_ADMIN))?;
+    if e.maintenance_mode.load(Ordering::SeqCst) {
+        return Err(ApiError::maintenance_mode("git writes refused during maintenance/update"));
+    }
+    let confirm = s(p, "confirm").or_else(|| s(p, "typedConfirm")).unwrap_or_default();
+    if confirm != "PURGE" {
+        return Err(ApiError::validation("typed confirmation must be PURGE"));
+    }
+    let older_than = p.get("olderThanDays").and_then(|v| v.as_f64()).unwrap_or(30.0);
+    if !(0.0..=36500.0).contains(&older_than) {
+        return Err(ApiError::validation("olderThanDays must be 0..=36500"));
+    }
+    let b = broker()?;
+    let selected = s(p, "repoId").or_else(|| s(p, "slug")).or_else(|| s(p, "repo"));
+    let mut purged: Vec<Value> = Vec::new();
+    let mut kept: Vec<Value> = Vec::new();
+    // Quarantined repos (DB rows).
+    let repos: Vec<Repo> = {
+        let mut stmt = e.conn.prepare(&format!(
+            "SELECT {REPO_COLS} FROM git_repos WHERE state='quarantined' ORDER BY slug"))
+            .map_err(ApiError::from)?;
+        let rows = stmt.query_map([], repo_from_row).map_err(ApiError::from)?;
+        rows.flatten().collect()
+    };
+    if let Some(ident) = &selected {
+        let repo = find_repo(e, ident)?;
+        if repo.state != "quarantined" {
+            return Err(ApiError::conflict(
+                "selected repository is not quarantined; delete it first (quarantine), then purge"));
+        }
+    }
+    for repo in &repos {
+        let is_selected = selected.as_deref()
+            .is_some_and(|i| i == repo.id || i == repo.slug);
+        let path = b.quarantine_path(&repo.id);
+        let age = repo.quarantined_at.as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| (chrono::Utc::now() - t.with_timezone(&chrono::Utc))
+                .num_seconds() as f64 / 86400.0)
+            .or_else(|| dir_age_days(&path));
+        let due = is_selected
+            || age.is_some_and(|a| a >= older_than);
+        if !due {
+            kept.push(json!({"kind": "repo", "slug": repo.slug, "ageDays": age}));
+            continue;
+        }
+        let _lock = acquire_lock(&b, &repo.id, "git.quarantine.purge")?;
+        let size = if path.exists() { dir_size(&path) } else { 0 };
+        if path.exists() {
+            std::fs::remove_dir_all(&path).map_err(ApiError::from)?;
+        }
+        let _ = e.conn.execute("DELETE FROM git_consumer_pins WHERE repo_id=?1", params![repo.id]);
+        let _ = e.conn.execute("DELETE FROM git_protected_branches WHERE repo_id=?1", params![repo.id]);
+        let _ = e.conn.execute("DELETE FROM git_refs_cache WHERE repo_id=?1", params![repo.id]);
+        e.conn.execute("DELETE FROM git_repos WHERE id=?1", params![repo.id])
+            .map_err(ApiError::from)?;
+        emit(e, &ctx, "git.quarantine.purged", repo, json!({"sizeBytes": size}));
+        purged.push(json!({"kind": "repo", "repoId": repo.id,
+            "slug": repo.slug, "sizeBytes": size}));
+    }
+    // Orphan quarantine dirs + receive-quarantine stale dirs.
+    if selected.is_none() {
+        for (kind, sub) in [("orphan", "quarantine-repos"), ("receive", "receive-quarantine")] {
+            if let Ok(rd) = std::fs::read_dir(b.root.join(sub)) {
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().to_string();
+                    if kind == "orphan" {
+                        let id = name.strip_suffix(".git").unwrap_or(&name);
+                        let known: bool = e.conn.query_row(
+                            "SELECT COUNT(*) FROM git_repos WHERE id=?1 AND state='quarantined'",
+                            params![id], |r| r.get::<_, i64>(0)).unwrap_or(0) > 0;
+                        if known { continue; } // handled above / kept
+                    }
+                    let age = dir_age_days(&ent.path());
+                    if age.is_some_and(|a| a >= older_than) {
+                        let size = dir_size(&ent.path());
+                        if std::fs::remove_dir_all(&ent.path()).is_ok() {
+                            purged.push(json!({"kind": kind, "name": name,
+                                "sizeBytes": size}));
+                        }
+                    } else {
+                        kept.push(json!({"kind": kind, "name": name, "ageDays": age}));
+                    }
+                }
+            }
+        }
+    }
+    let _ = e.audit(&ctx.username, "git.quarantine.purge", "git", "success",
+        &format!("purged {} item(s), olderThanDays={older_than}{}",
+            purged.len(),
+            selected.as_deref().map(|s| format!(", selected={s}")).unwrap_or_default()));
+    Ok(json!({"purged": purged, "kept": kept, "olderThanDays": older_than}))
 }
 
 // ---------------------------------------------------------------------------
@@ -2769,6 +3492,10 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
         "git.consumer.pins" => consumer_pins_list(e, p),
         "git.backup.create" => backup_create(e, p),
         "git.backup.list" => backup_list(e, p),
+        "git.backup.restore" => backup_restore(e, p),
+        "git.gc" => git_gc(e, p),
+        "git.quarantine.list" => quarantine_list(e, p),
+        "git.quarantine.purge" => quarantine_purge(e, p),
         "git.reconcile" => {
             e.require_session(p, method, Some(PERM_ADMIN))?;
             reconcile(e)
@@ -3787,6 +4514,7 @@ fn finish_post(
                 "refs": updates.iter().map(|u| u["ref"].clone()).collect::<Vec<_>>(),
                 }),
             );
+            detect_diverged(e, &ctx, &b, &repo);
             release_reservation(e, &op_id);
             op_transition(e, &op_id, "completed", Some("accepted"), None);
         }

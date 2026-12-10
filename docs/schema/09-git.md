@@ -1,4 +1,4 @@
-# Git module schema & contract (issue #78, plan v2, schema v36+v38+v39, catalogue v8)
+# Git module schema & contract (issue #78, plan v2, schema v36+v38+v39+v41, catalogue v8)
 
 Lightweight, Molecule-owned bare repositories for the artefacts Molecule
 already produces and consumes — workflow definitions, Scripts, templates,
@@ -16,9 +16,10 @@ optional CIDR) in Settings > API Tokens; `MOLECULE_GIT_HTTP_ENABLED=0`
 is a master kill-switch. **S3 consumers** =
 export/pins/import-draft for Scripts, checks, and workflows (below);
 config-backup repo remains future work. **S4** =
-bundle/manifest backup-restore, gc tick, quarantine purge, live E2E.
-Anything below marked S4 is contract, not yet live behaviour; the
-GUI says so plainly instead of faking it.
+bundle/manifest backup-restore (staged, verified, typed confirm),
+`git.gc` + reconcile-driven `gc --auto` tick, quarantine list/purge,
+diverged-event emission with dedup (migration v41), GUI Backup tab.
+Live E2E / architecture page remain the promotion step.
 
 ## Storage layout (§3)
 
@@ -28,7 +29,7 @@ MOLECULE_GIT_DIR/                 # required env, absolute, no default in web ro
   quarantine-repos/<repo-id>.git/ # soft-deleted; purge after retention (30d default)
   receive-quarantine/<op-id>/     # git object quarantine per push operation
   tmp/                            # scratch, same filesystem (atomic rename)
-  bundles/                        # backup staging (S4)
+  bundles/<journal-id>/           # backup sets: manifest.json + <repo-id>.bundle
 ```
 
 - All git filesystem access and `git` subprocesses run in the
@@ -94,9 +95,12 @@ display.
 - `git_quota_reservations(operation_id PK, repo_id, bytes, expires_at)`
 - `git_consumer_pins(consumer_kind, consumer_id, repo_id, pinned_commit,
   source_version, state mirrored|diverged|degraded, updated_at,
-  PK(consumer_kind, consumer_id))` (S3)
-- `git_backup_journal(id PK, kind backup|restore, state, manifest_path,
-  manifest_sha256, detail, created_at, updated_at)` (S4)
+  diverged_notified_head, PK(consumer_kind, consumer_id))` (S3; dedup
+  marker v41)
+- `git_backup_journal(id PK, kind backup|restore, state
+  started|bundled|manifest_written|verified|completed|failed|ambiguous,
+  manifest_path, manifest_sha256, detail, created_at, updated_at)` (S4;
+  restore detail is JSON with per-repo outcomes)
 
 Truth split: bare repo = truth for objects/refs; DB = truth for
 identity, slug, state, protection, ownership, published consumer
@@ -148,8 +152,13 @@ normalises camelCase (documented here) and snake_case aliases.
 | `git.consumer.export` | git:write/admin | `{consumerKind: script\|check\|workflow, consumerId, repo, version?}` | `{consumerKind, consumerId, repo, version, sourceVersion, pinnedCommit, operationId, state: mirrored, paths[]}` — see Consumers |
 | `git.consumer.import_draft` | git:write/admin | `{consumerKind, consumerId?, name?, repo, path, commitSha}` | draft version only `{consumerKind, consumerId, slug, version, draft: true, published: false, repo, commitSha, path}` |
 | `git.consumer.pins` | git:read | `{consumerKind?, repo?}` | `{available, items: Pin[], total}` with computed state — see Consumers |
-| `git.backup.create` / `git.backup.list` | git:admin | `{slug?}` | bundle + manifest + journal (S4 foundation) |
-| `git.reconcile` | git:admin | `{}` | push-operation reconcile outcomes |
+| `git.backup.create` | git:admin | `{slug?}` (absent = all non-quarantined) | `{journalId, state, manifestSha256, repos[]}` bundle + manifest + journal |
+| `git.backup.list` | git:admin | `{limit?}` | `{items: Journal[]}` incl. `restorable` (completed backups only) |
+| `git.backup.restore` | git:admin | `{journalId, confirm: "RESTORE", force?}` | `{state: completed\|partial, restored, failed, forced, outcomes[], quarantinedOrphans[]}` — see Backup/restore |
+| `git.gc` | git:admin | `{slug?, auto?}` | `{items: [{slug, outcome, sizeBeforeBytes, sizeAfterBytes, reclaimedBytes}]}` under writer lock; never `--prune=now` |
+| `git.quarantine.list` | git:admin | `{}` | `{items, total}` quarantined repos + orphan dirs + receive-quarantine, ages/sizes |
+| `git.quarantine.purge` | git:admin | `{confirm: "PURGE", olderThanDays? (default 30, 0 = all), slug?}` | `{purged[], kept[]}`; selected slug purges that quarantined repo at any age; active repos never purged |
+| `git.reconcile` | git:admin | `{}` | `{reconciled[], gc}` push-operation reconcile + diverged sweep + one-repo `gc --auto` tick |
 
 ### JSON contracts
 
@@ -417,23 +426,69 @@ config-backup repo is created by this slice.
   `git.repo.archived`, `git.repo.deleted`, `git.push.completed`,
   `git.push.rejected`, `git.push.ambiguous`, `git.consumer.mirrored`,
   `git.consumer.diverged`, `git.consumer.degraded`,
-  `git.protection.changed`. Payloads: ids, slug, refs, shas, actor —
-  no file contents, no secrets, no token material.
+  `git.protection.changed`, `git.backup.restored` (per repo),
+  `git.quarantine.purged` (per repo). Payloads: ids, slug, refs, shas,
+  actor — no file contents, no secrets, no token material.
+  `git.consumer.diverged` (S4) fires once per mirrored→diverged
+  transition — detected on consumer-commit / transport-push
+  completion, on `git.consumer.pins` reads, and in reconcile — deduped
+  by `diverged_notified_head` (v41); the stored pin state flips to
+  `diverged`, and back to `mirrored` (marker cleared) when head
+  returns to the pin. Degraded pins keep their own event.
 - **Search: names only** — repo slug, display name, description,
   branch/tag names. Not file contents, not commit messages, not diffs.
 
-## Backup / restore (S4, §10)
+## Backup / restore, gc, quarantine purge (S4, §10)
 
-Bundle-per-repo under the per-repo writer lock (`git bundle create` all
-refs → `git bundle verify` + `git fsck`), JSON manifest per repo
-(repo-id, slug, state, bundle file + sha256, size, ref→sha map,
-protection rows, consumer pins, DB schema version, Molecule commit),
-manifest hash in `git_backup_journal`. No directory copy of live repos.
-Restore verifies manifest hash, bundle sha256, bundle verify, mirror
-clone, full fsck, and ref-map equality in staging before swapping in;
-mismatched DB/bundle pair refused unless Admin forces with typed
-confirm + audit. Orphan dirs/bundles are quarantined, never
-auto-adopted; DB rows with a missing bundle render unavailable.
+**Backup** (`git.backup.create`, Admin): bundle-per-repo under the
+per-repo writer lock (`git fsck --full` → `git bundle create --all` →
+`git bundle verify`) into `bundles/<journal-id>/`, JSON manifest
+`molecule-git-backup/1` per repo (repo-id, slug, state, default branch,
+display name/description/owner/created/archived metadata, bundle file
++ sha256 + size, ref→sha map, protection rows, consumer pins; empty
+repos carry metadata + protection/pins with `bundle: null`), top-level
+`journalId`/`createdAt`/`schemaVersion`. Manifest sha256 is recorded
+in `git_backup_journal` (states started → bundled → manifest_written →
+verified → completed/failed; an incomplete set is never restorable).
+No directory copy of live repos.
+
+**Restore** (`git.backup.restore`, Admin, typed confirm `RESTORE`):
+two-phase. Pairing first — journal row must be a completed backup,
+manifest sha256 must match the journal, manifest `journalId` and
+`schemaVersion` must match the selection/current schema; a mismatched
+pair is refused unless `force: true` with the typed confirm (audited
+as forced). Then every repo is staged under `tmp/restore-<id>/`:
+per-bundle sha256, `git bundle verify`, `clone --mirror` from the
+bundle (file transport allowed for this one clone, unset again when
+hardening the restored config), full `git fsck`, and ref-map equality
+with the manifest — all before any swap. Bundle/fsck/ref-map
+mismatches are integrity failures, never forced: that repo is reported
+`failed` and the rest still restore (`state: "partial"`, explicit
+per-repo `outcomes[]`, journal detail JSON). Swap moves any existing
+live dir to `quarantine-repos/<id>.git.pre-restore-<id8>` (preserved,
+rolled back if the swap fails), renames staging into place under the
+writer lock, and restores DB rows (repo metadata/state, protection,
+consumer pins) from the manifest — including when the DB row was gone;
+a slug owned by a different repo id refuses that repo. Orphan dirs
+under `repos/` (no DB row, not in the manifest) are moved to
+`quarantine-repos/orphan-<name>`, never auto-adopted. Restore journal
+states: started → verified → completed/failed.
+
+**GC** (`git.gc`, Admin): `git gc` (or `gc --auto` with `auto: true`)
+per repo under the writer lock, sizes before/after/reclaimed reported,
+busy/missing repos reported as skipped; never `--prune=now`. There is
+no periodic engine tick to hook, so the tick form is one-repo
+`gc --auto` driven from `git.reconcile` (oldest-updated repo, skipped
+when busy), reported in its `gc` field.
+
+**Quarantine** (`git.quarantine.list` / `.purge`, Admin): list shows
+quarantined repos, orphan/preserved dirs, and receive-quarantine dirs
+with age/size. Purge needs typed confirm `PURGE`; deletes quarantined
+repos older than `olderThanDays` (default 30, 0 = all) or one selected
+quarantined repo by slug at any age, plus orphan and
+receive-quarantine dirs older than the same cutoff; purging a repo
+deletes its DB row/protection/pins/refs-cache. Active/archived repos
+are never purged.
 
 ## GUI (§11)
 
@@ -448,7 +503,11 @@ banner, binary named not rendered), Refs, Push operations, Protection
 Consumers (pin list with mirrored/diverged/degraded badges, export form
 kind/id/repo/version, import-draft form kind/id/name/repo/path/pinned
 SHA with branch names refused client- and server-side; forms need
-git:write/admin, pins need git:read), Clone (live URL + token
+git:write/admin, pins need git:read), Backup (Admin: backup this/all,
+journal list with restore behind typed `RESTORE` + force-mismatched
+checkbox, gc with sizes, quarantine list + purge behind typed `PURGE`
+with retention days / selected slug; also on the repo list page so
+restore stays reachable when a repo is gone), Clone (live URL + token
 instructions when enabled; honest disabled message otherwise). Empty repo = "no
 commits yet"; archived = read-only banner; ambiguous operation =
 needs-operator banner; module unavailable = banner, no fake list. No

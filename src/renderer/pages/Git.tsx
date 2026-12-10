@@ -414,6 +414,7 @@ function GitRepoList() {
           ) : (
             <p role="note">Creating, archiving, and deleting repositories requires git:admin.</p>
           )}
+          {canAdmin ? <BackupTab onChanged={() => void load()} /> : null}
         </>
       )}
       <ConfirmDialog
@@ -443,7 +444,7 @@ function GitRepoList() {
 
 /* ================= repo detail ================= */
 
-type TabId = "files" | "commits" | "diff" | "refs" | "push" | "protection" | "consumers" | "clone";
+type TabId = "files" | "commits" | "diff" | "refs" | "push" | "protection" | "consumers" | "backup" | "clone";
 
 function GitRepoDetail({ slug }: { slug: string }) {
   const toast = useToast();
@@ -605,6 +606,7 @@ function GitRepoDetail({ slug }: { slug: string }) {
           { id: "push", label: "Push operations" },
           { id: "protection", label: "Protection" },
           { id: "consumers", label: "Consumers" },
+          { id: "backup", label: "Backup" },
           { id: "clone", label: "Clone" },
         ]}
       />
@@ -618,6 +620,7 @@ function GitRepoDetail({ slug }: { slug: string }) {
           onRepoChanged={() => void load()} />
       ) : null}
       {tab === "consumers" ? <ConsumersTab slug={slug} /> : null}
+      {tab === "backup" ? <BackupTab slug={slug} onChanged={() => void load()} /> : null}
       {tab === "clone" ? <CloneTab slug={slug} /> : null}
 
       <ConfirmDialog
@@ -1627,5 +1630,249 @@ function CloneTab({ slug }: { slug: string }) {
           </>
         )}
     </Card>
+  );
+}
+
+/* ---------- Backup / restore / gc / quarantine (S4, §10) ---------- */
+
+function BackupTab({ slug, onChanged }: { slug?: string; onChanged?: () => void }) {
+  const toast = useToast();
+  const canAdmin = hasPermission("git:admin");
+  const backups = useTabLoad(
+    () => canAdmin
+      ? rpc(() => getApi().listGitBackups({ limit: 50 }))
+      : Promise.resolve({ data: null }),
+    [canAdmin],
+  );
+  const quarantine = useTabLoad(
+    () => canAdmin
+      ? rpc(() => getApi().listGitQuarantine({}))
+      : Promise.resolve({ data: null }),
+    [canAdmin],
+  );
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<string | null>(null);
+  const [restoreTarget, setRestoreTarget] = useState<AnyObj | null>(null);
+  const [forceRestore, setForceRestore] = useState(false);
+  const [purgeOpen, setPurgeOpen] = useState(false);
+  const [purgeDays, setPurgeDays] = useState("30");
+  const [purgeSlug, setPurgeSlug] = useState("");
+
+  if (!canAdmin) {
+    return (
+      <Card title="Backup & restore">
+        <p role="note">Backup, restore, garbage collection, and quarantine
+          purge require git:admin.</p>
+      </Card>
+    );
+  }
+
+  const run = async (fn: () => Promise<any>, describe: (d: AnyObj) => string) => {
+    if (busy) return false;
+    setBusy(true);
+    try {
+      const res = await fn();
+      if (!res.ok) { toast.error(safeGitError(res.error.code)); return false; }
+      const d: AnyObj = (res.data ?? {}) as AnyObj;
+      setResult(describe(d));
+      toast.success("Done");
+      await backups.reload();
+      await quarantine.reload();
+      onChanged?.();
+      return true;
+    } finally { setBusy(false); }
+  };
+
+  const backupItems = arr(backups.data, "items", "backups");
+  const quarantineItems = arr(quarantine.data, "items", "quarantine");
+
+  return (
+    <>
+      <Card title="Backup & restore">
+        <p>Bundle-per-repo backup under the writer lock, with a hashed
+          manifest and journal. Restore is staged and verified (manifest
+          and bundle hashes, bundle verify, mirror clone, fsck, ref-map
+          equality) before anything is swapped into place; a mismatched
+          backup pair is refused unless forced with the typed confirm.
+          Existing repository directories are quarantined, never deleted
+          or silently adopted. Partial restores report every repository.</p>
+        <div style={rowStyle}>
+          <Button variant="primary" disabled={busy}
+            onClick={() => void run(
+              () => getApi().createGitBackup(slug ? { slug } : {}),
+              (d) => `Backup ${str(d, "journalId") ?? ""} completed ` +
+                `(${arr(d, "repos").length} repo(s), manifest ` +
+                `${shortSha(str(d, "manifestSha256"))}).`)}>
+            {slug ? `Back up ${slug}` : "Back up all repositories"}
+          </Button>
+          {slug ? (
+            <Button disabled={busy}
+              onClick={() => void run(
+                () => getApi().createGitBackup({}),
+                (d) => `Backup ${str(d, "journalId") ?? ""} completed ` +
+                  `(${arr(d, "repos").length} repo(s)).`)}>
+              Back up all repositories
+            </Button>
+          ) : null}
+          <Button disabled={busy}
+            onClick={() => void run(
+              () => getApi().runGitGc(slug ? { slug } : {}),
+              (d) => arr(d, "items").map((i) =>
+                `${str(i, "slug") ?? "repo"}: ${str(i, "outcome") ?? "?"} ` +
+                `${fmtBytes(num(i, "sizeBeforeBytes"))} → ` +
+                `${fmtBytes(num(i, "sizeAfterBytes"))}`).join("; ") || "gc done.")}>
+            {slug ? `Run gc on ${slug}` : "Run gc on all repositories"}
+          </Button>
+        </div>
+        {result ? <p role="status">{result}</p> : null}
+        {backups.loading && !backups.data ? <LoadingState label="Loading backups" />
+          : backups.error ? <TabError error={backups.error} what="Backups"
+              onRetry={() => void backups.reload()} />
+          : backupItems.length === 0 ? (
+            <EmptyState title="No backups yet"
+              description="Create the first bundle backup above. Only completed backups are restorable." />
+          ) : (
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead><tr>
+                  <th scope="col">Journal</th><th scope="col">Kind</th>
+                  <th scope="col">State</th><th scope="col">Manifest</th>
+                  <th scope="col">When</th><th scope="col">Actions</th>
+                </tr></thead>
+                <tbody>
+                  {backupItems.map((bItem, i) => (
+                    <tr key={str(bItem, "id") ?? i}>
+                      <td className="mono">{shortSha(str(bItem, "id"))}</td>
+                      <td>{str(bItem, "kind") ?? "—"}</td>
+                      <td><Badge tone={stateTone(str(bItem, "state"))}>
+                        {str(bItem, "state") ?? "unknown"}</Badge></td>
+                      <td className="mono">{shortSha(str(bItem, "manifestSha256"))}</td>
+                      <td>{fmtWhen(str(bItem, "createdAt", "created_at"))}</td>
+                      <td>
+                        {bool(bItem, "restorable") ? (
+                          <Button variant="danger" disabled={busy}
+                            onClick={() => { setForceRestore(false); setRestoreTarget(bItem); }}>
+                            Restore…
+                          </Button>
+                        ) : null}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+      </Card>
+
+      <Card title="Quarantine">
+        <p>Soft-deleted repositories, orphan/preserved directories, and
+          stale receive-quarantine. Purge is permanent and needs the
+          typed confirm; fresh quarantines are kept by the retention
+          cutoff unless one repository is selected by slug.</p>
+        {quarantine.loading && !quarantine.data
+          ? <LoadingState label="Loading quarantine" />
+          : quarantine.error ? <TabError error={quarantine.error} what="Quarantine"
+              onRetry={() => void quarantine.reload()} />
+          : quarantineItems.length === 0 ? (
+            <EmptyState title="Quarantine is empty"
+              description="Deleted repositories land here first; nothing is waiting to be purged." />
+          ) : (
+            <div className="table-scroll">
+              <table className="data-table">
+                <thead><tr>
+                  <th scope="col">Kind</th><th scope="col">Repository / name</th>
+                  <th scope="col">Age</th><th scope="col">Size</th>
+                </tr></thead>
+                <tbody>
+                  {quarantineItems.map((q, i) => (
+                    <tr key={`${str(q, "kind")}-${str(q, "slug", "name") ?? i}`}>
+                      <td>{str(q, "kind") ?? "—"}</td>
+                      <td className="mono">{str(q, "slug", "name") ?? "—"}</td>
+                      <td>{num(q, "ageDays") === null ? "—"
+                        : `${(num(q, "ageDays") ?? 0).toFixed(1)} d`}</td>
+                      <td>{fmtBytes(num(q, "sizeBytes"))}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        <TextField id="git-purge-days" label="Purge older than (days; 0 = all)"
+          value={purgeDays} onChange={(e) => setPurgeDays(e.target.value)}
+          autoComplete="off" inputMode="numeric" />
+        <TextField id="git-purge-slug"
+          label="Or purge one quarantined repository by slug (any age)"
+          value={purgeSlug} onChange={(e) => setPurgeSlug(e.target.value)}
+          autoComplete="off" />
+        <Button variant="danger" disabled={busy}
+          onClick={() => setPurgeOpen(true)}>Purge quarantine…</Button>
+      </Card>
+
+      <ConfirmDialog
+        open={restoreTarget !== null}
+        title="Restore from this backup?"
+        description={
+          <>
+            <p>Every repository in the backup is staged and verified
+            first, then swapped into place with its protection rules and
+            consumer pins. Current directories are moved to quarantine,
+            not deleted. A partial restore reports each repository —
+            nothing is silently skipped.</p>
+            <label>
+              <input type="checkbox" checked={forceRestore}
+                onChange={(e) => setForceRestore(e.target.checked)} />{" "}
+              Force a mismatched backup pair (manifest/journal/schema
+              mismatch; audited). Bundle or ref-map integrity failures
+              are never forced.
+            </label>
+          </>
+        }
+        confirmLabel="Restore backup"
+        requireTypedText="RESTORE"
+        typedTextLabel="Type RESTORE to confirm"
+        loading={busy}
+        onCancel={() => setRestoreTarget(null)}
+        onConfirm={() => {
+          const journalId = str(restoreTarget, "id") ?? "";
+          void run(
+            () => getApi().restoreGitBackup({
+              journalId, confirm: "RESTORE", force: forceRestore,
+            }),
+            (d) => `Restore ${str(d, "state") ?? "?"}: ` +
+              `${num(d, "restored") ?? 0} restored, ${num(d, "failed") ?? 0} failed` +
+              (bool(d, "forced") ? " (forced mismatched pair)" : "") + ". " +
+              arr(d, "outcomes").map((o) =>
+                `${str(o, "slug") ?? "repo"}: ${str(o, "outcome") ?? "?"}` +
+                (str(o, "reason") ? ` (${str(o, "reason")})` : "")).join("; "),
+          ).then((ok) => { if (ok) setRestoreTarget(null); });
+        }}
+      />
+      <ConfirmDialog
+        open={purgeOpen}
+        title="Purge quarantine permanently?"
+        description={
+          <>This permanently deletes {purgeSlug.trim()
+            ? <>the quarantined repository <span className="mono">{purgeSlug.trim()}</span></>
+            : <>quarantined items older than {purgeDays || "30"} day(s),
+              including orphan and stale receive-quarantine directories</>}.
+          It cannot be undone. Active repositories are never purged.</>
+        }
+        confirmLabel="Purge permanently"
+        requireTypedText="PURGE"
+        typedTextLabel="Type PURGE to confirm"
+        loading={busy}
+        onCancel={() => setPurgeOpen(false)}
+        onConfirm={() => {
+          const days = Number(purgeDays);
+          void run(
+            () => getApi().purgeGitQuarantine(purgeSlug.trim()
+              ? { confirm: "PURGE", slug: purgeSlug.trim() }
+              : { confirm: "PURGE", olderThanDays: Number.isFinite(days) ? days : 30 }),
+            (d) => `Purged ${arr(d, "purged").length} item(s); ` +
+              `${arr(d, "kept").length} kept by retention.`,
+          ).then((ok) => { if (ok) { setPurgeOpen(false); setPurgeSlug(""); } });
+        }}
+      />
+    </>
   );
 }

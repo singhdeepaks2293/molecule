@@ -1078,6 +1078,12 @@ export type MoleculeMethod =
   | "git.consumer.export"
   | "git.consumer.import_draft"
   | "git.consumer.pins"
+  | "git.backup.create"
+  | "git.backup.list"
+  | "git.backup.restore"
+  | "git.gc"
+  | "git.quarantine.list"
+  | "git.quarantine.purge"
   | "api.token.create"
   | "api.token.list"
   | "api.token.revoke"
@@ -1657,6 +1663,13 @@ export interface MoleculeApi {
   exportGitConsumer(req: any): Promise<ApiResult<any>>;
   importGitConsumerDraft(req: any): Promise<ApiResult<any>>;
   listGitConsumerPins(req: any): Promise<ApiResult<any>>;
+  // #78 S4 backup/restore/gc/quarantine (09-git.md)
+  createGitBackup(req: any): Promise<ApiResult<any>>;
+  listGitBackups(req: any): Promise<ApiResult<any>>;
+  restoreGitBackup(req: any): Promise<ApiResult<any>>;
+  runGitGc(req: any): Promise<ApiResult<any>>;
+  listGitQuarantine(req: any): Promise<ApiResult<any>>;
+  purgeGitQuarantine(req: any): Promise<ApiResult<any>>;
   // #34 API tokens T1: docs/schema/10-public-api.md (verify is internal-only, not exposed)
   createApiToken(req: any): Promise<ApiResult<any>>;
   listApiTokens(req: any): Promise<ApiResult<any>>;

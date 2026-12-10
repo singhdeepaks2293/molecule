@@ -344,8 +344,9 @@ fn git_consumer_s3_e2e() {
     assert_eq!(run["pinnedCommit"], pin_sha, "{run}");
     assert_eq!(run["gitPin"]["sourceVersion"], "1");
 
-    // Human commit moves main beyond the pin -> diverged (computed;
-    // stored state stays mirrored, DB version unchanged).
+    // Human commit moves main beyond the pin -> diverged (S4:
+    // stored state flips + git.consumer.diverged emitted once,
+    // DB version unchanged).
     let divergent = rpc.ok("git.consumer.commit", json!({
         "sessionId": admin, "slug": "artifacts", "branch": "main",
         "message": "human edit",
@@ -357,7 +358,7 @@ fn git_consumer_s3_e2e() {
     let pin = pins["items"].as_array().unwrap().iter()
         .find(|p| p["consumerKind"] == "script").unwrap().clone();
     assert_eq!(pin["state"], "diverged", "{pin}");
-    assert_eq!(pin["storedState"], "mirrored");
+    assert_eq!(pin["storedState"], "diverged");
     assert_eq!(pin["headSha"], head_sha);
     assert_eq!(pin["pinnedCommit"], pin_sha);
 
@@ -466,4 +467,192 @@ fn git_consumer_s3_e2e() {
         .find(|p| p["consumerId"] == script_id).unwrap().clone();
     assert_eq!(pin["state"], "mirrored", "{pin}");
     assert_eq!(pin["headSha"], pin["pinnedCommit"]);
+}
+
+#[test]
+fn git_s4_restore_gc_quarantine_diverged_e2e() {
+    let mut rpc = Rpc::new(true);
+    let admin = rpc.admin();
+    let operator = rpc.user(&admin, "op1", "Network Engineer-Operator");
+
+    let created = rpc.ok("git.repo.create",
+        json!({"sessionId": admin, "slug": "restore-me", "displayName": "Restore Me"}));
+    let repo_id = created["repo"]["id"].as_str().unwrap().to_string();
+    rpc.ok("git.repo.create",
+        json!({"sessionId": admin, "slug": "empty-repo", "displayName": "Empty"}));
+    let c1 = rpc.ok("git.consumer.commit", json!({
+        "sessionId": admin, "slug": "restore-me", "branch": "main",
+        "message": "mirror v1", "consumerKind": "workflow", "consumerId": "wf-restore",
+        "sourceVersion": "1",
+        "files": [{"path": "defs/a.json", "content": "{\"v\":1}\n"}]}));
+    let pin_sha = c1["commit"].as_str().unwrap().to_string();
+    rpc.ok("git.consumer.commit", json!({
+        "sessionId": operator, "slug": "restore-me", "branch": "feature/x",
+        "message": "feature", "files": [{"path": "defs/b.json", "content": "{}\n"}]}));
+
+    // gc (Admin only), sizes reported.
+    rpc.err("git.gc", json!({"sessionId": operator, "slug": "restore-me"}));
+    let gc = rpc.ok("git.gc", json!({"sessionId": admin, "slug": "restore-me"}));
+    assert_eq!(gc["items"][0]["outcome"], "completed", "{gc}");
+    assert!(gc["items"][0]["sizeAfterBytes"].as_i64().unwrap() > 0);
+
+    // Diverged event: human commit moves main beyond the pin ->
+    // exactly one event per transition (dedup), stored state flips.
+    let diverged_count = |rpc: &mut Rpc| -> i64 {
+        let ev = rpc.ok("events.list", json!({
+            "sessionId": admin, "eventType": "git.consumer.diverged", "limit": 50}));
+        ev["total"].as_i64().unwrap_or_else(|| {
+            ev["items"].as_array().map(|a| a.len() as i64).unwrap_or(-1)
+        })
+    };
+    assert_eq!(diverged_count(&mut rpc), 0);
+    rpc.ok("git.consumer.commit", json!({
+        "sessionId": admin, "slug": "restore-me", "branch": "main",
+        "message": "human edit", "files": [{"path": "defs/a.json", "content": "{\"v\":2}\n"}]}));
+    assert_eq!(diverged_count(&mut rpc), 1, "push completion emits diverged once");
+    let pins = rpc.ok("git.consumer.pins", json!({"sessionId": admin, "repo": "restore-me"}));
+    assert_eq!(pins["items"][0]["state"], "diverged", "{pins}");
+    assert_eq!(pins["items"][0]["storedState"], "diverged");
+    assert_eq!(pins["items"][0]["pinnedCommit"], pin_sha);
+    // Pins-read detection is deduped: no second event for same head.
+    rpc.ok("git.consumer.pins", json!({"sessionId": admin}));
+    assert_eq!(diverged_count(&mut rpc), 1);
+    // Head moves again -> a new transition event.
+    rpc.ok("git.consumer.commit", json!({
+        "sessionId": admin, "slug": "restore-me", "branch": "main",
+        "message": "human edit 2", "files": [{"path": "defs/a.json", "content": "{\"v\":3}\n"}]}));
+    assert_eq!(diverged_count(&mut rpc), 2);
+
+    // Backup all repos (incl. empty), capture ref map.
+    let refs_before = rpc.ok("git.ref.list", json!({"sessionId": admin, "slug": "restore-me"}));
+    let backup = rpc.ok("git.backup.create", json!({"sessionId": admin}));
+    assert_eq!(backup["state"], "completed", "{backup}");
+    assert_eq!(backup["repos"].as_array().unwrap().len(), 2);
+    let journal = backup["journalId"].as_str().unwrap().to_string();
+    let backups = rpc.ok("git.backup.list", json!({"sessionId": admin}));
+    assert_eq!(backups["items"][0]["restorable"], true, "{backups}");
+
+    // Restore drill: wipe the live repo dir, plant an orphan dir.
+    let repo_dir = rpc.git_dir.join("repos").join(format!("{repo_id}.git"));
+    std::fs::remove_dir_all(&repo_dir).unwrap();
+    let orphan = rpc.git_dir.join("repos")
+        .join("11111111-2222-3333-4444-555555555555.git");
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("junk"), b"orphan").unwrap();
+
+    // Typed confirm + Admin enforced.
+    rpc.err("git.backup.restore", json!({
+        "sessionId": admin, "journalId": journal, "confirm": "yes"}));
+    rpc.err("git.backup.restore", json!({
+        "sessionId": operator, "journalId": journal, "confirm": "RESTORE"}));
+    let restored = rpc.ok("git.backup.restore", json!({
+        "sessionId": admin, "journalId": journal, "confirm": "RESTORE"}));
+    assert_eq!(restored["state"], "completed", "{restored}");
+    assert_eq!(restored["restored"], 2);
+    assert_eq!(restored["failed"], 0);
+    assert!(restored["quarantinedOrphans"].as_array().unwrap()
+        .iter().any(|o| o.as_str().unwrap_or_default().contains("11111111")), "{restored}");
+    assert!(!orphan.exists(), "orphan quarantined, never adopted");
+    assert!(rpc.git_dir.join("quarantine-repos")
+        .join("orphan-11111111-2222-3333-4444-555555555555.git").exists());
+    // fsck + ref-map equality + content + pin restored.
+    let fsck = Command::new("git").arg("--git-dir").arg(&repo_dir)
+        .args(["fsck", "--full"]).output().unwrap();
+    assert!(fsck.status.success(), "fsck: {}", String::from_utf8_lossy(&fsck.stderr));
+    let refs_after = rpc.ok("git.ref.list", json!({"sessionId": admin, "slug": "restore-me"}));
+    let norm = |v: &Value| {
+        let mut rows: Vec<(String, String)> = v["items"].as_array().unwrap().iter()
+            .map(|r| (r["name"].as_str().unwrap_or_default().to_string(),
+                      r["sha"].as_str().unwrap_or_default().to_string())).collect();
+        rows.sort();
+        rows
+    };
+    assert_eq!(norm(&refs_before), norm(&refs_after));
+    let file = rpc.ok("git.file.get", json!({
+        "sessionId": admin, "slug": "restore-me", "ref": "main", "path": "defs/a.json"}));
+    assert!(file["content"].as_str().unwrap().contains("\"v\":3"), "{file}");
+    let pins = rpc.ok("git.consumer.pins", json!({"sessionId": admin, "repo": "restore-me"}));
+    assert_eq!(pins["items"][0]["pinnedCommit"], pin_sha, "{pins}");
+    let prot = rpc.ok("git.protection.list", json!({"sessionId": admin, "slug": "restore-me"}));
+    assert_eq!(prot["items"][0]["pattern"], "main", "{prot}");
+    // Restore journal recorded completed.
+    let journals = rpc.ok("git.backup.list", json!({"sessionId": admin}));
+    assert!(journals["items"].as_array().unwrap().iter()
+        .any(|j| j["kind"] == "restore" && j["state"] == "completed"), "{journals}");
+
+    // Mismatched manifest refused; force + typed confirm overrides.
+    let b2 = rpc.ok("git.backup.create", json!({"sessionId": admin, "slug": "restore-me"}));
+    let j2 = b2["journalId"].as_str().unwrap().to_string();
+    let manifest_path = rpc.git_dir.join("bundles").join(&j2).join("manifest.json");
+    let mut text = std::fs::read_to_string(&manifest_path).unwrap();
+    text.push('\n');
+    std::fs::write(&manifest_path, text).unwrap();
+    let (_, msg) = rpc.err("git.backup.restore", json!({
+        "sessionId": admin, "journalId": j2, "confirm": "RESTORE"}));
+    assert!(msg.contains("mismatched"), "{msg}");
+    let forced = rpc.ok("git.backup.restore", json!({
+        "sessionId": admin, "journalId": j2, "confirm": "RESTORE", "force": true}));
+    assert_eq!(forced["forced"], true, "{forced}");
+    assert_eq!(forced["state"], "completed");
+
+    // Bundle tamper: integrity failure, explicit partial, no swap.
+    let b3 = rpc.ok("git.backup.create", json!({"sessionId": admin, "slug": "restore-me"}));
+    let j3 = b3["journalId"].as_str().unwrap().to_string();
+    let bundle_path = rpc.git_dir.join("bundles").join(&j3)
+        .join(format!("{repo_id}.bundle"));
+    let mut bytes = std::fs::read(&bundle_path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&bundle_path, bytes).unwrap();
+    let partial = rpc.ok("git.backup.restore", json!({
+        "sessionId": admin, "journalId": j3, "confirm": "RESTORE", "force": true}));
+    assert_eq!(partial["state"], "partial", "{partial}");
+    assert_eq!(partial["failed"], 1);
+    assert!(partial["outcomes"][0]["reason"].as_str().unwrap()
+        .contains("sha256"), "{partial}");
+    // Live repo untouched by the refused swap.
+    let file = rpc.ok("git.file.get", json!({
+        "sessionId": admin, "slug": "restore-me", "ref": "main", "path": "defs/a.json"}));
+    assert!(file["content"].as_str().unwrap().contains("\"v\":3"));
+
+    // Quarantine list + purge: retention keeps, selected purges.
+    rpc.ok("git.repo.create", json!({"sessionId": admin, "slug": "scratch2"}));
+    rpc.ok("git.consumer.commit", json!({
+        "sessionId": admin, "slug": "scratch2", "branch": "main",
+        "message": "init", "files": [{"path": "x.txt", "content": "x\n"}]}));
+    rpc.ok("git.repo.delete", json!({
+        "sessionId": admin, "slug": "scratch2", "confirmSlug": "scratch2"}));
+    rpc.err("git.quarantine.list", json!({"sessionId": operator}));
+    let q = rpc.ok("git.quarantine.list", json!({"sessionId": admin}));
+    assert!(q["items"].as_array().unwrap().iter()
+        .any(|i| i["kind"] == "repo" && i["slug"] == "scratch2"), "{q}");
+    rpc.err("git.quarantine.purge", json!({
+        "sessionId": admin, "confirm": "yes", "olderThanDays": 0}));
+    let kept = rpc.ok("git.quarantine.purge", json!({
+        "sessionId": admin, "confirm": "PURGE", "olderThanDays": 30}));
+    assert!(!kept["purged"].as_array().unwrap().iter()
+        .any(|i| i["slug"] == "scratch2"), "retention keeps fresh quarantine: {kept}");
+    // Active repo cannot be purge-selected.
+    rpc.err("git.quarantine.purge", json!({
+        "sessionId": admin, "confirm": "PURGE", "slug": "restore-me"}));
+    let purged = rpc.ok("git.quarantine.purge", json!({
+        "sessionId": admin, "confirm": "PURGE", "slug": "scratch2"}));
+    assert!(purged["purged"].as_array().unwrap().iter()
+        .any(|i| i["slug"] == "scratch2"), "{purged}");
+    let q = rpc.ok("git.quarantine.list", json!({"sessionId": admin}));
+    assert!(!q["items"].as_array().unwrap().iter()
+        .any(|i| i["slug"] == "scratch2"), "{q}");
+    // Stale receive-quarantine dir purged at olderThanDays=0.
+    let stale = rpc.git_dir.join("receive-quarantine").join("stale-op");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("pack"), b"junk").unwrap();
+    let purged = rpc.ok("git.quarantine.purge", json!({
+        "sessionId": admin, "confirm": "PURGE", "olderThanDays": 0}));
+    assert!(purged["purged"].as_array().unwrap().iter()
+        .any(|i| i["kind"] == "receive" && i["name"] == "stale-op"), "{purged}");
+    assert!(!stale.exists());
+
+    // Reconcile drives the gc --auto tick and reports it.
+    let rec = rpc.ok("git.reconcile", json!({"sessionId": admin}));
+    assert!(rec["gc"]["outcome"].is_string(), "{rec}");
 }

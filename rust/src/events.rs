@@ -740,6 +740,8 @@ const GIT: &[&str] = &[
     "repoId", "slug", "operationId", "ref", "oldSha", "newSha",
     "consumerKind", "consumerId", "pinnedCommit", "pattern",
     "quarantined", "result", "state",
+    // S4 (#78): diverged head, restore journals, purge size.
+    "headSha", "backupJournalId", "restoreJournalId", "sizeBytes",
 ];
 
 const INTEGRATION: &[&str] = &[
