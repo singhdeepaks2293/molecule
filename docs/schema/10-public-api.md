@@ -129,3 +129,21 @@ cap 1 MiB. Cursor pagination + ETag=`expectedVersion` helpers
 ready for T4/T5. Migration v40 `api_idempotency` dedicated
 retained-result replay table (24h, claim/complete/abandon,
 reuse 422, in-flight 409); sweep prunes expired.
+
+## T4 read resources
+
+Curated GET-only routes (scope in OpenAPI `x-required-scope`, all
+from the 21-scope allowlist; missing scope 403, NEVER routes 404):
+`git/repos[/{id}[/refs]]` (git:read, repo allowlist honoured,
+404-oracle), `devices[/{id}]` + `itsm/cmdb/cis[/{id}]`
+(itsm.cmdb:read), `scripts[/{id}[/runs]]` (qapp:read),
+`checks/packs` (checks:read), `checks/definitions[/{id}]` +
+`checks/runs[/{id}]` (assurance:read), `workflows[/{id}]` +
+`workflow-runs[/{id}]` (workflow:read),
+`itsm/incidents|changes|problems|requests[/{id}]` (matching
+itsm.*:read), `events` (events:read, ids/type/entity only — no
+payload). Lists use cursor pagination `{items,nextCursor}`
+(limit 50 default/200 max, unknown query 422); details carry
+`ETag: "<version>"`. Projections are safe-column allowlists in
+`public_api.rs` SPECS plus recursive scrub of secret-named JSON
+keys — no credential/vault/audit/token data is routable.

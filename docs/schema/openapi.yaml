@@ -12,7 +12,7 @@ info:
     wildcard/weak 422. Idempotency-Key retained-result replay 24h,
     reuse with different request 422, in-flight 409.
     Body cap 1 MiB (413). Rate 600 read/min, 120 run/min per token,
-    429 + Retry-After. Resource routes arrive in T4/T5.
+    429 + Retry-After. T4 read resources: git/devices/scripts/checks/workflows/ITSM/events, scope per route (x-required-scope), safe-column redacted projections, events ids-only. Writes arrive in T5.
 servers:
   - url: /api/v1
 security:
@@ -38,6 +38,398 @@ paths:
       responses:
         '200': {description: OpenAPI YAML}
         '401': {description: Invalid token}
+  /api/v1/git/repos:
+    get:
+      summary: Read (git:read)
+      x-required-scope: 'git:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/git/repos/{id}:
+    get:
+      summary: Read (git:read)
+      x-required-scope: 'git:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/git/repos/{id}/refs:
+    get:
+      summary: Read (git:read)
+      x-required-scope: 'git:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/devices:
+    get:
+      summary: Read (itsm.cmdb:read)
+      x-required-scope: 'itsm.cmdb:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/devices/{id}:
+    get:
+      summary: Read (itsm.cmdb:read)
+      x-required-scope: 'itsm.cmdb:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/scripts:
+    get:
+      summary: Read (qapp:read)
+      x-required-scope: 'qapp:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/scripts/{id}:
+    get:
+      summary: Read (qapp:read)
+      x-required-scope: 'qapp:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/scripts/{id}/runs:
+    get:
+      summary: Read (qapp:read)
+      x-required-scope: 'qapp:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/checks/packs:
+    get:
+      summary: Read (checks:read)
+      x-required-scope: 'checks:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/checks/definitions:
+    get:
+      summary: Read (assurance:read)
+      x-required-scope: 'assurance:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/checks/definitions/{id}:
+    get:
+      summary: Read (assurance:read)
+      x-required-scope: 'assurance:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/checks/runs:
+    get:
+      summary: Read (assurance:read)
+      x-required-scope: 'assurance:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/checks/runs/{id}:
+    get:
+      summary: Read (assurance:read)
+      x-required-scope: 'assurance:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/workflows:
+    get:
+      summary: Read (workflow:read)
+      x-required-scope: 'workflow:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/workflows/{id}:
+    get:
+      summary: Read (workflow:read)
+      x-required-scope: 'workflow:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/workflow-runs:
+    get:
+      summary: Read (workflow:read)
+      x-required-scope: 'workflow:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/workflow-runs/{id}:
+    get:
+      summary: Read (workflow:read)
+      x-required-scope: 'workflow:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/itsm/incidents:
+    get:
+      summary: Read (itsm.incident:read)
+      x-required-scope: 'itsm.incident:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/itsm/incidents/{id}:
+    get:
+      summary: Read (itsm.incident:read)
+      x-required-scope: 'itsm.incident:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/itsm/changes:
+    get:
+      summary: Read (itsm.change:read)
+      x-required-scope: 'itsm.change:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/itsm/changes/{id}:
+    get:
+      summary: Read (itsm.change:read)
+      x-required-scope: 'itsm.change:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/itsm/problems:
+    get:
+      summary: Read (itsm.problem:read)
+      x-required-scope: 'itsm.problem:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/itsm/problems/{id}:
+    get:
+      summary: Read (itsm.problem:read)
+      x-required-scope: 'itsm.problem:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/itsm/requests:
+    get:
+      summary: Read (itsm.request:read)
+      x-required-scope: 'itsm.request:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/itsm/requests/{id}:
+    get:
+      summary: Read (itsm.request:read)
+      x-required-scope: 'itsm.request:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/itsm/cmdb/cis:
+    get:
+      summary: Read (itsm.cmdb:read)
+      x-required-scope: 'itsm.cmdb:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/itsm/cmdb/cis/{id}:
+    get:
+      summary: Read (itsm.cmdb:read)
+      x-required-scope: 'itsm.cmdb:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/events:
+    get:
+      summary: Read (events:read)
+      x-required-scope: 'events:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
 components:
   securitySchemes:
     bearerAuth:

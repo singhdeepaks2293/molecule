@@ -11,6 +11,34 @@ pub const ROUTES:&[Route]=&[
  Route{method:"GET",template:"/api/v1/meta",scope:None,auth:true},
  Route{method:"GET",template:"/api/v1/health",scope:None,auth:false},
  Route{method:"GET",template:"/api/v1/openapi.yaml",scope:None,auth:true},
+ Route{method:"GET",template:"/api/v1/git/repos",scope:Some("git:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/git/repos/{id}",scope:Some("git:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/git/repos/{id}/refs",scope:Some("git:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/devices",scope:Some("itsm.cmdb:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/devices/{id}",scope:Some("itsm.cmdb:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/scripts",scope:Some("qapp:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/scripts/{id}",scope:Some("qapp:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/scripts/{id}/runs",scope:Some("qapp:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/checks/packs",scope:Some("checks:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/checks/definitions",scope:Some("assurance:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/checks/definitions/{id}",scope:Some("assurance:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/checks/runs",scope:Some("assurance:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/checks/runs/{id}",scope:Some("assurance:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/workflows",scope:Some("workflow:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/workflows/{id}",scope:Some("workflow:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/workflow-runs",scope:Some("workflow:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/workflow-runs/{id}",scope:Some("workflow:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/itsm/incidents",scope:Some("itsm.incident:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/itsm/incidents/{id}",scope:Some("itsm.incident:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/itsm/changes",scope:Some("itsm.change:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/itsm/changes/{id}",scope:Some("itsm.change:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/itsm/problems",scope:Some("itsm.problem:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/itsm/problems/{id}",scope:Some("itsm.problem:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/itsm/requests",scope:Some("itsm.request:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/itsm/requests/{id}",scope:Some("itsm.request:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/itsm/cmdb/cis",scope:Some("itsm.cmdb:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/itsm/cmdb/cis/{id}",scope:Some("itsm.cmdb:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/events",scope:Some("events:read"),auth:true},
 ];
 pub const NEVER:&[&str]=&["vault","update","attestation","gate","adoption","recovery","operator","users","roles","sessions","tokens","maintenance","rpc","sql","filesystem","backup","restore","posture","secret","audit","events/manage","metrics"];
 pub const OPENAPI:&str=include_str!("../../docs/schema/openapi.yaml");
@@ -66,6 +94,72 @@ pub fn idempotency_abandon(e:&Engine,token_id:&str,key:&str){ let _=e.conn.execu
 fn resp(status:i64,body:Value,rid:&str)->Value{ json!({"status":status,"headers":{"x-request-id":rid},"body":body}) }
 fn err_resp(status:i64,code:&str,msg:&str,rid:&str)->Value{ resp(status,json!({"error":{"code":code,"message":msg,"requestId":rid}}),rid) }
 
+
+// T4 read resources: safe-column projections only (no secret columns exist here)
+pub struct Spec{pub template:&'static str,pub table:&'static str,pub cols:&'static str,pub created:&'static str,pub version:Option<&'static str>}
+pub const SPECS:&[Spec]=&[
+ Spec{template:"/api/v1/git/repos",table:"git_repos",cols:"id,slug,display_name,description,default_branch,state,size_bytes,created_at,updated_at",created:"created_at",version:None},
+ Spec{template:"/api/v1/devices",table:"inventory_items",cols:"id,kind,name,site,declared_json,observed_json,created_at,updated_at",created:"created_at",version:None},
+ Spec{template:"/api/v1/scripts",table:"qapp_definitions",cols:"id,slug,name,description,owner,lifecycle,current_version,created_at,updated_at",created:"created_at",version:Some("current_version")},
+ Spec{template:"/api/v1/checks/packs",table:"check_packs",cols:"id,name,change_type,platform,current_version,created_at",created:"created_at",version:Some("current_version")},
+ Spec{template:"/api/v1/checks/definitions",table:"assurance_definitions",cols:"id,slug,name,intent,owner,lifecycle,current_version,created_at,updated_at",created:"created_at",version:Some("current_version")},
+ Spec{template:"/api/v1/checks/runs",table:"assurance_runs",cols:"id,definition_id,version,verdict,origin,actor,started_at,finished_at,alert",created:"started_at",version:Some("version")},
+ Spec{template:"/api/v1/workflows",table:"workflow_definitions",cols:"id,version,name,enabled,created_by,created_at",created:"created_at",version:Some("version")},
+ Spec{template:"/api/v1/workflow-runs",table:"workflow_instances",cols:"id,definition_id,definition_version,status,current_step,started_by,created_at,updated_at,completed_at",created:"created_at",version:Some("definition_version")},
+ Spec{template:"/api/v1/itsm/incidents",table:"itsm_incidents",cols:"id,number,version,title,priority,lifecycle_state,approval_state,created_at,updated_at",created:"created_at",version:Some("version")},
+ Spec{template:"/api/v1/itsm/changes",table:"itsm_changes",cols:"id,number,version,title,lifecycle_state,approval_state,execution_state,created_at,updated_at",created:"created_at",version:Some("version")},
+ Spec{template:"/api/v1/itsm/problems",table:"itsm_problems",cols:"id,number,version,title,lifecycle_state,created_at,updated_at",created:"created_at",version:Some("version")},
+ Spec{template:"/api/v1/itsm/requests",table:"itsm_requests",cols:"id,number,version,title,lifecycle_state,approval_state,created_at,updated_at",created:"created_at",version:Some("version")},
+ Spec{template:"/api/v1/itsm/cmdb/cis",table:"itsm_cmdb_cis",cols:"id,number,version,ci_class,name,display_name,status,operational_state,criticality,site,lifecycle_state,created_at,updated_at",created:"created_at",version:Some("version")},
+ Spec{template:"/api/v1/events",table:"itsm_outbox",cols:"event_id AS id,event_type,event_version,occurred_at,entity_type,entity_id,aggregate_sequence,created_at",created:"created_at",version:Some("event_version")},
+];
+pub fn scrub(v:Value)->Value{match v{
+ Value::Object(o)=>Value::Object(o.into_iter().map(|(k,val)|{let lk=k.to_lowercase();
+   if ["secret","password","token","credential","private_key","api_key"].iter().any(|x|lk.contains(x)){(k,json!("[redacted]"))}else{(k,scrub(val))}}).collect()),
+ Value::Array(a)=>Value::Array(a.into_iter().map(scrub).collect()),x=>x}}
+fn row_json(cols:&[String],row:&rusqlite::Row)->Value{
+ let mut o=serde_json::Map::new();
+ for (i,c) in cols.iter().enumerate(){
+  let name=c.rsplit(" AS ").next().unwrap_or(c).trim().to_string();
+  let v:Value=match row.get_ref(i){Ok(rusqlite::types::ValueRef::Null)=>Value::Null,
+   Ok(rusqlite::types::ValueRef::Integer(n))=>json!(n),
+   Ok(rusqlite::types::ValueRef::Real(f))=>json!(f),
+   Ok(rusqlite::types::ValueRef::Text(t))=>{let s=String::from_utf8_lossy(t).to_string();
+     if name.ends_with("_json"){serde_json::from_str(&s).unwrap_or(json!(s))}else{json!(s)}},
+   _=>Value::Null};
+  let key=name.trim_end_matches("_json").to_string(); o.insert(key,scrub(v));}
+ Value::Object(o)}
+fn query_rows(e:&Engine,sql:&str,args:&[&dyn rusqlite::ToSql],cols:&str)->Result<Vec<Value>,ApiError>{
+ let colv:Vec<String>=cols.split(',').map(|x|x.trim().to_string()).collect();
+ let mut st=e.conn.prepare(sql).map_err(ApiError::from)?;
+ let rows=st.query_map(args,|r|Ok(row_json(&colv,r))).map_err(ApiError::from)?;
+ Ok(rows.collect::<Result<Vec<_>,_>>().map_err(ApiError::from)?)}
+fn list(e:&Engine,spec:&Spec,q:&Value,extra:Option<(&str,&str)>)->Result<Value,ApiError>{
+ let (limit,cursor)=parse_pagination(q)?;
+ let mut sql=format!("SELECT {} FROM {} WHERE 1=1",spec.cols,spec.table);
+ let mut owned:Vec<String>=vec![];
+ if let Some((col,val))=extra{sql+=&format!(" AND {col}=?");owned.push(val.to_string());}
+ if let Some((c,i))=cursor{sql+=&format!(" AND ({0}>? OR ({0}=? AND id>?))",spec.created);owned.push(c.clone());owned.push(c);owned.push(i);}
+ sql+=&format!(" ORDER BY {},id LIMIT {}",spec.created,limit+1);
+ let args:Vec<&dyn rusqlite::ToSql>=owned.iter().map(|x|x as &dyn rusqlite::ToSql).collect();
+ let mut items=query_rows(e,&sql,&args,spec.cols)?;
+ let next=if items.len() as i64>limit{items.truncate(limit as usize);
+   items.last().map(|x|encode_cursor(x.get(spec.created).and_then(|v|v.as_str()).unwrap_or(""),x.get("id").and_then(|v|v.as_str()).unwrap_or("")))}else{None};
+ Ok(page(items,next))}
+fn detail(e:&Engine,spec:&Spec,id:&str)->Result<Option<(Value,i64)>,ApiError>{
+ let sql=format!("SELECT {} FROM {} WHERE id=? ORDER BY {} DESC LIMIT 1",spec.cols,spec.table,spec.created);
+ let items=query_rows(e,&sql,&[&id],spec.cols)?;
+ Ok(items.into_iter().next().map(|v|{let ver=spec.version.and_then(|c|v.get(c)).and_then(|x|x.as_i64()).unwrap_or(1);(v,ver)}))}
+fn match_route(path:&str)->Option<(&'static Route,Option<String>)>{
+ for r in ROUTES{
+  if r.template==path{return Some((r,None));}
+  if let Some((pre,suf))=r.template.split_once("{id}"){
+   if let Some(mid)=path.strip_prefix(pre).and_then(|x|x.strip_suffix(suf)){
+    if !mid.is_empty()&&!mid.contains('/')&&mid.len()<=200{
+     let dec=mid.replace("%20"," ");
+     return Some((r,Some(dec)));}}}}
+ None}
+
 pub fn dispatch(e:&Engine,method:&str,p:&Value)->Result<Value,ApiError>{
  if method!="api.http.request"{return Err(ApiError::validation("unknown api method"));}
  let rid=p.get("requestId").and_then(|v|v.as_str()).filter(|s|!s.is_empty()&&s.len()<=128).map(|s|s.to_string()).unwrap_or_else(||crate::crypto::new_uuid());
@@ -85,24 +179,57 @@ pub fn dispatch(e:&Engine,method:&str,p:&Value)->Result<Value,ApiError>{
    if !ack_live{return Ok(err_resp(403,"PLAINTEXT_REFUSED","non-loopback API over plain HTTP needs a live Admin plaintext acknowledgement (max 30 days) or reverse-proxy HTTPS",&rid));}
    if let Some(c)=posture.ack_cidr.as_deref().filter(|c|!c.is_empty()){ if !crate::tokens::ip_in_cidr(source,c){return Ok(err_resp(403,"PLAINTEXT_REFUSED","source outside acknowledgement CIDR",&rid));} }
  }
- let route=ROUTES.iter().find(|r|r.template==path);
- let Some(route)=route else { return Ok(err_resp(404,"NOT_FOUND","route not found",&rid)); };
+ let Some((route,path_id))=match_route(path) else { return Ok(err_resp(404,"NOT_FOUND","route not found",&rid)); };
  if route.method!=http{ let mut r=err_resp(405,"METHOD_NOT_ALLOWED","method not allowed",&rid); r["headers"]["allow"]=json!(route.method); return Ok(r); }
- // unknown query deny
- if let Some(q)=p.get("query"){ if let Some(o)=q.as_object(){ if !o.is_empty(){return Ok(err_resp(422,"VALIDATION_FAILED","unknown query parameter",&rid));} } }
- let mut actor="anonymous".to_string();
+ let query=p.get("query").cloned().unwrap_or(json!({}));
+ if !matches!(route.template,"/api/v1/meta"|"/api/v1/health"|"/api/v1/openapi.yaml"){
+   if let Err(err)=parse_pagination(&query){return Ok(err_resp(422,"VALIDATION_FAILED",&err.message,&rid));}
+ } else if query.as_object().map(|o|!o.is_empty()).unwrap_or(false){return Ok(err_resp(422,"VALIDATION_FAILED","unknown query parameter",&rid));}
+ let mut actor="anonymous".to_string(); let mut verified:Option<crate::tokens::VerifiedToken>=None;
  if route.auth{
    let Some(token)=p.get("token").and_then(|v|v.as_str()).filter(|s|!s.is_empty()) else { let mut r=err_resp(401,"INVALID_CREDENTIALS","Bearer token required",&rid); r["headers"]["www-authenticate"]=json!("Bearer realm=\"Molecule API\""); return Ok(r); };
    match crate::tokens::verify_token(e,token,None,route.scope,None,source,"read"){
-     Ok(v)=>{actor=format!("api-token:{} owner={}",v.id,v.owner);}
+     Ok(v)=>{actor=format!("api-token:{} owner={}",v.id,v.owner);verified=Some(v);}
      Err(err)=>{
        let code=format!("{:?}",err.code);
        if code.contains("RateLimited")||err.message.contains("rate"){let mut r=err_resp(429,"RATE_LIMITED","rate limit exceeded",&rid);r["headers"]["retry-after"]=json!("60");return Ok(r);}
+       if err.message.contains("scope does not allow")||err.message.contains("allowlist"){return Ok(err_resp(403,"PERMISSION_DENIED","token scope does not allow this route",&rid));}
        let mut r=err_resp(401,"INVALID_CREDENTIALS","invalid token",&rid);r["headers"]["www-authenticate"]=json!("Bearer realm=\"Molecule API\"");return Ok(r);}
    }
  }
  if e.is_gated()&&http!="GET"{let mut r=err_resp(503,"ENGINE_GATED","engine gated for update",&rid);r["headers"]["retry-after"]=json!("60");return Ok(r);}
  let _=e.audit(&actor,"api.http.request",route.template,"success",&format!("requestId={rid} source={source}"));
+ // T4 resources
+ if !matches!(path,"/api/v1/meta"|"/api/v1/health"|"/api/v1/openapi.yaml"){
+  let base=route.template.trim_end_matches("/{id}/refs").trim_end_matches("/{id}/runs").trim_end_matches("/{id}");
+  let spec=SPECS.iter().find(|x|x.template==base);
+  // git repo allowlist
+  if route.template.starts_with("/api/v1/git/"){
+   if let (Some(v),Some(id))=(verified.as_ref(),path_id.as_ref()){
+    if !v.repo_allowlist.is_empty(){
+     let slug:Option<String>=e.conn.query_row("SELECT slug FROM git_repos WHERE id=?1 OR slug=?1",params![id],|r|r.get(0)).optional().map_err(ApiError::from)?;
+     match slug{Some(sg) if v.repo_allowlist.contains(&sg)=>{},_=>return Ok(err_resp(404,"NOT_FOUND","route not found",&rid))}}}}
+  let result:Result<Value,ApiError>=(||{
+   if route.template.ends_with("/refs"){
+    let id=path_id.clone().unwrap_or_default();
+    let repo:Option<String>=e.conn.query_row("SELECT id FROM git_repos WHERE id=?1 OR slug=?1",params![id],|r|r.get(0)).optional().map_err(ApiError::from)?;
+    let Some(repo)=repo else {return Ok(err_resp(404,"NOT_FOUND","repository not found",&rid));};
+    let items=query_rows(e,"SELECT ref_name,sha,updated_at FROM git_refs_cache WHERE repo_id=? ORDER BY ref_name",&[&repo],"ref_name,sha,updated_at")?;
+    return Ok(resp(200,page(items,None),&rid));}
+   if route.template.ends_with("/runs")&&route.template.starts_with("/api/v1/scripts"){
+    let id=path_id.clone().unwrap_or_default();
+    let spec2=Spec{template:"",table:"qapp_runs",cols:"id,definition_id,version,status,error_code,actor,origin,started_at,finished_at,duration_ms",created:"started_at",version:Some("version")};
+    return Ok(resp(200,list(e,&spec2,&query,Some(("definition_id",&id)))?,&rid));}
+   let Some(spec)=spec else {return Ok(err_resp(404,"NOT_FOUND","route not found",&rid));};
+   if let Some(id)=path_id.clone(){
+    // git detail by slug too
+    let lookup=if spec.table=="git_repos"{e.conn.query_row("SELECT id FROM git_repos WHERE id=?1 OR slug=?1",params![id],|r|r.get::<_,String>(0)).optional().map_err(ApiError::from)?.unwrap_or(id)}else{id};
+    match detail(e,spec,&lookup)?{Some((v,ver))=>{let mut r=resp(200,v,&rid);r["headers"]["etag"]=json!(etag(ver));Ok(r)}
+     None=>Ok(err_resp(404,"NOT_FOUND","resource not found",&rid))}}
+   else{Ok(resp(200,list(e,spec,&query,None)?,&rid))}
+  })();
+  return match result{Ok(v)=>Ok(v),Err(err)=>Ok(err_resp(422,"VALIDATION_FAILED",&err.message,&rid))};
+ }
  Ok(match path{
   "/api/v1/health"=>resp(200,json!({"status":"ok","apiEnabled":true,"gated":e.is_gated()}),&rid),
   "/api/v1/openapi.yaml"=>json!({"status":200,"headers":{"x-request-id":rid,"content-type":"application/yaml"},"bodyText":OPENAPI}),
@@ -121,8 +248,10 @@ mod tests{
  #[test] fn never_and_bijection(){
   for r in ROUTES{ for n in NEVER{ assert!(!r.template.contains(n),"{} hits NEVER {n}",r.template);} assert!(OPENAPI.contains(r.template),"openapi missing {}",r.template); }
   // every documented path in ROUTES
+  for r in ROUTES{ if let Some(sc)=r.scope{ assert!(crate::tokens::TOKEN_GRANTABLE_PERMISSIONS.contains(&sc),"scope {sc} not grantable"); assert!(OPENAPI.contains(sc),"openapi missing scope {sc}"); } }
   for line in OPENAPI.lines(){ let t=line.trim(); if t.starts_with("/api/v1/")&&t.ends_with(':'){ let p=t.trim_end_matches(':'); assert!(ROUTES.iter().any(|r|r.template==p),"undocumented route {p}"); } }
  }
+ #[test] fn scrub_secrets(){let v=scrub(json!({"a":{"password":"x","ok":1},"api_key":"y"}));assert!(!v.to_string().contains("\"x\""));assert!(v.to_string().contains("[redacted]"));}
  #[test] fn etag_cursor_pagination(){
   assert!(check_if_match(None,1).is_err()); assert!(check_if_match(Some("*"),1).is_err());
   assert!(check_if_match(Some("W/\"1\""),1).is_err()); assert!(check_if_match(Some("\"2\""),1).is_err());
