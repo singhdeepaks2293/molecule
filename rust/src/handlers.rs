@@ -693,6 +693,21 @@ pub const KNOWN_METHODS: &[&str] = &[
     "api.posture.get","api.posture.set","api.http.request",
     "git.transport.begin","git.transport.write","git.transport.finish",
     "git.transport.read","git.transport.abort",
+    // SoT #83 T1 (55 methods; docs/schema/11-sot.md)
+    "sot.site.list","sot.site.get","sot.site.create","sot.site.update",
+    "sot.site.delete","sot.device.list","sot.device.get","sot.device.create",
+    "sot.device.update","sot.device.delete","sot.interface.list","sot.interface.get",
+    "sot.interface.create","sot.interface.update","sot.interface.delete","sot.prefix.list",
+    "sot.prefix.get","sot.prefix.create","sot.prefix.update","sot.prefix.delete",
+    "sot.ip.list","sot.ip.get","sot.ip.create","sot.ip.update",
+    "sot.ip.delete","sot.vlan.list","sot.vlan.get","sot.vlan.create",
+    "sot.vlan.update","sot.vlan.delete","sot.vrf.list","sot.vrf.get",
+    "sot.vrf.create","sot.vrf.update","sot.vrf.delete","sot.customField.list",
+    "sot.customField.get","sot.customField.create","sot.customField.update","sot.customField.delete",
+    "sot.customField.setValue","sot.customField.listValues","sot.tag.list","sot.tag.create",
+    "sot.tag.delete","sot.tag.assign","sot.tag.unassign","sot.provenance.list",
+    "sot.provenance.setAuthority","sot.observed.record","sot.observed.list","sot.snapshot.create",
+    "sot.snapshot.list","sot.snapshot.get","sot.export",
 ];
 
 pub fn is_known_method(method: &str) -> bool {
@@ -722,6 +737,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
     if method == "api.http.request" { return crate::public_api::dispatch(engine, method, params); }
     if method.starts_with("api.token.") || method.starts_with("api.posture.") {
         return crate::tokens::dispatch(engine, method, params);
+    }
+    if method.starts_with("sot.") {
+        return crate::sot::dispatch(engine, method, params);
     }
     if method.starts_with("git.") {
         return crate::git::dispatch(engine, method, params);

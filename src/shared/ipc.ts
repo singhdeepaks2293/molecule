@@ -1058,6 +1058,61 @@ export type MoleculeMethod =
   | "assurance.schedule.sweep"
   | "assurance.definition.export"
   | "assurance.definition.import"
+  | "sot.site.list"
+  | "sot.site.get"
+  | "sot.site.create"
+  | "sot.site.update"
+  | "sot.site.delete"
+  | "sot.device.list"
+  | "sot.device.get"
+  | "sot.device.create"
+  | "sot.device.update"
+  | "sot.device.delete"
+  | "sot.interface.list"
+  | "sot.interface.get"
+  | "sot.interface.create"
+  | "sot.interface.update"
+  | "sot.interface.delete"
+  | "sot.prefix.list"
+  | "sot.prefix.get"
+  | "sot.prefix.create"
+  | "sot.prefix.update"
+  | "sot.prefix.delete"
+  | "sot.ip.list"
+  | "sot.ip.get"
+  | "sot.ip.create"
+  | "sot.ip.update"
+  | "sot.ip.delete"
+  | "sot.vlan.list"
+  | "sot.vlan.get"
+  | "sot.vlan.create"
+  | "sot.vlan.update"
+  | "sot.vlan.delete"
+  | "sot.vrf.list"
+  | "sot.vrf.get"
+  | "sot.vrf.create"
+  | "sot.vrf.update"
+  | "sot.vrf.delete"
+  | "sot.customField.list"
+  | "sot.customField.get"
+  | "sot.customField.create"
+  | "sot.customField.update"
+  | "sot.customField.delete"
+  | "sot.customField.setValue"
+  | "sot.customField.listValues"
+  | "sot.tag.list"
+  | "sot.tag.create"
+  | "sot.tag.delete"
+  | "sot.tag.assign"
+  | "sot.tag.unassign"
+  | "sot.provenance.list"
+  | "sot.provenance.setAuthority"
+  | "sot.observed.record"
+  | "sot.observed.list"
+  | "sot.snapshot.create"
+  | "sot.snapshot.list"
+  | "sot.snapshot.get"
+  | "sot.export"
   | "git.repo.list"
   | "git.repo.get"
   | "git.repo.create"
@@ -1684,6 +1739,55 @@ export interface MoleculeApi {
   // ackPlaintextDays? (<=30), ackCidr?, revokeAck? } — api:admin.
   getApiPosture(req: any): Promise<ApiResult<any>>;
   setApiPosture(req: any): Promise<ApiResult<any>>;
+  // #83 T1 SoT core: docs/schema/11-sot.md
+  sotSiteList(req: any): Promise<ApiResult<any>>;
+  sotSiteGet(req: any): Promise<ApiResult<any>>;
+  sotSiteCreate(req: any): Promise<ApiResult<any>>;
+  sotSiteUpdate(req: any): Promise<ApiResult<any>>;
+  sotSiteDelete(req: any): Promise<ApiResult<any>>;
+  sotDeviceList(req: any): Promise<ApiResult<any>>;
+  sotDeviceGet(req: any): Promise<ApiResult<any>>;
+  sotDeviceCreate(req: any): Promise<ApiResult<any>>;
+  sotDeviceUpdate(req: any): Promise<ApiResult<any>>;
+  sotDeviceDelete(req: any): Promise<ApiResult<any>>;
+  sotInterfaceList(req: any): Promise<ApiResult<any>>;
+  sotInterfaceGet(req: any): Promise<ApiResult<any>>;
+  sotInterfaceCreate(req: any): Promise<ApiResult<any>>;
+  sotInterfaceUpdate(req: any): Promise<ApiResult<any>>;
+  sotInterfaceDelete(req: any): Promise<ApiResult<any>>;
+  sotPrefixList(req: any): Promise<ApiResult<any>>;
+  sotPrefixGet(req: any): Promise<ApiResult<any>>;
+  sotPrefixCreate(req: any): Promise<ApiResult<any>>;
+  sotPrefixUpdate(req: any): Promise<ApiResult<any>>;
+  sotPrefixDelete(req: any): Promise<ApiResult<any>>;
+  sotIpList(req: any): Promise<ApiResult<any>>;
+  sotIpGet(req: any): Promise<ApiResult<any>>;
+  sotIpCreate(req: any): Promise<ApiResult<any>>;
+  sotIpUpdate(req: any): Promise<ApiResult<any>>;
+  sotIpDelete(req: any): Promise<ApiResult<any>>;
+  sotVlanList(req: any): Promise<ApiResult<any>>;
+  sotVlanGet(req: any): Promise<ApiResult<any>>;
+  sotVlanCreate(req: any): Promise<ApiResult<any>>;
+  sotVlanUpdate(req: any): Promise<ApiResult<any>>;
+  sotVlanDelete(req: any): Promise<ApiResult<any>>;
+  sotVrfList(req: any): Promise<ApiResult<any>>;
+  sotVrfGet(req: any): Promise<ApiResult<any>>;
+  sotVrfCreate(req: any): Promise<ApiResult<any>>;
+  sotVrfUpdate(req: any): Promise<ApiResult<any>>;
+  sotVrfDelete(req: any): Promise<ApiResult<any>>;
+  sotCustomFieldList(req: any): Promise<ApiResult<any>>;
+  sotCustomFieldCreate(req: any): Promise<ApiResult<any>>;
+  sotCustomFieldDelete(req: any): Promise<ApiResult<any>>;
+  sotCustomFieldSetValue(req: any): Promise<ApiResult<any>>;
+  sotTagList(req: any): Promise<ApiResult<any>>;
+  sotTagCreate(req: any): Promise<ApiResult<any>>;
+  sotTagAssign(req: any): Promise<ApiResult<any>>;
+  sotTagUnassign(req: any): Promise<ApiResult<any>>;
+  sotProvenanceList(req: any): Promise<ApiResult<any>>;
+  sotObservedList(req: any): Promise<ApiResult<any>>;
+  sotSnapshotList(req: any): Promise<ApiResult<any>>;
+  sotSnapshotCreate(req: any): Promise<ApiResult<any>>;
+  sotExport(req: any): Promise<ApiResult<any>>;
   getQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: { sessionId: string } & QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { sessionId: string; id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;

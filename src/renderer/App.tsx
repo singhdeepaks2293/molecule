@@ -52,6 +52,7 @@ import { CatalogPage } from "./pages/Catalog";
 import { CatalogItemDetailPage } from "./pages/CatalogItemDetail";
 import { CmdbPage } from "./pages/Cmdb";
 import { InventoryPage } from "./pages/Inventory";
+import { SotPage } from "./pages/Sot";
 import { QappsPage } from "./pages/Qapps";
 import { IntentChecksPage } from "./pages/IntentChecks";
 import { CiDetailPage } from "./pages/CiDetail";
@@ -134,6 +135,17 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/catalog": () => <CatalogPage />,
   "/app/cmdb": () => <CmdbPage />,
   "/app/inventory": () => <InventoryPage />,
+  "/app/sot": () => <SotPage tab="site" />,
+  "/app/sot/sites": () => <SotPage tab="site" />,
+  "/app/sot/devices": () => <SotPage tab="device" />,
+  "/app/sot/interfaces": () => <SotPage tab="interface" />,
+  "/app/sot/ipam": () => <SotPage tab="prefix" />,
+  "/app/sot/vlans": () => <SotPage tab="vlan" />,
+  "/app/sot/vrfs": () => <SotPage tab="vrf" />,
+  "/app/sot/custom-fields": () => <SotPage tab="customFields" />,
+  "/app/sot/tags": () => <SotPage tab="tags" />,
+  "/app/sot/snapshots": () => <SotPage tab="snapshots" />,
+  "/app/sot/conflicts": () => <SotPage tab="conflicts" />,
   "/app/scripts": () => <QappsPage />,
   "/app/git": () => <GitPage />,
   "/app/checks/pre": () => <IntentChecksPage phase="pre" />,

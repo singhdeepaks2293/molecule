@@ -4,8 +4,8 @@
 //! rate-limit substrate and GUI management — **no transport is
 //! enabled** (git HTTP flag stays off, no `/api/v1` listener yet).
 //!
-//! Invariants: deny-by-default Rust allowlist (21 scopes, read/run +
-//! `git:write` sole write exception); secret shown once, stored as
+//! Invariants: deny-by-default Rust allowlist (23 scopes, read/run +
+//! `git:write`/`sot:write` write exceptions; `sot:admin` never); secret shown once, stored as
 //! SHA-256(salt:secret) with per-token salt, constant-time compare;
 //! scopes intersected with the owner's *live* permissions at mint
 //! and at every verify; expiry mandatory (default 90 d, max 365 d);
@@ -29,7 +29,7 @@ use crate::error::{ApiError, ErrorCode};
 
 pub const PERM_API_ADMIN: &str = "api:admin";
 
-/// Plan v2 §6.3 normative table: exactly 21 grantable scopes.
+/// Plan v2 §6.3 normative table: exactly 23 grantable scopes.
 /// Anything not listed is denied, including permissions added to
 /// `ALL_PERMISSIONS` later and read-suffix scopes such as
 /// `audit:read` / `secret:reference:read`. Adding a scope requires
@@ -56,6 +56,11 @@ pub const TOKEN_GRANTABLE_PERMISSIONS: &[&str] = &[
     "assurance:run",
     "git:read",
     "git:write",
+    // #83 T1 SoT (V2 token scopes): read + write; sot:admin is
+    // NEVER grantable (custom-field defs / field authority stay
+    // session-Admin only).
+    "sot:read",
+    "sot:write",
 ];
 
 pub const DEFAULT_EXPIRY_DAYS: i64 = 90;
@@ -1202,10 +1207,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allowlist_is_exactly_21_and_excludes_dangerous() {
-        assert_eq!(TOKEN_GRANTABLE_PERMISSIONS.len(), 21);
+    fn allowlist_is_exactly_23_and_excludes_dangerous() {
+        assert_eq!(TOKEN_GRANTABLE_PERMISSIONS.len(), 23);
         for banned in [
             "api:admin",
+            "sot:admin",
             "git:admin",
             "audit:read",
             "secret:reference:read",
@@ -1226,12 +1232,12 @@ mod tests {
                 "{scope} not in ALL_PERMISSIONS"
             );
         }
-        // git:write is the sole write exception.
+        // git:write + sot:write are the only write exceptions.
         let writes: Vec<_> = TOKEN_GRANTABLE_PERMISSIONS
             .iter()
             .filter(|s| s.ends_with(":write"))
             .collect();
-        assert_eq!(writes, vec![&"git:write"]);
+        assert_eq!(writes, vec![&"git:write", &"sot:write"]);
     }
 
     #[test]

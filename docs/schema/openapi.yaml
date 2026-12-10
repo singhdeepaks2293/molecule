@@ -12,7 +12,7 @@ info:
     wildcard/weak 422. Idempotency-Key retained-result replay 24h,
     reuse with different request 422, in-flight 409.
     Body cap 1 MiB (413). Rate 600 read/min, 120 run/min per token,
-    429 + Retry-After. T4 read resources: git/devices/scripts/checks/workflows/ITSM/events, scope per route (x-required-scope), safe-column redacted projections, events ids-only. T5 run-start writes: POST scripts/{id}/runs (qapp:run) and POST checks/runs (assurance:run + itsm.cmdb:read), published versions only, Idempotency-Key required (24h retained replay), optional If-Match vs current version. No workflow start/signal or ITSM writes in v1; git:write is the sole write scope.
+    429 + Retry-After. T4 read resources: git/devices/scripts/checks/workflows/ITSM/events, scope per route (x-required-scope), safe-column redacted projections, events ids-only. T5 run-start writes: POST scripts/{id}/runs (qapp:run) and POST checks/runs (assurance:run + itsm.cmdb:read), published versions only, Idempotency-Key required (24h retained replay), optional If-Match vs current version. No workflow start/signal or ITSM writes in v1; git:write and sot:write (#83 T1 SoT CRUD/export/snapshots; sot:admin never grantable; natural-key 409, If-Match 428/412) are the write scopes.
 servers:
   - url: /api/v1
 security:
@@ -467,6 +467,569 @@ paths:
         '401': {description: Invalid token}
         '403': {description: Scope denied or API disabled}
         '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/sites:
+    get:
+      summary: List SoT (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    post:
+      summary: Create SoT (sot:write)
+      x-required-scope: 'sot:write'
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/sites/{id}:
+    get:
+      summary: Get SoT (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    put:
+      summary: Update SoT (sot:write)
+      x-required-scope: 'sot:write'
+      parameters:
+        - {name: If-Match, in: header, required: true, schema: {type: string}, description: "Quoted integer version; missing 428, stale 412"}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '412': {description: Version conflict (stale If-Match)}
+        '428': {description: If-Match required}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    delete:
+      summary: Delete SoT (sot:write)
+      x-required-scope: 'sot:write'
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/devices:
+    get:
+      summary: List SoT (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    post:
+      summary: Create SoT (sot:write)
+      x-required-scope: 'sot:write'
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/devices/{id}:
+    get:
+      summary: Get SoT (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    put:
+      summary: Update SoT (sot:write)
+      x-required-scope: 'sot:write'
+      parameters:
+        - {name: If-Match, in: header, required: true, schema: {type: string}, description: "Quoted integer version; missing 428, stale 412"}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '412': {description: Version conflict (stale If-Match)}
+        '428': {description: If-Match required}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    delete:
+      summary: Delete SoT (sot:write)
+      x-required-scope: 'sot:write'
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/interfaces:
+    get:
+      summary: List SoT (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    post:
+      summary: Create SoT (sot:write)
+      x-required-scope: 'sot:write'
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/interfaces/{id}:
+    get:
+      summary: Get SoT (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    put:
+      summary: Update SoT (sot:write)
+      x-required-scope: 'sot:write'
+      parameters:
+        - {name: If-Match, in: header, required: true, schema: {type: string}, description: "Quoted integer version; missing 428, stale 412"}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '412': {description: Version conflict (stale If-Match)}
+        '428': {description: If-Match required}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    delete:
+      summary: Delete SoT (sot:write)
+      x-required-scope: 'sot:write'
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/prefixes:
+    get:
+      summary: List SoT (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    post:
+      summary: Create SoT (sot:write)
+      x-required-scope: 'sot:write'
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/prefixes/{id}:
+    get:
+      summary: Get SoT (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    put:
+      summary: Update SoT (sot:write)
+      x-required-scope: 'sot:write'
+      parameters:
+        - {name: If-Match, in: header, required: true, schema: {type: string}, description: "Quoted integer version; missing 428, stale 412"}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '412': {description: Version conflict (stale If-Match)}
+        '428': {description: If-Match required}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    delete:
+      summary: Delete SoT (sot:write)
+      x-required-scope: 'sot:write'
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/ips:
+    get:
+      summary: List SoT (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    post:
+      summary: Create SoT (sot:write)
+      x-required-scope: 'sot:write'
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/ips/{id}:
+    get:
+      summary: Get SoT (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    put:
+      summary: Update SoT (sot:write)
+      x-required-scope: 'sot:write'
+      parameters:
+        - {name: If-Match, in: header, required: true, schema: {type: string}, description: "Quoted integer version; missing 428, stale 412"}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '412': {description: Version conflict (stale If-Match)}
+        '428': {description: If-Match required}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    delete:
+      summary: Delete SoT (sot:write)
+      x-required-scope: 'sot:write'
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/vlans:
+    get:
+      summary: List SoT (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    post:
+      summary: Create SoT (sot:write)
+      x-required-scope: 'sot:write'
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/vlans/{id}:
+    get:
+      summary: Get SoT (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    put:
+      summary: Update SoT (sot:write)
+      x-required-scope: 'sot:write'
+      parameters:
+        - {name: If-Match, in: header, required: true, schema: {type: string}, description: "Quoted integer version; missing 428, stale 412"}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '412': {description: Version conflict (stale If-Match)}
+        '428': {description: If-Match required}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    delete:
+      summary: Delete SoT (sot:write)
+      x-required-scope: 'sot:write'
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/vrfs:
+    get:
+      summary: List SoT (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    post:
+      summary: Create SoT (sot:write)
+      x-required-scope: 'sot:write'
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/vrfs/{id}:
+    get:
+      summary: Get SoT (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    put:
+      summary: Update SoT (sot:write)
+      x-required-scope: 'sot:write'
+      parameters:
+        - {name: If-Match, in: header, required: true, schema: {type: string}, description: "Quoted integer version; missing 428, stale 412"}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '412': {description: Version conflict (stale If-Match)}
+        '428': {description: If-Match required}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    delete:
+      summary: Delete SoT (sot:write)
+      x-required-scope: 'sot:write'
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/custom-fields:
+    get:
+      summary: List custom field definitions (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/tags:
+    get:
+      summary: List tags (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/export:
+    get:
+      summary: Export SoT JSON or CSV (?format=csv&entity=device) (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/snapshots:
+    get:
+      summary: List snapshots (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+    post:
+      summary: Create immutable snapshot (sot:write)
+      x-required-scope: 'sot:write'
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '201': {description: Created}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/sot/snapshots/{id}:
+    get:
+      summary: Get snapshot (sot:read)
+      x-required-scope: 'sot:read'
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+        - {name: cursor, in: query, schema: {type: string}}
+      responses:
+        '200': {description: OK, headers: {ETag: {schema: {type: string}}}}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '409': {description: Natural-key conflict}
         '422': {description: Validation failed}
         '429': {description: Rate limited}
 components:

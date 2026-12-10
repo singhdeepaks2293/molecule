@@ -41,6 +41,47 @@ pub const ROUTES:&[Route]=&[
  Route{method:"GET",template:"/api/v1/itsm/cmdb/cis",scope:Some("itsm.cmdb:read"),auth:true},
  Route{method:"GET",template:"/api/v1/itsm/cmdb/cis/{id}",scope:Some("itsm.cmdb:read"),auth:true},
  Route{method:"GET",template:"/api/v1/events",scope:Some("events:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/sites",scope:Some("sot:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/sites/{id}",scope:Some("sot:read"),auth:true},
+ Route{method:"POST",template:"/api/v1/sot/sites",scope:Some("sot:write"),auth:true},
+ Route{method:"PUT",template:"/api/v1/sot/sites/{id}",scope:Some("sot:write"),auth:true},
+ Route{method:"DELETE",template:"/api/v1/sot/sites/{id}",scope:Some("sot:write"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/devices",scope:Some("sot:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/devices/{id}",scope:Some("sot:read"),auth:true},
+ Route{method:"POST",template:"/api/v1/sot/devices",scope:Some("sot:write"),auth:true},
+ Route{method:"PUT",template:"/api/v1/sot/devices/{id}",scope:Some("sot:write"),auth:true},
+ Route{method:"DELETE",template:"/api/v1/sot/devices/{id}",scope:Some("sot:write"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/interfaces",scope:Some("sot:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/interfaces/{id}",scope:Some("sot:read"),auth:true},
+ Route{method:"POST",template:"/api/v1/sot/interfaces",scope:Some("sot:write"),auth:true},
+ Route{method:"PUT",template:"/api/v1/sot/interfaces/{id}",scope:Some("sot:write"),auth:true},
+ Route{method:"DELETE",template:"/api/v1/sot/interfaces/{id}",scope:Some("sot:write"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/prefixes",scope:Some("sot:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/prefixes/{id}",scope:Some("sot:read"),auth:true},
+ Route{method:"POST",template:"/api/v1/sot/prefixes",scope:Some("sot:write"),auth:true},
+ Route{method:"PUT",template:"/api/v1/sot/prefixes/{id}",scope:Some("sot:write"),auth:true},
+ Route{method:"DELETE",template:"/api/v1/sot/prefixes/{id}",scope:Some("sot:write"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/ips",scope:Some("sot:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/ips/{id}",scope:Some("sot:read"),auth:true},
+ Route{method:"POST",template:"/api/v1/sot/ips",scope:Some("sot:write"),auth:true},
+ Route{method:"PUT",template:"/api/v1/sot/ips/{id}",scope:Some("sot:write"),auth:true},
+ Route{method:"DELETE",template:"/api/v1/sot/ips/{id}",scope:Some("sot:write"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/vlans",scope:Some("sot:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/vlans/{id}",scope:Some("sot:read"),auth:true},
+ Route{method:"POST",template:"/api/v1/sot/vlans",scope:Some("sot:write"),auth:true},
+ Route{method:"PUT",template:"/api/v1/sot/vlans/{id}",scope:Some("sot:write"),auth:true},
+ Route{method:"DELETE",template:"/api/v1/sot/vlans/{id}",scope:Some("sot:write"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/vrfs",scope:Some("sot:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/vrfs/{id}",scope:Some("sot:read"),auth:true},
+ Route{method:"POST",template:"/api/v1/sot/vrfs",scope:Some("sot:write"),auth:true},
+ Route{method:"PUT",template:"/api/v1/sot/vrfs/{id}",scope:Some("sot:write"),auth:true},
+ Route{method:"DELETE",template:"/api/v1/sot/vrfs/{id}",scope:Some("sot:write"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/custom-fields",scope:Some("sot:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/tags",scope:Some("sot:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/export",scope:Some("sot:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/snapshots",scope:Some("sot:read"),auth:true},
+ Route{method:"POST",template:"/api/v1/sot/snapshots",scope:Some("sot:write"),auth:true},
+ Route{method:"GET",template:"/api/v1/sot/snapshots/{id}",scope:Some("sot:read"),auth:true},
 ];
 pub const NEVER:&[&str]=&["vault","update","attestation","gate","adoption","recovery","operator","users","roles","sessions","tokens","maintenance","rpc","sql","filesystem","backup","restore","posture","secret","audit","events/manage","metrics"];
 pub const OPENAPI:&str=include_str!("../../docs/schema/openapi.yaml");
@@ -182,19 +223,21 @@ pub fn dispatch(e:&Engine,method:&str,p:&Value)->Result<Value,ApiError>{
    if let Some(c)=posture.ack_cidr.as_deref().filter(|c|!c.is_empty()){ if !crate::tokens::ip_in_cidr(source,c){return Ok(err_resp(403,"PLAINTEXT_REFUSED","source outside acknowledgement CIDR",&rid));} }
  }
  let Some((route,path_id))=match_route(path,http) else {
-   if let Some((other,_))=match_route(path,"GET").or_else(||match_route(path,"POST")){
+   if let Some((other,_))=match_route(path,"GET").or_else(||match_route(path,"POST")).or_else(||match_route(path,"PUT")).or_else(||match_route(path,"DELETE")){
      let mut r=err_resp(405,"METHOD_NOT_ALLOWED","method not allowed",&rid); r["headers"]["allow"]=json!(other.method); return Ok(r); }
    return Ok(err_resp(404,"NOT_FOUND","route not found",&rid)); };
  let query=p.get("query").cloned().unwrap_or(json!({}));
- if route.method=="POST"{
+ if route.method!="GET"{
    if query.as_object().map(|o|!o.is_empty()).unwrap_or(false){return Ok(err_resp(422,"VALIDATION_FAILED","unknown query parameter",&rid));}
+ } else if route.template=="/api/v1/sot/export"{
+   if query.as_object().map(|o|o.keys().any(|k|!["format","entity"].contains(&k.as_str()))).unwrap_or(false){return Ok(err_resp(422,"VALIDATION_FAILED","unknown query parameter",&rid));}
  } else if !matches!(route.template,"/api/v1/meta"|"/api/v1/health"|"/api/v1/openapi.yaml"){
    if let Err(err)=parse_pagination(&query){return Ok(err_resp(422,"VALIDATION_FAILED",&err.message,&rid));}
  } else if query.as_object().map(|o|!o.is_empty()).unwrap_or(false){return Ok(err_resp(422,"VALIDATION_FAILED","unknown query parameter",&rid));}
  let mut actor="anonymous".to_string(); let mut verified:Option<crate::tokens::VerifiedToken>=None;
  if route.auth{
    let Some(token)=p.get("token").and_then(|v|v.as_str()).filter(|s|!s.is_empty()) else { let mut r=err_resp(401,"INVALID_CREDENTIALS","Bearer token required",&rid); r["headers"]["www-authenticate"]=json!("Bearer realm=\"Molecule API\""); return Ok(r); };
-   match crate::tokens::verify_token(e,token,None,route.scope,None,source,if route.method=="POST"{"run"}else{"read"}){
+   match crate::tokens::verify_token(e,token,None,route.scope,None,source,if route.method=="GET"{"read"}else{"run"}){
      Ok(v)=>{actor=format!("api-token:{} owner={}",v.id,v.owner);verified=Some(v);}
      Err(err)=>{
        let code=format!("{:?}",err.code);
@@ -205,6 +248,9 @@ pub fn dispatch(e:&Engine,method:&str,p:&Value)->Result<Value,ApiError>{
  }
  if e.is_gated()&&http!="GET"{let mut r=err_resp(503,"ENGINE_GATED","engine gated for update",&rid);r["headers"]["retry-after"]=json!("60");return Ok(r);}
  let _=e.audit(&actor,"api.http.request",route.template,"success",&format!("requestId={rid} source={source}"));
+ if route.template.starts_with("/api/v1/sot/"){
+   return Ok(sot_http(e,route,path_id.as_deref(),p,verified.as_ref().unwrap(),&actor,&rid));
+ }
  if route.method=="POST"{
    return Ok(run_start(e,route,path_id.as_deref(),p,verified.as_ref().unwrap(),&actor,&rid));
  }
@@ -250,6 +296,87 @@ pub fn dispatch(e:&Engine,method:&str,p:&Value)->Result<Value,ApiError>{
       "plaintextAck":{"api":ack("api"),"git":ack("git")},
       "routes":ROUTES.iter().map(|r|json!({"method":r.method,"path":r.template,"scope":r.scope})).collect::<Vec<_>>() }),&rid)}
  })
+}
+
+
+/// #83 T1 SoT REST: token scopes sot:read/sot:write (sot:admin is
+/// never grantable, so custom-field defs + field authority have no
+/// REST write route). Natural-key duplicate = 409, If-Match
+/// missing = 428, stale version = 412, ETag = version on detail
+/// and write responses. Idempotency-Key honored when supplied
+/// (24h retained replay, same substrate as run-start).
+fn sot_http(e:&Engine,route:&Route,path_id:Option<&str>,p:&Value,v:&crate::tokens::VerifiedToken,actor:&str,rid:&str)->Value{
+ let plural=route.template.trim_start_matches("/api/v1/sot/").trim_end_matches("/{id}");
+ let kind=match plural{"sites"=>"site","devices"=>"device","interfaces"=>"interface","prefixes"=>"prefix","ips"=>"ip","vlans"=>"vlan","vrfs"=>"vrf",_=>""};
+ let query=p.get("query").cloned().unwrap_or(json!({}));
+ let body=p.get("body").cloned().unwrap_or(json!({}));
+ let (method,mut params,status):(String,Value,i64)=match (route.method,plural){
+  ("GET","export")=>( "sot.export".into(),json!({"format":query.get("format"),"entity":query.get("entity")}),200),
+  ("GET","custom-fields")=>("sot.customField.list".into(),json!({}),200),
+  ("GET","tags")=>("sot.tag.list".into(),json!({}),200),
+  ("GET","snapshots") if path_id.is_none()=>("sot.snapshot.list".into(),json!({}),200),
+  ("GET","snapshots")=>("sot.snapshot.get".into(),json!({"id":path_id}),200),
+  ("POST","snapshots")=>("sot.snapshot.create".into(),body.clone(),201),
+  ("GET",_) if path_id.is_none()=>{let mut q=json!({});for k in ["limit","cursor"]{if let Some(x)=query.get(k){q[k]=x.clone();}}
+    (format!("sot.{kind}.list"),q,200)},
+  ("GET",_)=> (format!("sot.{kind}.get"),json!({"id":path_id}),200),
+  ("POST",_)=> (format!("sot.{kind}.create"),body.clone(),201),
+  ("PUT",_)=>{
+    // If-Match is mandatory on update (428), weak/wildcard 422.
+    let Some(h)=p.get("ifMatch").and_then(|x|x.as_str()) else {
+      return err_resp(428,"PRECONDITION_REQUIRED","If-Match header required for SoT update",rid);};
+    if h.trim()=="*"||h.trim().starts_with("W/"){return err_resp(422,"VALIDATION_FAILED","wildcard/weak If-Match refused",rid);}
+    let Ok(ver)=h.trim().trim_matches('"').parse::<i64>() else {
+      return err_resp(422,"VALIDATION_FAILED","If-Match must be quoted integer version",rid);};
+    let mut b=body.clone(); if !b.is_object(){return err_resp(422,"VALIDATION_FAILED","body must be a JSON object",rid);}
+    b["id"]=json!(path_id); b["expectedVersion"]=json!(ver);
+    (format!("sot.{kind}.update"),b,200)},
+  ("DELETE",_)=> (format!("sot.{kind}.delete"),json!({"id":path_id}),200),
+  _=>return err_resp(405,"METHOD_NOT_ALLOWED","method not allowed",rid),
+ };
+ if params.get("format")==Some(&Value::Null){params.as_object_mut().map(|o|o.remove("format"));}
+ if params.get("entity")==Some(&Value::Null){params.as_object_mut().map(|o|o.remove("entity"));}
+ // idempotency (writes, when key supplied)
+ let idem=p.get("idempotencyKey").and_then(|x|x.as_str()).filter(|s|!s.is_empty()).map(|s|s.to_string());
+ if route.method!="GET"{
+  if let Some(key)=&idem{
+   let hash={use sha2::Digest;sha2::Sha256::digest(format!("{} {} {}",route.method,route.template,body).as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>()};
+   match idempotency_claim(e,&v.id,key,&hash){
+    Ok(Claim::Replay(st,stored))=>{let mut r=resp(st,serde_json::from_str(&stored).unwrap_or(json!({})),rid);
+      r["headers"]["idempotency-replayed"]=json!("true");return r;}
+    Ok(Claim::InFlight)=>{let mut r=err_resp(409,"IDEMPOTENCY_IN_FLIGHT","same Idempotency-Key is in flight",rid);
+      r["headers"]["retry-after"]=json!("5");return r;}
+    Ok(Claim::New)=>{}
+    Err(err)=>return err_resp(422,"IDEMPOTENCY_KEY_REUSE",&err.message,rid),
+   }
+  }
+ }
+ let ctx=crate::engine::SessionCtx{id:v.id.clone(),username:v.owner.clone(),roles:vec![],permissions:v.scopes.clone(),mfa_verified:false};
+ match crate::sot::dispatch_as(e,&method,&params,ctx){
+  Ok(out)=>{
+    let _=e.audit(actor,"api.sot.request",route.template,"success",&format!("requestId={rid} method={}",route.method));
+    if plural=="export"&&out.get("format").and_then(|x|x.as_str())==Some("csv"){
+      return json!({"status":200,"headers":{"x-request-id":rid,"content-type":"text/csv; charset=utf-8",
+        "content-disposition":format!("attachment; filename=\"{}\"",out["filename"].as_str().unwrap_or("sot.csv"))},
+        "bodyText":out["csv"]});
+    }
+    let out=scrub(out);
+    if let Some(key)=&idem{let _=idempotency_complete(e,&v.id,key,status,&out.to_string());}
+    let mut r=resp(status,out.clone(),rid);
+    if let Some(ver)=out.get("version").and_then(|x|x.as_i64()){r["headers"]["etag"]=json!(etag(ver));}
+    r
+  }
+  Err(err)=>{
+    if let Some(key)=&idem{idempotency_abandon(e,&v.id,key);}
+    let _=e.audit(actor,"api.sot.request",route.template,"denied",&format!("requestId={rid} method={}",route.method));
+    let m=err.message.clone(); let code=format!("{:?}",err.code);
+    if m.contains("VERSION_CONFLICT"){err_resp(412,"VERSION_CONFLICT",&m,rid)}
+    else if code.contains("Conflict"){err_resp(409,"CONFLICT",&m,rid)}
+    else if code.contains("Permission"){err_resp(403,"PERMISSION_DENIED",&m,rid)}
+    else if m.contains("not found"){err_resp(404,"NOT_FOUND",&m,rid)}
+    else{err_resp(422,"VALIDATION_FAILED",&m,rid)}
+  }
+ }
 }
 
 /// T5 run-start writes (§8/§9): script/check only. Workflow start/

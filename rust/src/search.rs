@@ -146,6 +146,9 @@ pub const RECORD_TYPES: &[&str] = &[
     "textfsm_template",
     // Git #78: names only (slug/display/description/ref names).
     "git_repo",
+    // SoT #83 T1: names only, sot:read gated.
+    "sot_site", "sot_device", "sot_interface", "sot_prefix",
+    "sot_ip", "sot_vlan", "sot_vrf",
 ];
 
 /// The `:read` permission that gates a record class in search, or
@@ -165,6 +168,8 @@ pub fn read_permission(record_type: &str) -> Option<&'static str> {
         // template names are gated on checks:read.
         "check_pack" | "check_run" | "textfsm_template" => Some("checks:read"),
         "git_repo" => Some("git:read"),
+        "sot_site" | "sot_device" | "sot_interface" | "sot_prefix" | "sot_ip"
+        | "sot_vlan" | "sot_vrf" => Some("sot:read"),
         _ => None,
     }
 }
@@ -1005,6 +1010,8 @@ pub fn build_document(
         "check_run" => build_check_run(conn, source_id, schema_version),
         "textfsm_template" => build_textfsm_template(conn, source_id, schema_version),
         "git_repo" => build_git_repo(conn, source_id, schema_version),
+        "sot_site" | "sot_device" | "sot_interface" | "sot_prefix" | "sot_ip"
+        | "sot_vlan" | "sot_vrf" => build_sot(conn, record_type, source_id, schema_version),
         _ => Ok(None),
     }
 }
@@ -2032,6 +2039,27 @@ fn build_git_repo(
     .map(Some)
 }
 
+fn build_sot(
+    conn: &Connection,
+    record_type: &str,
+    source_id: &str,
+    schema_version: i64,
+) -> Result<Option<SearchDocument>, SearchIndexError> {
+    // Names only (sot::search_doc): never custom/observed values,
+    // serials, MACs or descriptions.
+    let kind = record_type.trim_start_matches("sot_");
+    let Some((title, body, status, version, created, updated)) =
+        crate::sot::search_doc(conn, kind, source_id)
+    else {
+        return Ok(None);
+    };
+    finish_doc(
+        source_id.to_string(), source_id, record_type, version, None,
+        &title, &body, status, None, None, Some("sot".to_string()),
+        json!({}).to_string(), created, updated, schema_version,
+    ).map(Some)
+}
+
 // ---------------------------------------------------------------------------
 // Index writes (single writer: the indexer. Companion + FTS5 rows are
 // written in one savepoint transaction so the two can never diverge
@@ -2294,6 +2322,13 @@ fn route_event(row: &OutboxRow) -> Option<(&'static str, String)> {
         "secret" => Some(("secret", entity_id)),
         "aaa-client" => Some(("device", entity_id)),
         "git_repo" => Some(("git_repo", entity_id)),
+        "sot_site" => Some(("sot_site", entity_id)),
+        "sot_device" => Some(("sot_device", entity_id)),
+        "sot_interface" => Some(("sot_interface", entity_id)),
+        "sot_prefix" => Some(("sot_prefix", entity_id)),
+        "sot_ip" => Some(("sot_ip", entity_id)),
+        "sot_vlan" => Some(("sot_vlan", entity_id)),
+        "sot_vrf" => Some(("sot_vrf", entity_id)),
         _ => None,
     }
 }
@@ -2579,6 +2614,9 @@ fn backfill_total(conn: &Connection) -> Result<i64, SearchIndexError> {
     total += count("SELECT COUNT(*) FROM check_runs")?;
     total += count("SELECT COUNT(*) FROM textfsm_templates")?;
     total += count("SELECT COUNT(*) FROM git_repos WHERE state != 'quarantined'")?;
+    for t in ["sot_sites","sot_devices","sot_interfaces","sot_prefixes","sot_ip_addresses","sot_vlans","sot_vrfs"] {
+        total += count(&format!("SELECT COUNT(*) FROM {t}"))?;
+    }
     Ok(total)
 }
 
@@ -2667,7 +2705,14 @@ fn backfill_union_sql() -> String {
      UNION ALL SELECT 'check_pack', id FROM check_packs WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'check_pack') \
      UNION ALL SELECT 'check_run', id FROM check_runs WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'check_run') \
      UNION ALL SELECT 'textfsm_template', id FROM textfsm_templates WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'textfsm_template') \
-     UNION ALL SELECT 'git_repo', id FROM git_repos WHERE state != 'quarantined' AND id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'git_repo')"
+     UNION ALL SELECT 'git_repo', id FROM git_repos WHERE state != 'quarantined' AND id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'git_repo') \
+     UNION ALL SELECT 'sot_site', id FROM sot_sites WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'sot_site') \
+     UNION ALL SELECT 'sot_device', id FROM sot_devices WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'sot_device') \
+     UNION ALL SELECT 'sot_interface', id FROM sot_interfaces WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'sot_interface') \
+     UNION ALL SELECT 'sot_prefix', id FROM sot_prefixes WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'sot_prefix') \
+     UNION ALL SELECT 'sot_ip', id FROM sot_ip_addresses WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'sot_ip') \
+     UNION ALL SELECT 'sot_vlan', id FROM sot_vlans WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'sot_vlan') \
+     UNION ALL SELECT 'sot_vrf', id FROM sot_vrfs WHERE id NOT IN (SELECT molecule_id FROM search_documents WHERE record_type = 'sot_vrf')"
         .to_string()
 }
 
@@ -3141,6 +3186,11 @@ pub(crate) fn authoritative_ids(
             "git_repo",
             "SELECT id FROM git_repos WHERE state != 'quarantined' ORDER BY id ASC",
         )?;
+    }
+    for (rt, table) in [("sot_site","sot_sites"),("sot_device","sot_devices"),("sot_interface","sot_interfaces"),("sot_prefix","sot_prefixes"),("sot_ip","sot_ip_addresses"),("sot_vlan","sot_vlans"),("sot_vrf","sot_vrfs")] {
+        if want(rt) {
+            push(conn, rt, &format!("SELECT id FROM {table} ORDER BY id ASC"))?;
+        }
     }
     Ok(out)
 }
@@ -3809,6 +3859,13 @@ fn known_fields(record_type: &str) -> &'static [&'static str] {
         ],
         "textfsm_template" => &["name", "platform", "command", "scope", "created_at", "body"],
         "git_repo" => &["slug", "display_name", "description", "ref_names", "state", "created_at", "file_contents", "commit_messages", "diffs"],
+        "sot_site" => &["name", "slug", "region", "country", "tags", "status", "created_at", "description", "custom_values", "observed_values"],
+        "sot_device" => &["name", "role", "vendor", "model", "tags", "status", "created_at", "description", "serial", "custom_values", "observed_values"],
+        "sot_interface" => &["name", "interface_type", "tags", "status", "created_at", "description", "mac", "custom_values", "observed_values"],
+        "sot_prefix" => &["cidr", "role", "tags", "status", "created_at", "description", "custom_values", "observed_values"],
+        "sot_ip" => &["address", "dns_name", "tags", "status", "created_at", "description", "custom_values", "observed_values"],
+        "sot_vlan" => &["name", "tags", "status", "created_at", "description", "custom_values", "observed_values"],
+        "sot_vrf" => &["name", "rd", "tags", "status", "created_at", "description", "custom_values", "observed_values"],
         _ => &[],
     }
 }

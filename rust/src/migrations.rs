@@ -6524,6 +6524,76 @@ INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,c
 INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('git.quarantine.purged',1,'git.quarantine.purged/v1','git #78 S4','2026-12-11T00:00:00Z',NULL);
 "#;
 
+/// #83 T1 canonical lightweight SoT core: sites/devices/interfaces/
+/// prefixes/IPs/VLANs/VRFs (desired state), tags+links, typed custom
+/// fields (#32) + values, field provenance/authority, observed/
+/// external values (never overwrite desired), immutable snapshots.
+/// sot:read/write/admin (Admin all, Operator read+write, Read-Only
+/// read, Approver read; permissions 69 -> 72), sot.* events, search
+/// names-only mappings. Additive only; rollback below v42 drops
+/// nothing (tables ignored), SoT data survives for re-upgrade.
+pub const MIGRATION_V42_SQL: &str = r#"
+CREATE TABLE sot_sites(id TEXT PRIMARY KEY,slug TEXT NOT NULL UNIQUE,name TEXT NOT NULL,region TEXT,country TEXT,status TEXT NOT NULL DEFAULT 'active',description TEXT,version INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,created_by TEXT NOT NULL,updated_at TEXT NOT NULL,updated_by TEXT NOT NULL);
+CREATE TABLE sot_vrfs(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE,rd TEXT,status TEXT NOT NULL DEFAULT 'active',description TEXT,version INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,created_by TEXT NOT NULL,updated_at TEXT NOT NULL,updated_by TEXT NOT NULL);
+CREATE TABLE sot_devices(id TEXT PRIMARY KEY,site_id TEXT NOT NULL REFERENCES sot_sites(id),name TEXT NOT NULL,role TEXT,vendor TEXT,model TEXT,serial TEXT UNIQUE,management_ip TEXT,status TEXT NOT NULL DEFAULT 'active',description TEXT,version INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,created_by TEXT NOT NULL,updated_at TEXT NOT NULL,updated_by TEXT NOT NULL,UNIQUE(site_id,name));
+CREATE INDEX idx_sot_devices_site ON sot_devices(site_id);
+CREATE TABLE sot_vlans(id TEXT PRIMARY KEY,site_id TEXT NOT NULL REFERENCES sot_sites(id),vid INTEGER NOT NULL CHECK(vid BETWEEN 1 AND 4094),name TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'active',description TEXT,version INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,created_by TEXT NOT NULL,updated_at TEXT NOT NULL,updated_by TEXT NOT NULL,UNIQUE(site_id,vid));
+CREATE INDEX idx_sot_vlans_site ON sot_vlans(site_id);
+CREATE TABLE sot_interfaces(id TEXT PRIMARY KEY,device_id TEXT NOT NULL REFERENCES sot_devices(id),name TEXT NOT NULL,interface_type TEXT,enabled INTEGER NOT NULL DEFAULT 1,mtu INTEGER,mac TEXT,vlan_id TEXT REFERENCES sot_vlans(id),status TEXT NOT NULL DEFAULT 'active',description TEXT,version INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,created_by TEXT NOT NULL,updated_at TEXT NOT NULL,updated_by TEXT NOT NULL,UNIQUE(device_id,name));
+CREATE INDEX idx_sot_interfaces_device ON sot_interfaces(device_id);
+CREATE TABLE sot_prefixes(id TEXT PRIMARY KEY,cidr TEXT NOT NULL,vrf_id TEXT REFERENCES sot_vrfs(id),site_id TEXT REFERENCES sot_sites(id),vlan_id TEXT REFERENCES sot_vlans(id),role TEXT,status TEXT NOT NULL DEFAULT 'active',description TEXT,version INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,created_by TEXT NOT NULL,updated_at TEXT NOT NULL,updated_by TEXT NOT NULL);
+CREATE UNIQUE INDEX idx_sot_prefixes_cidr_vrf ON sot_prefixes(cidr,COALESCE(vrf_id,''));
+CREATE TABLE sot_ip_addresses(id TEXT PRIMARY KEY,address TEXT NOT NULL,prefix_id TEXT REFERENCES sot_prefixes(id),vrf_id TEXT REFERENCES sot_vrfs(id),interface_id TEXT REFERENCES sot_interfaces(id),device_id TEXT REFERENCES sot_devices(id),dns_name TEXT,status TEXT NOT NULL DEFAULT 'active',description TEXT,version INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,created_by TEXT NOT NULL,updated_at TEXT NOT NULL,updated_by TEXT NOT NULL);
+CREATE UNIQUE INDEX idx_sot_ips_addr_vrf ON sot_ip_addresses(address,COALESCE(vrf_id,''));
+CREATE INDEX idx_sot_ips_prefix ON sot_ip_addresses(prefix_id);
+CREATE INDEX idx_sot_ips_device ON sot_ip_addresses(device_id);
+CREATE TABLE sot_tags(id TEXT PRIMARY KEY,slug TEXT NOT NULL UNIQUE,name TEXT NOT NULL,color TEXT,description TEXT,version INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,created_by TEXT NOT NULL,updated_at TEXT NOT NULL,updated_by TEXT NOT NULL);
+CREATE TABLE sot_tag_links(tag_id TEXT NOT NULL REFERENCES sot_tags(id),entity_type TEXT NOT NULL CHECK(entity_type IN ('site','device','interface','prefix','ip','vlan','vrf')),entity_id TEXT NOT NULL,created_at TEXT NOT NULL,created_by TEXT NOT NULL,PRIMARY KEY(tag_id,entity_type,entity_id));
+CREATE INDEX idx_sot_tag_links_entity ON sot_tag_links(entity_type,entity_id);
+CREATE TABLE sot_custom_field_defs(id TEXT PRIMARY KEY,key TEXT NOT NULL,label TEXT NOT NULL,field_type TEXT NOT NULL CHECK(field_type IN ('text','number','boolean','select','date','ip')),applies_to TEXT NOT NULL CHECK(applies_to IN ('site','device','interface','prefix','ip','vlan','vrf')),required INTEGER NOT NULL DEFAULT 0,choices_json TEXT NOT NULL DEFAULT '[]',validation_json TEXT NOT NULL DEFAULT '{}',default_json TEXT,description TEXT,version INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,created_by TEXT NOT NULL,updated_at TEXT NOT NULL,updated_by TEXT NOT NULL,UNIQUE(applies_to,key));
+CREATE TABLE sot_custom_values(definition_id TEXT NOT NULL REFERENCES sot_custom_field_defs(id),entity_type TEXT NOT NULL,entity_id TEXT NOT NULL,value_json TEXT NOT NULL,updated_at TEXT NOT NULL,updated_by TEXT NOT NULL,PRIMARY KEY(definition_id,entity_type,entity_id));
+CREATE INDEX idx_sot_custom_values_entity ON sot_custom_values(entity_type,entity_id);
+CREATE TABLE sot_field_provenance(id TEXT PRIMARY KEY,entity_type TEXT NOT NULL,entity_id TEXT NOT NULL,field TEXT NOT NULL,source TEXT NOT NULL CHECK(source IN ('desired','observed','external')),source_system TEXT NOT NULL DEFAULT 'molecule',external_id TEXT,authority TEXT NOT NULL DEFAULT 'desired' CHECK(authority IN ('desired','observed','external')),last_seen_hash TEXT,updated_at TEXT NOT NULL,updated_by TEXT NOT NULL,UNIQUE(entity_type,entity_id,field,source,source_system));
+CREATE INDEX idx_sot_provenance_entity ON sot_field_provenance(entity_type,entity_id);
+CREATE TABLE sot_observed_values(id TEXT PRIMARY KEY,entity_type TEXT NOT NULL,entity_id TEXT NOT NULL,field TEXT NOT NULL,value_json TEXT NOT NULL,source TEXT NOT NULL CHECK(source IN ('observed','external')),source_system TEXT NOT NULL DEFAULT 'discovery',external_id TEXT,seen_at TEXT NOT NULL,recorded_by TEXT NOT NULL,hash TEXT NOT NULL);
+CREATE INDEX idx_sot_observed_entity ON sot_observed_values(entity_type,entity_id,field);
+CREATE TABLE sot_snapshots(id TEXT PRIMARY KEY,name TEXT NOT NULL,export_json TEXT NOT NULL,hash TEXT NOT NULL,created_by TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE INDEX idx_sot_snapshots_created ON sot_snapshots(created_at);
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Admin','sot:read');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Admin','sot:write');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Admin','sot:admin');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Network Engineer-Operator','sot:read');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Network Engineer-Operator','sot:write');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Read-Only','sot:read');
+INSERT OR IGNORE INTO role_permissions(role,permission) VALUES ('Approver','sot:read');
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('sot.entity.created',1,'sot.entity.created/v1','sot #83 T1','2026-12-11T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('sot.entity.updated',1,'sot.entity.updated/v1','sot #83 T1','2026-12-11T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('sot.entity.deleted',1,'sot.entity.deleted/v1','sot #83 T1','2026-12-11T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('sot.custom_field.defined',1,'sot.custom_field.defined/v1','sot #83 T1','2026-12-11T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('sot.custom_value.set',1,'sot.custom_value.set/v1','sot #83 T1','2026-12-11T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('sot.tag.assigned',1,'sot.tag.assigned/v1','sot #83 T1','2026-12-11T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('sot.tag.unassigned',1,'sot.tag.unassigned/v1','sot #83 T1','2026-12-11T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('sot.observed.recorded',1,'sot.observed.recorded/v1','sot #83 T1','2026-12-11T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('sot.provenance.changed',1,'sot.provenance.changed/v1','sot #83 T1','2026-12-11T00:00:00Z',NULL);
+INSERT OR IGNORE INTO event_schemas(event_type,version,schema_id,compatibility,created_at,superseded_by) VALUES ('sot.snapshot.created',1,'sot.snapshot.created/v1','sot #83 T1','2026-12-11T00:00:00Z',NULL);
+INSERT OR IGNORE INTO search_mappings(record_type,mapping_version,text_fields_json,filter_fields_json,never_indexed_json,updated_at,updated_by) VALUES ('sot_site',1,'["name","slug","region","country","tags"]','["status","created_at"]','["description","custom_values","observed_values"]','2026-12-11T00:00:00Z','system');
+INSERT OR IGNORE INTO search_mappings(record_type,mapping_version,text_fields_json,filter_fields_json,never_indexed_json,updated_at,updated_by) VALUES ('sot_device',1,'["name","role","vendor","model","tags"]','["status","created_at"]','["description","serial","custom_values","observed_values"]','2026-12-11T00:00:00Z','system');
+INSERT OR IGNORE INTO search_mappings(record_type,mapping_version,text_fields_json,filter_fields_json,never_indexed_json,updated_at,updated_by) VALUES ('sot_interface',1,'["name","interface_type","tags"]','["status","created_at"]','["description","mac","custom_values","observed_values"]','2026-12-11T00:00:00Z','system');
+INSERT OR IGNORE INTO search_mappings(record_type,mapping_version,text_fields_json,filter_fields_json,never_indexed_json,updated_at,updated_by) VALUES ('sot_prefix',1,'["cidr","role","tags"]','["status","created_at"]','["description","custom_values","observed_values"]','2026-12-11T00:00:00Z','system');
+INSERT OR IGNORE INTO search_mappings(record_type,mapping_version,text_fields_json,filter_fields_json,never_indexed_json,updated_at,updated_by) VALUES ('sot_ip',1,'["address","dns_name","tags"]','["status","created_at"]','["description","custom_values","observed_values"]','2026-12-11T00:00:00Z','system');
+INSERT OR IGNORE INTO search_mappings(record_type,mapping_version,text_fields_json,filter_fields_json,never_indexed_json,updated_at,updated_by) VALUES ('sot_vlan',1,'["name","tags"]','["status","created_at"]','["description","custom_values","observed_values"]','2026-12-11T00:00:00Z','system');
+INSERT OR IGNORE INTO search_mappings(record_type,mapping_version,text_fields_json,filter_fields_json,never_indexed_json,updated_at,updated_by) VALUES ('sot_vrf',1,'["name","rd","tags"]','["status","created_at"]','["description","custom_values","observed_values"]','2026-12-11T00:00:00Z','system');
+-- Migration from existing inventory (#83 T1), gated: inventory rows
+-- are COPIED (source untouched), land as status='draft' under one
+-- 'migrated-inventory' site for operator review, duplicate names
+-- get an id suffix and duplicate serials are nulled so a dirty
+-- inventory can never fail the migration; deterministic ids make
+-- it idempotent. Provenance marks source=external/inventory.
+INSERT OR IGNORE INTO sot_sites(id,slug,name,region,country,status,description,version,created_at,created_by,updated_at,updated_by) SELECT 'sot-migrated-inventory','migrated-inventory','Migrated inventory',NULL,NULL,'draft','Devices migrated from inventory_items by schema v42 (#83 T1); review and move to real sites.',1,'2026-12-11T00:00:00Z','migration-v42','2026-12-11T00:00:00Z','migration-v42' WHERE EXISTS (SELECT 1 FROM inventory_items);
+INSERT OR IGNORE INTO sot_devices(id,site_id,name,role,vendor,model,serial,management_ip,status,description,version,created_at,created_by,updated_at,updated_by) SELECT 'inv-'||i.id,'sot-migrated-inventory',CASE WHEN (SELECT COUNT(*) FROM inventory_items i2 WHERE i2.name=i.name AND i2.id<i.id)>0 THEN i.name||' ('||substr(i.id,1,8)||')' ELSE i.name END,i.kind,json_extract(i.declared_json,'$.vendor'),json_extract(i.declared_json,'$.model'),CASE WHEN json_extract(i.declared_json,'$.serial') IS NOT NULL AND (SELECT COUNT(*) FROM inventory_items i3 WHERE json_extract(i3.declared_json,'$.serial')=json_extract(i.declared_json,'$.serial'))=1 THEN json_extract(i.declared_json,'$.serial') ELSE NULL END,COALESCE(json_extract(i.declared_json,'$.managementIp'),json_extract(i.observed_json,'$.managementIp')),'draft','Migrated from inventory_items (#83 T1); review before activating.',1,i.created_at,'migration-v42',i.updated_at,'migration-v42' FROM inventory_items i;
+INSERT OR IGNORE INTO sot_field_provenance(id,entity_type,entity_id,field,source,source_system,external_id,authority,last_seen_hash,updated_at,updated_by) SELECT 'inv-prov-'||i.id,'device','inv-'||i.id,'name','external','inventory',i.id,'desired',NULL,i.updated_at,'migration-v42' FROM inventory_items i WHERE EXISTS (SELECT 1 FROM sot_devices d WHERE d.id='inv-'||i.id);
+"#;
+
 pub static MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -6724,6 +6794,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 41,
         description: "Git S4 hardening (#78): git_consumer_pins.diverged_notified_head dedup marker for git.consumer.diverged transitions, git.backup.restored + git.quarantine.purged event schemas. Additive only.",
         sql: MIGRATION_V41_SQL,
+    },
+    Migration {
+        version: 42,
+        description: "Canonical lightweight SoT core T1 (#83): sites/devices/interfaces/prefixes/IPs/VLANs/VRFs desired state, tags, typed custom fields (#32), field provenance/authority, observed/external values, immutable snapshots; sot:read/write/admin (69 -> 72 permissions), sot events, search names-only",
+        sql: MIGRATION_V42_SQL,
     },
 ];
 
@@ -7135,14 +7210,14 @@ mod tests {
         // the 3 nullable envelope columns (no backfill, no NOT NULL).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&41));
-        assert_eq!(latest_version(), 41);
+        assert_eq!(applied.last(), Some(&42));
+        assert_eq!(latest_version(), 42);
         let registry: i64 = conn
             .query_row("SELECT COUNT(*) FROM event_schemas", [], |r| r.get(0))
             .unwrap();
         assert_eq!(
-            registry, 453,
-            "168 baseline + 181 expansion + 58 relay (v18) + 16 checks (v19) + 1 rotation (v20) + 5 Phase 2 (v25) + 1 unblock registration (v26)"
+            registry, 463,
+            "430 through v26 + assurance/git/api-era additions through v41 (453) + 10 sot events in v42"
         );
         for col in ["trace_id", "idempotency_key", "data_classification"] {
             let n: i64 = conn
@@ -7232,8 +7307,8 @@ mod tests {
         // molecule.relay.credential_rotated is registered at v1.
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&41));
-        assert_eq!(latest_version(), 41);
+        assert_eq!(applied.last(), Some(&42));
+        assert_eq!(latest_version(), 42);
         for (table, col) in [
             ("device_credentials", "superseded_by"),
             ("device_credentials", "revoked_at"),
@@ -7407,7 +7482,7 @@ mod tests {
             applied,
             vec![
                 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
-                38, 39, 40, 41
+                38, 39, 40, 41, 42
             ]
         );
         let status: String = conn
@@ -7420,7 +7495,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
     }
@@ -7449,7 +7524,7 @@ mod tests {
             applied,
             vec![
                 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
-                37, 38, 39, 40, 41
+                37, 38, 39, 40, 41, 42
             ]
         );
         let (flag, status): (i64, String) = conn
@@ -7474,9 +7549,52 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
+    }
+
+
+    #[test]
+    fn v42_migrates_inventory_to_draft_sot_devices() {
+        // #83 T1 migration gate: pre-v42 inventory (incl. duplicate
+        // names + duplicate serials) copies into SoT as draft,
+        // never failing the migration, source rows untouched.
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations_with(&mut conn, &MIGRATIONS[..MIGRATIONS.len() - 1]).unwrap();
+        for (id, name, serial) in [
+            ("11111111-aaaa", "core-sw", "SN1"),
+            ("22222222-bbbb", "core-sw", "SN1"),
+            ("33333333-cccc", "edge-rtr", "SN2"),
+        ] {
+            conn.execute(
+                "INSERT INTO inventory_items(id,kind,name,site,declared_json,observed_json,created_at,updated_at) VALUES(?1,'switch',?2,'pune',?3,'{}','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
+                params![id, name, format!(r#"{{"vendor":"Cisco","serial":"{serial}","managementIp":"10.0.0.1"}}"#)],
+            ).unwrap();
+        }
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec![42]);
+        let rows: Vec<(String, String, Option<String>)> = {
+            let mut st = conn.prepare(
+                "SELECT name,status,serial FROM sot_devices ORDER BY id").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap().collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows.iter().all(|r| r.1 == "draft"));
+        assert_eq!(rows[0].0, "core-sw");
+        assert!(rows[1].0.starts_with("core-sw ("), "dup name suffixed: {rows:?}");
+        assert_eq!(rows[0].2, None, "duplicate serial nulled");
+        assert_eq!(rows[1].2, None);
+        assert_eq!(rows[2].2.as_deref(), Some("SN2"));
+        let prov: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sot_field_provenance WHERE source='external' AND source_system='inventory'",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(prov, 3);
+        let inv: i64 = conn.query_row("SELECT COUNT(*) FROM inventory_items", [], |r| r.get(0)).unwrap();
+        assert_eq!(inv, 3, "inventory source untouched");
+        // Idempotent: re-running applies nothing, duplicates nothing.
+        assert!(run_migrations(&mut conn).unwrap().is_empty());
     }
 
     #[test]
@@ -7487,17 +7605,17 @@ mod tests {
             applied,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
-        assert_eq!(latest_version(), 41);
+        assert_eq!(latest_version(), 42);
         for t in [
             "users",
             "roles",
@@ -7726,8 +7844,8 @@ mod tests {
         // (append-only by version).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&41));
-        assert_eq!(latest_version(), 41);
+        assert_eq!(applied.last(), Some(&42));
+        assert_eq!(latest_version(), 42);
         let n: i64 = conn
             .query_row("SELECT COUNT(*) FROM workflow_catalogue", [], |r| r.get(0))
             .unwrap();
@@ -7818,7 +7936,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42],
             "v1 should be recorded as baseline-adopted and v2/v3/v4/v5/v6/v7/v8/v9/v10/v11/v12 applied on top"
         );
         // Data intact.
@@ -7874,14 +7992,14 @@ mod tests {
             applied,
             vec![
                 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25,
-                26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         let title: String = conn
@@ -7914,14 +8032,14 @@ mod tests {
             applied,
             vec![
                 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26,
-                27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         let title: String = conn
@@ -7962,14 +8080,14 @@ mod tests {
             applied,
             vec![
                 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27,
-                28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         for table in ["itsm_sla_policies", "itsm_sla_calendars"] {
@@ -8025,14 +8143,14 @@ mod tests {
             applied,
             vec![
                 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28,
-                29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         let title: String = conn
@@ -8087,14 +8205,14 @@ mod tests {
             applied,
             vec![
                 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28,
-                29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         let (schema_id, source, workspace, seq, payload): (
@@ -8134,7 +8252,7 @@ mod tests {
         // + 58 Relay additions in v18 + 16 Checks additions in v19
         // + 1 rotation addition in v20 + 5 Phase 2 additions in v25
         // + 1 unblock registration in v26.
-        assert_eq!(registry, 453); // +11 git events in v36, +2 in v41 (S4)
+        assert_eq!(registry, 463); // +11 git events in v36, +2 in v41 (S4), +10 sot in v42
         let rules: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM eca_rules WHERE enabled = 1",
@@ -8184,14 +8302,14 @@ mod tests {
             applied,
             vec![
                 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29,
-                30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         for t in [
@@ -8214,7 +8332,7 @@ mod tests {
         let mappings: i64 = conn
             .query_row("SELECT COUNT(*) FROM search_mappings", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(mappings, 15); // +git_repo names-only in v36
+        assert_eq!(mappings, 22); // +git_repo v36, +7 sot_* names-only in v42
         let versions: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM search_mappings WHERE mapping_version = 1",
@@ -8222,7 +8340,7 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(versions, 15);
+        assert_eq!(versions, 22);
         let schema_version: i64 = conn
             .query_row(
                 "SELECT schema_version FROM search_schema_versions WHERE provider = 'fts5'",
@@ -8312,14 +8430,14 @@ mod tests {
             applied,
             vec![
                 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30,
-                31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         for t in [
@@ -8421,14 +8539,14 @@ mod tests {
             applied,
             vec![
                 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31,
-                32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         for key in [
@@ -8525,14 +8643,14 @@ mod tests {
             applied,
             vec![
                 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32,
-                33, 34, 35, 36, 37, 38, 39, 40, 41
+                33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         // Seeded Step 8 data survives the upgrade untouched.
@@ -8676,7 +8794,7 @@ mod tests {
         assert_eq!(
             applied,
             (1..=22)
-                .chain([24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41])
+                .chain([24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42])
                 .collect::<Vec<u32>>()
         );
         let providers: i64 = conn
@@ -8757,7 +8875,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
     }
@@ -8768,8 +8886,8 @@ mod tests {
         // verified against the v24 rows (catalogue v1 pinned explicitly).
         let mut conn = Connection::open_in_memory().unwrap();
         let applied = run_migrations(&mut conn).unwrap();
-        assert_eq!(applied.last(), Some(&41));
-        assert_eq!(latest_version(), 41);
+        assert_eq!(applied.last(), Some(&42));
+        assert_eq!(latest_version(), 42);
         // workflow_definitions gains schema_version (NOT NULL,
         // DEFAULT 0): historical rows keep 0 (legacy).
         let sv: i64 = conn
@@ -8817,7 +8935,7 @@ mod tests {
         let applied = run_migrations(&mut conn).unwrap();
         assert_eq!(
             applied,
-            vec![24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41],
+            vec![24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42],
             "only v24, v25, v26, v27 and v28 apply on top of v22"
         );
         let n: i64 = conn
@@ -8890,12 +9008,12 @@ mod tests {
             "unexpected error: {msg}"
         );
         // Clean abort: no record for v23, no partial objects, v1-v22 and v24-v28 untouched.
-        // (The failed v23 is NOT recorded: applied stays [1..22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41].)
+        // (The failed v23 is NOT recorded: applied stays [1..22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42].)
         assert_eq!(
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         assert!(!table_exists(&conn, "broken").unwrap());
@@ -8923,7 +9041,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
     }
@@ -8960,7 +9078,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
         // (c) Fix the SQL and re-run the FULL list: resumes from the probe version.
@@ -9022,6 +9140,7 @@ mod tests {
                 39,
                 40,
                 41,
+                42,
                 probe_version
             ]
         );
@@ -9121,7 +9240,7 @@ mod tests {
             applied_versions(&conn).unwrap(),
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24,
-                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ]
         );
     }

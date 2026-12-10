@@ -98,7 +98,19 @@ const NAV_SECTIONS: NavSection[] = [
   },
   {
     title: "Inventory",
-    items: [{ path: "/app/inventory", label: "Inventory", icon: "database", permission: "itsm.cmdb:read" }],
+    items: [
+      { path: "/app/inventory", label: "Inventory", icon: "database", permission: "itsm.cmdb:read" },
+      { path: "/app/sot/sites", label: "SoT Sites", icon: "database", permission: "sot:read" },
+      { path: "/app/sot/devices", label: "SoT Devices", icon: "server", permission: "sot:read" },
+      { path: "/app/sot/interfaces", label: "SoT Interfaces", icon: "list", permission: "sot:read" },
+      { path: "/app/sot/ipam", label: "SoT IPAM", icon: "layers", permission: "sot:read" },
+      { path: "/app/sot/vlans", label: "SoT VLANs", icon: "layers", permission: "sot:read" },
+      { path: "/app/sot/vrfs", label: "SoT VRFs", icon: "layers", permission: "sot:read" },
+      { path: "/app/sot/custom-fields", label: "SoT Custom Fields", icon: "edit", permission: "sot:read" },
+      { path: "/app/sot/tags", label: "SoT Tags", icon: "flag", permission: "sot:read" },
+      { path: "/app/sot/snapshots", label: "SoT Snapshots", icon: "clock", permission: "sot:read" },
+      { path: "/app/sot/conflicts", label: "SoT Conflicts", icon: "alert", permission: "sot:read" },
+    ],
   },
   {
     title: "ITSM",

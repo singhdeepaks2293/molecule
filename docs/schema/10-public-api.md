@@ -24,8 +24,8 @@ pre-v37 backup starts with zero tokens — no resurrection.
 ## Grantable scopes (§6.3, deny-by-default)
 
 Rust const `TOKEN_GRANTABLE_PERMISSIONS` in `rust/src/tokens.rs` —
-exactly **21** scopes, read/run plus `git:write` as the sole write
-exception:
+exactly **23** scopes, read/run plus `git:write`/`sot:write` as the
+write exceptions (`sot:admin` never grantable, #83 T1):
 
 `aaa.intent:read`, `device:backup:read`, `itsm.incident:read`,
 `itsm.change:read`, `itsm.problem:read`, `itsm.request:read`,
@@ -33,6 +33,7 @@ exception:
 `itsm.knowledge:read`, `itsm.approval:read`, `events:read`,
 `workflow:read`, `relay:read`, `checks:read`, `qapp:read`,
 `qapp:run`, `assurance:read`, `assurance:run`, `git:read`,
+`sot:read`, `sot:write`,
 `git:write`.
 
 Anything unlisted is denied at mint (422 naming the scope) and
@@ -133,7 +134,7 @@ reuse 422, in-flight 409); sweep prunes expired.
 ## T4 read resources
 
 Curated GET-only routes (scope in OpenAPI `x-required-scope`, all
-from the 21-scope allowlist; missing scope 403, NEVER routes 404):
+from the 23-scope allowlist; missing scope 403, NEVER routes 404):
 `git/repos[/{id}[/refs]]` (git:read, repo allowlist honoured,
 404-oracle), `devices[/{id}]` + `itsm/cmdb/cis[/{id}]`
 (itsm.cmdb:read), `scripts[/{id}[/runs]]` (qapp:read),
@@ -173,7 +174,7 @@ body/secret/hash. Run bucket rate limit applies.
 
 Not in v1: workflow start/signal/cancel (no `workflow:run` scope
 is grantable), ITSM writes, definition publish, git repo
-create/delete via token. `git:write` remains the sole write scope;
+create/delete via token. `git:write`/`sot:write` are the write scopes (SoT CRUD in 11-sot.md);
 run scopes start published work only. Examples:
 
 ```bash

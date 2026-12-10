@@ -720,6 +720,8 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         _ if event_type.starts_with("molecule.assurance.") => QAPP,
         // Git #78: ids/slug/refs/shas/actor only, never contents.
         _ if event_type.starts_with("git.") => GIT,
+        // SoT #83 T1: ids/kind/field/source/hash only, never values.
+        _ if event_type.starts_with("sot.") => SOT,
         _ if event_type.starts_with("itsm.integration.")
             || event_type.starts_with("itsm.sync.")
             || event_type.starts_with("itsm.webhook.") =>
@@ -742,6 +744,10 @@ const GIT: &[&str] = &[
     "quarantined", "result", "state",
     // S4 (#78): diverged head, restore journals, purge size.
     "headSha", "backupJournalId", "restoreJournalId", "sizeBytes",
+];
+
+const SOT: &[&str] = &[
+    "entityKind", "field", "source", "sourceSystem", "tagId", "hash",
 ];
 
 const INTEGRATION: &[&str] = &[

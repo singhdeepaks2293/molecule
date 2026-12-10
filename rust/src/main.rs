@@ -34,6 +34,7 @@ mod relay;
 mod search;
 mod tokens;
 mod secret_scan;
+mod sot;
 mod update;
 mod vault;
 mod workflow;

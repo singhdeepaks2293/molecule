@@ -761,6 +761,55 @@ export interface RendererApi {
   listGitQuarantine(req?: any): Promise<ApiResult<any>>;
   purgeGitQuarantine(req?: any): Promise<ApiResult<any>>;
   // #34 API tokens T1
+  // #83 T1 SoT core (docs/schema/11-sot.md)
+  sotSiteList(req?: any): Promise<ApiResult<any>>;
+  sotSiteGet(req?: any): Promise<ApiResult<any>>;
+  sotSiteCreate(req?: any): Promise<ApiResult<any>>;
+  sotSiteUpdate(req?: any): Promise<ApiResult<any>>;
+  sotSiteDelete(req?: any): Promise<ApiResult<any>>;
+  sotDeviceList(req?: any): Promise<ApiResult<any>>;
+  sotDeviceGet(req?: any): Promise<ApiResult<any>>;
+  sotDeviceCreate(req?: any): Promise<ApiResult<any>>;
+  sotDeviceUpdate(req?: any): Promise<ApiResult<any>>;
+  sotDeviceDelete(req?: any): Promise<ApiResult<any>>;
+  sotInterfaceList(req?: any): Promise<ApiResult<any>>;
+  sotInterfaceGet(req?: any): Promise<ApiResult<any>>;
+  sotInterfaceCreate(req?: any): Promise<ApiResult<any>>;
+  sotInterfaceUpdate(req?: any): Promise<ApiResult<any>>;
+  sotInterfaceDelete(req?: any): Promise<ApiResult<any>>;
+  sotPrefixList(req?: any): Promise<ApiResult<any>>;
+  sotPrefixGet(req?: any): Promise<ApiResult<any>>;
+  sotPrefixCreate(req?: any): Promise<ApiResult<any>>;
+  sotPrefixUpdate(req?: any): Promise<ApiResult<any>>;
+  sotPrefixDelete(req?: any): Promise<ApiResult<any>>;
+  sotIpList(req?: any): Promise<ApiResult<any>>;
+  sotIpGet(req?: any): Promise<ApiResult<any>>;
+  sotIpCreate(req?: any): Promise<ApiResult<any>>;
+  sotIpUpdate(req?: any): Promise<ApiResult<any>>;
+  sotIpDelete(req?: any): Promise<ApiResult<any>>;
+  sotVlanList(req?: any): Promise<ApiResult<any>>;
+  sotVlanGet(req?: any): Promise<ApiResult<any>>;
+  sotVlanCreate(req?: any): Promise<ApiResult<any>>;
+  sotVlanUpdate(req?: any): Promise<ApiResult<any>>;
+  sotVlanDelete(req?: any): Promise<ApiResult<any>>;
+  sotVrfList(req?: any): Promise<ApiResult<any>>;
+  sotVrfGet(req?: any): Promise<ApiResult<any>>;
+  sotVrfCreate(req?: any): Promise<ApiResult<any>>;
+  sotVrfUpdate(req?: any): Promise<ApiResult<any>>;
+  sotVrfDelete(req?: any): Promise<ApiResult<any>>;
+  sotCustomFieldList(req?: any): Promise<ApiResult<any>>;
+  sotCustomFieldCreate(req?: any): Promise<ApiResult<any>>;
+  sotCustomFieldDelete(req?: any): Promise<ApiResult<any>>;
+  sotCustomFieldSetValue(req?: any): Promise<ApiResult<any>>;
+  sotTagList(req?: any): Promise<ApiResult<any>>;
+  sotTagCreate(req?: any): Promise<ApiResult<any>>;
+  sotTagAssign(req?: any): Promise<ApiResult<any>>;
+  sotTagUnassign(req?: any): Promise<ApiResult<any>>;
+  sotProvenanceList(req?: any): Promise<ApiResult<any>>;
+  sotObservedList(req?: any): Promise<ApiResult<any>>;
+  sotSnapshotList(req?: any): Promise<ApiResult<any>>;
+  sotSnapshotCreate(req?: any): Promise<ApiResult<any>>;
+  sotExport(req?: any): Promise<ApiResult<any>>;
   createApiToken(req?: any): Promise<ApiResult<any>>;
   listApiTokens(req?: any): Promise<ApiResult<any>>;
   revokeApiToken(req?: any): Promise<ApiResult<any>>;
@@ -3154,6 +3203,54 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     runGitGc: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).runGitGc({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listGitQuarantine: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listGitQuarantine({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     purgeGitQuarantine: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).purgeGitQuarantine({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotSiteList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotSiteList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotSiteGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotSiteGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotSiteCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotSiteCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotSiteUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotSiteUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotSiteDelete: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotSiteDelete({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotDeviceList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotDeviceList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotDeviceGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotDeviceGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotDeviceCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotDeviceCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotDeviceUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotDeviceUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotDeviceDelete: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotDeviceDelete({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotInterfaceList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotInterfaceList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotInterfaceGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotInterfaceGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotInterfaceCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotInterfaceCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotInterfaceUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotInterfaceUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotInterfaceDelete: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotInterfaceDelete({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotPrefixList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotPrefixList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotPrefixGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotPrefixGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotPrefixCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotPrefixCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotPrefixUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotPrefixUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotPrefixDelete: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotPrefixDelete({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotIpList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotIpList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotIpGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotIpGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotIpCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotIpCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotIpUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotIpUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotIpDelete: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotIpDelete({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotVlanList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotVlanList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotVlanGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotVlanGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotVlanCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotVlanCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotVlanUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotVlanUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotVlanDelete: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotVlanDelete({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotVrfList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotVrfList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotVrfGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotVrfGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotVrfCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotVrfCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotVrfUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotVrfUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotVrfDelete: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotVrfDelete({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotCustomFieldList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotCustomFieldList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotCustomFieldCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotCustomFieldCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotCustomFieldDelete: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotCustomFieldDelete({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotCustomFieldSetValue: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotCustomFieldSetValue({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotTagList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotTagList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotTagCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotTagCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotTagAssign: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotTagAssign({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotTagUnassign: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotTagUnassign({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotProvenanceList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotProvenanceList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotObservedList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotObservedList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotSnapshotList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotSnapshotList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotSnapshotCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotSnapshotCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    sotExport: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).sotExport({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     createApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).createApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listApiTokens: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listApiTokens({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     revokeApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).revokeApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
