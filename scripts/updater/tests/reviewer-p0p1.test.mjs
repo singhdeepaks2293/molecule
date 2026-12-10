@@ -167,6 +167,44 @@ test('ownContainer ignores retained previous; stale revision label does not skip
   assert.equal(readSelfSwapState(s.dir).phase, 'failed');
 });
 
+test('replacement restores compose labels; ownContainer fallback finds unlabeled canonical', async () => {
+  // Live 7e2f5be: canonical running without compose.service, only
+  // the retained previous carried it -> label lookup refused.
+  const old = inspect('old1', 'molecule-molecule-updater-1', 'sha256:old');
+  delete old.Config.Labels['com.docker.compose.project'];
+  delete old.Config.Labels['com.docker.compose.service'];
+  const spec = replacementSpec(old, { candidateImageId: 'sha256:cand',
+    candidateCommit: CAND, projectName: 'molecule',
+    oldImageLabels: { 'com.docker.compose.project': 'molecule',
+      'com.docker.compose.service': 'molecule-updater' } });
+  assert.equal(spec.Labels['com.docker.compose.project'], 'molecule');
+  assert.equal(spec.Labels['com.docker.compose.service'], 'molecule-updater');
+  assert.equal(spec.Labels['com.docker.compose.container-number'], '1');
+  const cand = inspect('new1', 'molecule-molecule-updater-1', 'sha256:cand', true, CAND);
+  cand.Config.Env = spec.Env; cand.Config.Labels = spec.Labels;
+  assert.equal(configHash(cand), configHash(old),
+    'restored compose labels must not break config hash');
+
+  const s = swapSetup();
+  const canonical = s.docker.containers.get('old1');
+  delete canonical.Config.Labels['com.docker.compose.project'];
+  delete canonical.Config.Labels['com.docker.compose.service'];
+  canonical.Config.Labels['molecule.update.selfswap'] = 'true';
+  canonical.Config.Labels['molecule.role'] = 'updater-sidecar';
+  s.docker.containers.set('prev1',
+    inspect('prev1', 'molecule-molecule-updater-1-previous-9e3987f8', 'sha256:old', false));
+  const journal = new Journal(path.join(s.dir, 'j.jsonl')); journal.load();
+  const starter = new SelfSwapStarter({
+    cfg: { journalDir: s.dir, projectName: 'molecule' }, journal,
+    docker: s.docker, engine: {} });
+  assert.equal((await starter.ownContainer()).Id, 'old1',
+    'exact canonical name + running + selfswap/role label is own container');
+  // Name alone is not proof: strip identity labels -> refuse again.
+  delete canonical.Config.Labels['molecule.update.selfswap'];
+  delete canonical.Config.Labels['molecule.role'];
+  await assert.rejects(starter.ownContainer(), /only a retained previous/);
+});
+
 test('terminalize: unknown state retries, never guesses; moved state re-read', async () => {
   const outcomes = [];
   let calls = 0;

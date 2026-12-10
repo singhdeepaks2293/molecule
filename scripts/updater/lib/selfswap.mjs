@@ -169,6 +169,15 @@ export function configIdentity(inspect, { imageEnv = [], imageLabels = {} } = {}
     env, labels: Object.fromEntries(Object.entries(cfg.Labels || {})
       .filter(([k, v]) => k !== 'molecule.update.selfswap' &&
         k !== 'org.opencontainers.image.revision' &&
+        // Compose discovery labels are identity, not configuration:
+        // replacementSpec (re)asserts them below, so a legacy
+        // canonical container missing them (live 7e2f5be: running
+        // molecule-molecule-updater-1 without compose.service, only
+        // the retained previous carried it) must hash equal to its
+        // replacement or the swap rolls back on config mismatch.
+        k !== 'com.docker.compose.project' &&
+        k !== 'com.docker.compose.service' &&
+        k !== 'com.docker.compose.container-number' &&
         !(k in (imageLabels || {}) && imageLabels[k] === v))),
     entrypoint: cfg.Entrypoint || null,
     cmd: cfg.Cmd || null, user: cfg.User || '',
@@ -187,7 +196,7 @@ export const configHash = (inspect, opts) => sha256hex(canonicalJSON(configIdent
 // config, candidate image, identity env for the health gate, network
 // aliases preserved (molecule-updater DNS on the internal network).
 export function replacementSpec(oldInspect, { candidateImageId, candidateCommit,
-    oldImageEnv = [], oldImageLabels = {} }) {
+    oldImageEnv = [], oldImageLabels = {}, projectName = null }) {
   const cfg = oldInspect.Config || {}; const host = oldInspect.HostConfig || {};
   // Drop env/labels inherited from the OLD image (#80 round 2 P2):
   // copying them into the spec would pin stale base values
@@ -200,6 +209,27 @@ export function replacementSpec(oldInspect, { candidateImageId, candidateCommit,
     !/^(MOLECULE_UPDATER_(IMAGE_ID|COMMIT)|MOLECULE_COMMIT)=/.test(e));
   const labels = Object.fromEntries(Object.entries(cfg.Labels || {})
     .filter(([k, v]) => !(k in (oldImageLabels || {}) && oldImageLabels[k] === v)));
+  // Compose discovery labels must survive (and be restored if a
+  // previous replacement dropped them): ownContainer() finds the
+  // canonical updater by project+service, so a replacement without
+  // them is invisible to the NEXT swap while the retained previous
+  // still matches — live failure at 7e2f5be ("only a retained
+  // previous updater container exists"). Never subject to the
+  // image-label subtraction above; project derives from the caller,
+  // the old label, or the canonical container name.
+  const oldName = containerName(oldInspect);
+  const nameMatch = oldName.match(/^(.*)-molecule-updater-(\d+)$/);
+  const composeProject = projectName ||
+    labels['com.docker.compose.project'] ||
+    cfg.Labels?.['com.docker.compose.project'] ||
+    nameMatch?.[1] || null;
+  if (composeProject) labels['com.docker.compose.project'] = composeProject;
+  labels['com.docker.compose.service'] = 'molecule-updater';
+  const containerNumber = labels['com.docker.compose.container-number'] ||
+    cfg.Labels?.['com.docker.compose.container-number'] || nameMatch?.[2] || null;
+  if (containerNumber) {
+    labels['com.docker.compose.container-number'] = String(containerNumber);
+  }
   env.push(`MOLECULE_UPDATER_IMAGE_ID=${candidateImageId}`);
   env.push(`MOLECULE_UPDATER_COMMIT=${candidateCommit}`);
   env.push(`MOLECULE_COMMIT=${candidateCommit}`);
@@ -908,8 +938,7 @@ export class SelfSwapStarter {
   async ownContainer() {
     const list = await this.docker.listContainers({ all: true, filters: {
       label: [`com.docker.compose.project=${this.cfg.projectName}`,
-              'com.docker.compose.service=molecule-updater'] } });
-    if (!list?.length) throw new Error('updater container not found by compose labels; refusing self-swap');
+              'com.docker.compose.service=molecule-updater'] } }) || [];
     // A retained previous container (retag :previous failed, kept
     // as rollback artifact) still carries the compose labels, so
     // label lookup alone finds two (#80 P1: every later swap /
@@ -932,6 +961,28 @@ export class SelfSwapStarter {
     if (runningCanonical.length === 1) {
       return this.docker.inspectContainer(runningCanonical[0].Id);
     }
+    // Fallback for a canonical replacement that lost its compose
+    // labels (live 7e2f5be): label lookup then finds only the
+    // retained previous and every later swap refuses, although the
+    // real updater is running under the exact canonical name.
+    // Accept ONLY that exact name, running, carrying a selfswap or
+    // updater-sidecar role label, verified by inspect — never a
+    // name-only or label-only guess, never the helper.
+    const canonicalName = `${this.cfg.projectName || 'molecule'}-molecule-updater-1`;
+    const all = await this.docker.listContainers({ all: true }).catch(() => []);
+    const exact = (all || []).filter((c) => nameOf(c) === canonicalName &&
+      (c.State === 'running' || c.State?.Running));
+    if (exact.length === 1) {
+      const found = await this.docker.inspectContainer(exact[0].Id).catch(() => null);
+      const labels = found?.Config?.Labels || {};
+      if (found && containerName(found) === canonicalName && found.State?.Running &&
+          labels['molecule.update.selfswap-helper'] !== 'true' &&
+          (labels['molecule.update.selfswap'] === 'true' ||
+           labels['molecule.role'] === 'updater-sidecar')) {
+        return found;
+      }
+    }
+    if (!list.length) throw new Error('updater container not found by compose labels; refusing self-swap');
     const stoppedCanonical = list.filter((c) => !isPrevious(c));
     if (stoppedCanonical.length > 1) {
       throw new Error('multiple stopped updater containers; refusing self-swap');
@@ -957,6 +1008,7 @@ export class SelfSwapStarter {
     const oldRevision = old.Config?.Labels?.['org.opencontainers.image.revision'] || null;
     const base = {
       operationId, candidateCommit, approver, phase: 'pull',
+      projectName: cfg.projectName || null,
       containerName: containerName(old),
       previousName: `${containerName(old)}-previous-${operationId.slice(0, 8)}`,
       oldContainerId: old.Id, oldImageId: old.Image, oldCommit: oldRevision,
