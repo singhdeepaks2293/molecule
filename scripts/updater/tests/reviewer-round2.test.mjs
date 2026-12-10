@@ -37,7 +37,9 @@ test('helper restart unless-stopped + terminal disarm/exit 0 (no loop)', async (
   // Adopted old helper (RestartPolicy=no) is armed before restart;
   // terminal exit disarms to 'no'.
   const updates = [];
-  const docker = { updateRestartPolicy: async (id, policy) => updates.push([id, policy]) };
+  let policy = { Name: 'no' };
+  const docker = { updateRestartPolicy: async (id, p) => { updates.push([id, p]); policy = p; },
+    inspectContainer: async (id) => ({ Id: id, HostConfig: { RestartPolicy: policy } }) };
   assert.equal((await armHelperRestartPolicy(docker, 'helper1')).armed, true);
   assert.equal((await disarmHelperRestartPolicy(docker, 'helper1')).disarmed, true);
   assert.deepEqual(updates, [['helper1', { Name: 'unless-stopped' }],

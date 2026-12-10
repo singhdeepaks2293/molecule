@@ -23,14 +23,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { DockerClient } from './lib/docker.mjs';
 import {
-  SelfSwapMachine, SELFSWAP_TERMINAL_PHASES,
+  SelfSwapMachine, SELFSWAP_TERMINAL_PHASES, readSelfSwapState,
   disarmHelperRestartPolicy, HELPER_MAX_EXCEPTION_ATTEMPTS,
+  recordHelperExceptionAttempt, resetHelperAttempts,
 } from './lib/selfswap.mjs';
 
 const journalDir = process.env.MOLECULE_UPDATER_JOURNAL_DIR || '/journal';
 const docker = new DockerClient({ socketPath: '/var/run/docker.sock' });
 const machine = new SelfSwapMachine({ docker, journalDir });
-const attemptsFile = path.join(journalDir, 'selfswap-helper-attempts.json');
 
 async function disarm() {
   // Hostname defaults to the container ID (short form accepted by
@@ -52,21 +52,26 @@ machine.run()
     const terminal = SELFSWAP_TERMINAL_PHASES.includes(state.phase);
     console.log(JSON.stringify({ msg: 'selfswap helper done', phase: state.phase, terminal, error: state.error || null }));
     if (terminal) {
-      fs.rmSync(attemptsFile, { force: true });
+      // Keyed reset (#80 round 3): clear this operation's counter
+      // (and legacy unkeyed); never another operation's.
+      try {
+        const prev = JSON.parse(fs.readFileSync(
+          path.join(journalDir, 'selfswap-helper-attempts.json'), 'utf8'));
+        if (!prev.operationId || prev.operationId === state.operationId) {
+          resetHelperAttempts(journalDir);
+        }
+      } catch { resetHelperAttempts(journalDir); }
       await disarm();
       process.exit(0);
     }
     process.exit(1);
   })
   .catch(async (e) => {
-    let attempts = 1;
-    try {
-      const prev = JSON.parse(fs.readFileSync(attemptsFile, 'utf8'));
-      attempts = (Number(prev.attempts) || 0) + 1;
-    } catch { /* first failure */ }
-    try {
-      fs.writeFileSync(attemptsFile, JSON.stringify({ attempts, error: e.message }) + '\n');
-    } catch { /* journal dir unwritable: restart policy still bounds via operator */ }
+    // Keyed by operation (#80 round 3): a previous operation's
+    // exhausted counter must not disarm this helper on its first
+    // exception; same-operation restarts keep counting.
+    const operationId = readSelfSwapState(journalDir)?.operationId || null;
+    const attempts = recordHelperExceptionAttempt(journalDir, operationId, e.message);
     console.error(JSON.stringify({ msg: 'selfswap helper failed', attempts, error: e.message }));
     if (attempts >= HELPER_MAX_EXCEPTION_ATTEMPTS) {
       console.error(JSON.stringify({ msg: 'selfswap helper exception attempts exhausted; disarming', attempts }));

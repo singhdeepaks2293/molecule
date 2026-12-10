@@ -39,6 +39,41 @@ export const SELFSWAP_TERMINAL_PHASES = ['complete', 'rolled-back', 'failed', 'o
 // 5) so a crash loop terminates instead of spinning.
 export const HELPER_RESTART_POLICY = { Name: 'unless-stopped' };
 export const HELPER_MAX_EXCEPTION_ATTEMPTS = 5;
+export const HELPER_ATTEMPTS_FILE = 'selfswap-helper-attempts.json';
+export const helperAttemptsPath = (journalDir) => path.join(journalDir, HELPER_ATTEMPTS_FILE);
+// Exception-attempt counter keyed by operation (#80 round 3, Qwen):
+// an unkeyed counter survived an exhausted helper (disarm+exit 0 is
+// not terminal-phase cleanup) and the NEXT operation's first
+// exception read attempts>=max and disarmed immediately. A counter
+// for a different (or legacy unkeyed) operation never counts here.
+export function recordHelperExceptionAttempt(journalDir, operationId, error) {
+  let attempts = 1;
+  try {
+    const prev = JSON.parse(fs.readFileSync(helperAttemptsPath(journalDir), 'utf8'));
+    if (prev.operationId && prev.operationId === operationId) {
+      attempts = (Number(prev.attempts) || 0) + 1;
+    }
+  } catch { /* first failure for this operation */ }
+  try {
+    fs.mkdirSync(journalDir, { recursive: true });
+    fs.writeFileSync(helperAttemptsPath(journalDir),
+      JSON.stringify({ operationId: operationId || null, attempts, error }) + '\n');
+  } catch { /* journal unwritable: restart policy still bounds via operator */ }
+  return attempts;
+}
+// Reset on spawn of a NEW operation's helper (starter path) and on
+// terminal exit; a same-operation relaunch must NOT reset, or the
+// crash-loop bound is defeated. Stale/legacy files are cleared.
+export function resetHelperAttempts(journalDir, operationId = null) {
+  try {
+    if (operationId) {
+      const prev = JSON.parse(fs.readFileSync(helperAttemptsPath(journalDir), 'utf8'));
+      if (prev.operationId === operationId) return false;
+    }
+  } catch { /* absent/unreadable: clear below */ }
+  fs.rmSync(helperAttemptsPath(journalDir), { force: true });
+  return true;
+}
 export const CHECKSUM_KEYS = ['DOCKER_CLI_SHA256', 'COMPOSE_CLI_SHA256'];
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const COMMIT_RE = /^[0-9a-f]{40}$/;
@@ -117,7 +152,15 @@ export function configIdentity(inspect, { imageEnv = [], imageLabels = {} } = {}
   // candidate on config-hash mismatch. Only exact entries the
   // container's own image declares are subtracted; operator/compose
   // env (not in the image, or overridden to a different value)
-  // still hashes exactly.
+  // still hashes exactly. Known limitation (#80 round 3, Qwen):
+  // Docker inspect merges image+operator env, so an operator entry
+  // explicitly set EQUAL to the image default is indistinguishable
+  // from inheritance and is subtracted/dropped the same way — the
+  // candidate image's (possibly changed) default then wins. There
+  // is no inspect field recording env provenance, so preserving
+  // that case is not feasible from container reality alone;
+  // operators who must pin a value across swaps should set it to a
+  // non-default value or re-assert it in compose after promotion.
   const inheritedEnv = new Set(imageEnv || []);
   const env = (cfg.Env || []).filter((e) =>
     !inheritedEnv.has(e) &&
@@ -217,17 +260,43 @@ export function helperSpec({ candidateImageId, operationId, journalVolume, proje
   };
 }
 
-// Arm the bounded on-failure policy on an adopted helper created
-// under the old RestartPolicy=no before (re)starting it, so a
-// later kill/daemon restart resumes it instead of stranding the
-// swap (#80 round 2). Best-effort when the client cannot update:
-// the relaunch path remains the backstop.
+// Arm unless-stopped on the helper before starting/accepting it —
+// adopted (possibly created under RestartPolicy=no) and newly
+// created alike (#80 round 3, ChatGPT P1). FAIL-CLOSED: update
+// alone proves nothing (a daemon may accept then not apply, and
+// the old best-effort catch silently started helpers a host/daemon
+// restart would strand mid-swap with no sidecar alive). The policy
+// is verified by inspect of the exact helper ID; any unavailable
+// update/inspect or a policy other than unless-stopped throws and
+// callers must not start/accept the helper, settling the swap in
+// operator-recovery instead.
 export async function armHelperRestartPolicy(docker, helperId) {
-  if (!helperId || typeof docker?.updateRestartPolicy !== 'function') {
-    return { armed: false, reason: 'updateRestartPolicy unavailable' };
+  const fail = (reason) => {
+    const e = new Error(`helper restart policy not armed: ${reason}; refusing to start/accept helper ${helperId || '(unknown)'}`);
+    e.code = 'HELPER_RESTART_POLICY_UNARMED'; e.operatorRecovery = true;
+    return e;
+  };
+  if (!helperId) throw fail('helper id unknown');
+  if (typeof docker?.updateRestartPolicy !== 'function') {
+    throw fail('updateRestartPolicy unavailable');
   }
-  await docker.updateRestartPolicy(helperId, { ...HELPER_RESTART_POLICY });
-  return { armed: true };
+  if (typeof docker?.inspectContainer !== 'function') {
+    throw fail('inspectContainer unavailable; cannot verify policy');
+  }
+  try {
+    await docker.updateRestartPolicy(helperId, { ...HELPER_RESTART_POLICY });
+  } catch (e) { throw fail(`update failed: ${e.message}`); }
+  let inspect;
+  try { inspect = await docker.inspectContainer(helperId); }
+  catch (e) { throw fail(`inspect after update failed: ${e.message}`); }
+  if (!inspect || (inspect.Id && inspect.Id !== helperId)) {
+    throw fail(`inspect returned ${inspect?.Id || 'nothing'} != helper ${helperId}`);
+  }
+  const policy = inspect.HostConfig?.RestartPolicy?.Name || null;
+  if (policy !== HELPER_RESTART_POLICY.Name) {
+    throw fail(`inspect shows RestartPolicy=${policy || '(none)'} != ${HELPER_RESTART_POLICY.Name}`);
+  }
+  return { armed: true, policy };
 }
 
 // Disarm before terminal exit: unless-stopped would otherwise
@@ -810,8 +879,13 @@ export class SelfSwapStarter {
     return this.startInner(base)
       .catch(async (e) => {
         const st = this.state() || base;
-        st.phase = 'failed'; st.error = e.message;
-        st.logTail = [...(st.logTail || []), scrubLogLine(`— failed: ${e.message}`)].slice(-200);
+        // Fail-closed helper arming (#80 round 3) settles in
+        // operator-recovery, not plain failed: a helper exists but
+        // was never accepted/started under a proven restart policy.
+        st.phase = e.operatorRecovery ? 'operator-recovery' : 'failed';
+        st.needsOperator = !!e.operatorRecovery;
+        st.error = e.message;
+        st.logTail = [...(st.logTail || []), scrubLogLine(`— ${st.phase}: ${e.message}`)].slice(-200);
         writeSelfSwapState(this.cfg.journalDir, st);
         this.journal.observation('selfswap-failed', { operationId, error: e.message });
         await terminalizeSelfSwapFailure({ engine: this.engine, journal: this.journal, state: st })
@@ -982,7 +1056,21 @@ export class SelfSwapStarter {
     base.helperContainerId = created.Id;
     save('helper-started', `helper ${base.helperContainerId} `
       + `${created.adopted ? 'adopted after create timeout/conflict' : created.retried ? 'created on retry' : 'created'}; starting`);
-    await armHelperRestartPolicy(this.docker, base.helperContainerId).catch(() => {});
+    // New operation: clear any stale attempt counter before the
+    // helper can record its first exception (#80 round 3).
+    resetHelperAttempts(cfg.journalDir, operationId);
+    // Fail-closed arming before start/accept, adopted or new: on
+    // failure the helper is NOT started (a running adopted helper
+    // is not stopped — it may be mid-mutation — but the swap is
+    // not accepted) and launchInner settles operator-recovery.
+    try {
+      await armHelperRestartPolicy(this.docker, base.helperContainerId);
+    } catch (e) {
+      this.journal.observation('selfswap-helper-arm-failed', {
+        operationId, helperContainerId: base.helperContainerId,
+        adopted: !!created.adopted, running: !!created.running, error: e.message });
+      throw e;
+    }
     if (!created.running) await this.docker.startContainer(base.helperContainerId);
     return { accepted: true, selfswap: base };
   }

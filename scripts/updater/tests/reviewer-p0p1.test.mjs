@@ -67,6 +67,8 @@ class FakeDocker {
   async tagImage(id, repo, tag) { this.tags.set(`${repo}:${tag}`, id); }
   async stopContainer(id) { this.containers.get(id).State.Running = false; }
   async startContainer(id) { this.containers.get(id).State.Running = true; }
+  async updateRestartPolicy(id, policy) {
+    this.containers.get(id).HostConfig.RestartPolicy = { ...policy }; }
   async renameContainer(id, name) { this.containers.get(id).Name = `/${name}`; }
   async removeContainer(id) { this.deleted.push(id); this.containers.delete(id); }
   async createContainer(name, spec) {

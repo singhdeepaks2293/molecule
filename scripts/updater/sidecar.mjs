@@ -129,25 +129,69 @@ export async function resolveOwnIdentity(sc) {
 // list call merely stalled, and let relaunch race a helper it
 // could not see. Callers must treat unknown fail-closed: no
 // health-gate exemption, no relaunch, operator-visible.
-export async function selfSwapHelperState(sc, state) {
+export async function selfSwapHelperState(sc, state,
+    { attempts = 1, retryMs = 1000, sleepFn = null } = {}) {
   if (!state?.operationId) return 'not-running';
   if (!sc.docker?.listContainers) return 'unknown';
-  try {
-    const list = await sc.docker.listContainers({ all: true });
-    if (!Array.isArray(list)) return 'unknown';
-    const helperName = `molecule-updater-selfswap-${state.operationId.slice(0, 8)}`;
-    const helpers = list.filter((c) =>
-      (c.Names || []).some((n) => n.replace(/^\//, '') === helperName) ||
-      (c.Name || '').replace(/^\//, '') === helperName ||
-      (c.Labels?.['molecule.update.selfswap-helper'] === 'true' &&
-       c.Labels?.['molecule.update.selfswap-operation'] === state.operationId));
-    if (helpers.some((h) => h.State === 'running' || h.State?.Running)) return 'running';
-    return 'not-running';
-  } catch { return 'unknown'; }
+  // Bounded retry of the unknown outcome only (#80 round 3, Qwen):
+  // at startup the daemon may still be settling and one stalled
+  // list flagged a candidate booting under a live helper
+  // needsOperator, failing its own health gate. A proven
+  // running/not-running answer returns immediately; unknown is
+  // retried a bounded number of times, then stays unknown
+  // (fail-closed — never guessed).
+  const sleep = sleepFn || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  for (let attempt = 1; attempt <= Math.max(1, attempts); attempt++) {
+    try {
+      const list = await sc.docker.listContainers({ all: true });
+      if (Array.isArray(list)) {
+        const helperName = `molecule-updater-selfswap-${state.operationId.slice(0, 8)}`;
+        const helpers = list.filter((c) =>
+          (c.Names || []).some((n) => n.replace(/^\//, '') === helperName) ||
+          (c.Name || '').replace(/^\//, '') === helperName ||
+          (c.Labels?.['molecule.update.selfswap-helper'] === 'true' &&
+           c.Labels?.['molecule.update.selfswap-operation'] === state.operationId));
+        return helpers.some((h) => h.State === 'running' || h.State?.Running)
+          ? 'running' : 'not-running';
+      }
+    } catch { /* unknown: retry below */ }
+    if (attempt < attempts && retryMs) await sleep(retryMs);
+  }
+  return 'unknown';
 }
 
-export async function selfSwapHelperRunning(sc, state) {
-  return (await selfSwapHelperState(sc, state)) === 'running';
+// Periodic re-evaluation of the startup helper exemption (#80
+// round 3, Qwen): if startup flagged needsOperator ONLY because
+// the helper probe was unknown, and a later tick proves the
+// helper running under the same active swap, the exemption the
+// candidate was owed at boot is restored — otherwise /status
+// keeps failing the helper health gate until rollback. Narrow:
+// origin selfswap + unknown-helper cause + active bound state +
+// helper proven running. Anything else is untouched (relaunch /
+// auto-clear own the not-running paths).
+export async function reevaluateSelfSwapHelperExemption(sc, { via = 'periodic' } = {}) {
+  const no = (reason) => ({ cleared: false, reason });
+  try {
+    if (!sc.cfg?.journalDir || sc.journalError) return no('journal unavailable');
+    const unknownCause = (t) => t?.needsOperator && t.needsOperatorOrigin === 'selfswap' &&
+      /helper state unknown/.test(t.needsOperatorCause || '');
+    if (!unknownCause(sc) && !unknownCause(sc.orchestrator)) {
+      return no('no unknown-helper needsOperator');
+    }
+    if (sc.helperError) return no('helper error present');
+    const state = selfswapStatus(sc.cfg.journalDir);
+    if (!state?.operationId || !state.active) return no('no active self-swap');
+    const helperState = await selfSwapHelperState(sc, state, { attempts: 3, retryMs: 500 });
+    if (helperState !== 'running') return no(`helper ${helperState}`);
+    for (const t of [sc, sc.orchestrator]) {
+      if (unknownCause(t)) {
+        t.needsOperator = false; t.needsOperatorCause = null; t.needsOperatorOrigin = null;
+      }
+    }
+    sc.journal.observation('selfswap-helper-exemption-restored', {
+      operationId: state.operationId, phase: state.phase, via });
+    return { cleared: true, operationId: state.operationId, phase: state.phase, via };
+  } catch (e) { return no(e.message); }
 }
 
 // Clearing the state-file flag must also clear the in-memory
@@ -435,7 +479,28 @@ export async function relaunchInterruptedSelfSwap(sc, { via = 'startup' } = {}) 
         journalVolume, projectDirectory: sc.cfg.projectDirectory,
         socketGid: (state.oldInspect?.HostConfig?.GroupAdd || [])[0] || null,
         internalNetwork }) });
-    await armHelperRestartPolicy(sc.docker, created.Id).catch(() => {});
+    // Fail-closed arming before start/accept, adopted or new
+    // (#80 round 3): unproven unless-stopped => helper not
+    // started, swap settles operator-recovery (terminal, so the
+    // periodic tick does not retry-loop it), operator clears via
+    // the proof-bound path after fixing Docker reality.
+    try {
+      await armHelperRestartPolicy(sc.docker, created.Id);
+    } catch (e) {
+      const fresh = readSelfSwapState(sc.cfg.journalDir) || state;
+      fresh.phase = 'operator-recovery';
+      fresh.needsOperator = true;
+      fresh.error = e.message;
+      fresh.helperContainerId = created.Id;
+      fresh.logTail = [...(fresh.logTail || []),
+        `— operator-recovery: ${e.message}`].slice(-200);
+      writeSelfSwapState(sc.cfg.journalDir, fresh);
+      sc.journal.observation('selfswap-helper-arm-failed', {
+        operationId: state.operationId, helperContainerId: created.Id,
+        adopted: !!created.adopted, running: !!created.running, via, error: e.message });
+      return { relaunched: false, operatorRecovery: true, reason: e.message,
+        operationId: state.operationId, helperContainerId: created.Id };
+    }
     if (!created.running) await sc.docker.startContainer(created.Id);
     const fresh = readSelfSwapState(sc.cfg.journalDir) || state;
     fresh.helperContainerId = created.Id;
@@ -519,6 +584,8 @@ export async function periodicReconcileTick(sc, { via = 'periodic' } = {}) {
   const out = { via };
   try {
     if (sc.journalError) return { ...out, skipped: true, reason: 'journal unavailable' };
+    out.helperExemption = await reevaluateSelfSwapHelperExemption(sc, { via })
+      .catch((e) => ({ cleared: false, reason: e.message }));
     out.relaunch = await relaunchInterruptedSelfSwap(sc, { via }).catch((e) => ({ relaunched: false, reason: e.message }));
     const swapState = reconcileSelfSwapJournal(sc.journal, sc.cfg.journalDir);
     out.terminalize = await terminalizeSelfSwapFailure(
@@ -982,7 +1049,9 @@ export async function reconcileOnStartup(sc) {
         // own /status fail the helper health gate, forcing rollback
         // into the same trap. Helper dead/absent keeps the guard.
         const helperState = swapBound && swapState.active
-          ? await selfSwapHelperState(sc, swapState) : 'not-running';
+          ? await selfSwapHelperState(sc, swapState,
+              { attempts: sc.cfg?.helperProbeAttempts ?? 3,
+                retryMs: sc.cfg?.helperProbeRetryMs ?? 1000 }) : 'not-running';
         const helperRunning = helperState === 'running';
         if (helperRunning) {
           report.steps.push({ step: 'crash-stage-check', ok: true,
