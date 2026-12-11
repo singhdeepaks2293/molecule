@@ -25,6 +25,7 @@ const TABS = [
   { id: "renders", label: "Renders" },
   { id: "drift", label: "Drift" },
   { id: "push", label: "Push" },
+  { id: "automation", label: "Automation" },
 ];
 const SCOPES = ["global", "country", "site", "role", "device"];
 const SELECTOR_FIELDS: { key: string; label: string; hint: string }[] = [
@@ -72,6 +73,7 @@ export function ConfigPage() {
   const canWrite = hasPermission("config:write");
   const canPushWrite = hasPermission("push:write");
   const canPushAdmin = hasPermission("push:admin");
+  const canAutomationWrite = hasPermission("automation:write");
   const [tab, setTab] = useState("varSets");
   const [varSets, setVarSets] = useState<Row[]>([]);
   const [renders, setRenders] = useState<Row[]>([]);
@@ -103,15 +105,28 @@ export function ConfigPage() {
   const [labDevices, setLabDevices] = useState<Row[]>([]);
   const [labForm, setLabForm] = useState({ deviceId: "", platform: "eos", runningConfig: "" });
 
+  // Automation (T6, read-only)
+  const [autoStatus, setAutoStatus] = useState<Row | null>(null);
+  const [autoPlans, setAutoPlans] = useState<Row[]>([]);
+  const [autoRecords, setAutoRecords] = useState<Row[]>([]);
+  const [planForm, setPlanForm] = useState({
+    name: "", driver: "ansible-local", repo: "", commit: "", path: "playbook.yml",
+    eeImage: "", eeDigest: "", deviceIds: "", adapterId: "", jobTemplateId: "",
+    varsSchema: "{}", vars: "{}",
+  });
+
   const load = useCallback(async () => {
     setLoading(true); setError("");
-    const [vs, rn, dr, ps, pr, ld] = await Promise.all([
+    const [vs, rn, dr, ps, pr, ld, as, ap, ar] = await Promise.all([
       call("configVarSetList"),
       call("configRenderList"),
       call("configDriftList"),
       call("pushStatus"),
       call("pushRecordList", { limit: 50 }),
       call("pushLabDeviceList"),
+      call("automationStatus"),
+      call("automationPlanList", { limit: 50 }),
+      call("automationRecordList", { limit: 50 }),
     ]);
     if (!vs.ok || !rn.ok || !dr.ok) {
       setError("Could not load config (config:read required).");
@@ -120,6 +135,9 @@ export function ConfigPage() {
       if (ps.ok) setPushStatus(ps.data);
       if (pr.ok) setPushRecords(items(pr));
       if (ld.ok) setLabDevices(items(ld));
+      if (as.ok) setAutoStatus(as.data);
+      if (ap.ok) setAutoPlans(items(ap));
+      if (ar.ok) setAutoRecords(items(ar));
     }
     setLoading(false);
   }, []);
@@ -596,6 +614,138 @@ export function ConfigPage() {
                       Seed lab device</Button>
                   </div>
                 </>) : <p><small>Read-only: push:write is required to seed lab devices.</small></p>}
+              </Card>
+            </div>
+          ) : null}
+          {tab === "automation" ? (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", gap: 16, alignItems: "start" }}>
+              <div>
+                <Card>
+                  <h2>Automation — lightweight AWX (T6, read-only)</h2>
+                  <p><small>Git-pinned playbooks are scanned against a read-only module
+                    allowlist (shell/command and every mutating module are refused),
+                    inventory is frozen, vars are typed, and an EE image digest is
+                    required. <strong>ansible-local runs lab-simulated</strong> — the EE
+                    sandbox runner is not wired and nothing touches a real device.
+                    <strong> awx-remote</strong> really launches + polls a job template on
+                    the configured AWX adapter; poll ambiguity stays unknown.
+                    Max-fail is forced to 0; artifacts are redacted (var values never shown).</small></p>
+                  <p>EE sandbox wired:{" "}
+                    <Badge tone={autoStatus?.eeSandboxWired ? "ok" : "warning"}>
+                      {autoStatus ? String(autoStatus.eeSandboxWired) : "unknown"}
+                    </Badge>{" "}
+                    ansible binary present:{" "}
+                    <Badge tone="muted">
+                      {autoStatus ? String(autoStatus.ansibleBinaryAvailable) : "unknown"}
+                    </Badge></p>
+                  <p><small>Allowed modules: {(autoStatus?.allowedModules ?? []).join(", ") || "—"}</small></p>
+                </Card>
+                <Card>
+                  <h2>Plans ({autoPlans.length})</h2>
+                  {autoPlans.length === 0
+                    ? <EmptyState title="No automation plans yet"
+                        description="Create a read-only plan from a git-pinned playbook, then run it through a spine changeset (driver ansible-local or awx-remote)." />
+                    : <table className="data-table"><thead><tr>
+                        <th>Name</th><th>Driver</th><th>Playbook</th><th>Modules</th>
+                        <th>EE digest</th><th>Devices</th><th>Plan</th>
+                      </tr></thead>
+                      <tbody>{autoPlans.map((r) => (
+                        <tr key={r.id}>
+                          <td>{r.name}{r.simulated ? <><br /><small>simulated runner</small></> : null}</td>
+                          <td>{r.driver}</td>
+                          <td><code>{r.repo}@{shortHash(r.commit)}</code><br /><small>{r.path}</small></td>
+                          <td>{(r.modules ?? []).join(", ")}</td>
+                          <td><code>{shortHash(String(r.eeDigest ?? "").replace("sha256:", ""))}</code></td>
+                          <td>{(r.inventory ?? []).length}</td>
+                          <td><code>{shortHash(r.planHash)}</code></td>
+                        </tr>))}</tbody></table>}
+                </Card>
+                <Card>
+                  <h2>Automation records ({autoRecords.length})</h2>
+                  {autoRecords.length === 0
+                    ? <EmptyState title="No automation attempts yet"
+                        description="Approve a changeset for a plan on the spine, then run it." />
+                    : <table className="data-table"><thead><tr>
+                        <th>Device</th><th>Driver</th><th>Status</th><th>Changed</th>
+                        <th>AWX job</th><th>Artifact</th><th>When</th>
+                      </tr></thead>
+                      <tbody>{autoRecords.map((r) => (
+                        <tr key={r.id}>
+                          <td><code>{shortHash(r.deviceId)}</code>
+                            {r.simulated ? <><br /><small>simulated</small></> : null}</td>
+                          <td>{r.driver}</td>
+                          <td><Badge tone={tone(r.status)}>{r.status}</Badge>
+                            {r.errorCode ? <><br /><small>{r.errorCode}</small></> : null}</td>
+                          <td>{r.changed}</td>
+                          <td>{show(r.awxJobId)}</td>
+                          <td><code>{shortHash(r.artifactHash)}</code></td>
+                          <td>{show(r.createdAt)}</td>
+                        </tr>))}</tbody></table>}
+                </Card>
+              </div>
+              <Card>
+                <h2>New read-only plan</h2>
+                {canAutomationWrite ? (<>
+                  <TextField id="auto-name" label="Name" required value={planForm.name}
+                    onChange={(e: any) => setPlanForm({ ...planForm, name: e.target.value })} />
+                  <Select id="auto-driver" label="Driver" value={planForm.driver}
+                    onChange={(e: any) => setPlanForm({ ...planForm, driver: e.target.value })}>
+                    <option value="ansible-local">ansible-local (lab-simulated)</option>
+                    <option value="awx-remote">awx-remote (launch + poll)</option>
+                  </Select>
+                  <TextField id="auto-repo" label="Git repo" required value={planForm.repo}
+                    onChange={(e: any) => setPlanForm({ ...planForm, repo: e.target.value })} />
+                  <TextField id="auto-commit" label="Commit (full 40-hex)" required value={planForm.commit}
+                    onChange={(e: any) => setPlanForm({ ...planForm, commit: e.target.value })} />
+                  <TextField id="auto-path" label="Playbook path" required value={planForm.path}
+                    onChange={(e: any) => setPlanForm({ ...planForm, path: e.target.value })} />
+                  <TextField id="auto-ee-image" label="EE image (optional)" value={planForm.eeImage}
+                    onChange={(e: any) => setPlanForm({ ...planForm, eeImage: e.target.value })} />
+                  <TextField id="auto-ee-digest" label="EE digest sha256:<64hex> (required)" required
+                    value={planForm.eeDigest}
+                    onChange={(e: any) => setPlanForm({ ...planForm, eeDigest: e.target.value })} />
+                  <TextField id="auto-devices" label="Frozen inventory device IDs (comma-separated)" required
+                    value={planForm.deviceIds}
+                    onChange={(e: any) => setPlanForm({ ...planForm, deviceIds: e.target.value })} />
+                  {planForm.driver === "awx-remote" ? (<>
+                    <TextField id="auto-adapter" label="AWX adapter ID/slug" required value={planForm.adapterId}
+                      onChange={(e: any) => setPlanForm({ ...planForm, adapterId: e.target.value })} />
+                    <TextField id="auto-jt" label="AWX job template ID" required value={planForm.jobTemplateId}
+                      onChange={(e: any) => setPlanForm({ ...planForm, jobTemplateId: e.target.value })} />
+                  </>) : null}
+                  <Textarea id="auto-schema" label="Vars schema (JSON)" rows={4} value={planForm.varsSchema}
+                    onChange={(e: any) => setPlanForm({ ...planForm, varsSchema: e.target.value })} />
+                  <Textarea id="auto-vars" label="Typed vars (JSON, no secrets)" rows={4} value={planForm.vars}
+                    onChange={(e: any) => setPlanForm({ ...planForm, vars: e.target.value })} />
+                  <div style={{ marginTop: 12 }}>
+                    <Button variant="primary" loading={busy}
+                      disabled={!planForm.name.trim() || !planForm.repo.trim()
+                        || !planForm.commit.trim() || !planForm.eeDigest.trim()
+                        || !planForm.deviceIds.trim()}
+                      onClick={() => {
+                        let varsSchema: any, vars: any;
+                        try {
+                          varsSchema = JSON.parse(planForm.varsSchema || "{}");
+                          vars = JSON.parse(planForm.vars || "{}");
+                        } catch (e: any) { toast.error(`Invalid JSON: ${e.message}`); return; }
+                        const req: Row = {
+                          name: planForm.name.trim(), driver: planForm.driver,
+                          repo: planForm.repo.trim(), commit: planForm.commit.trim(),
+                          path: planForm.path.trim(), eeDigest: planForm.eeDigest.trim(),
+                          deviceIds: commaList(planForm.deviceIds), varsSchema, vars,
+                        };
+                        if (planForm.eeImage.trim()) req.eeImage = planForm.eeImage.trim();
+                        if (planForm.driver === "awx-remote") {
+                          req.adapterId = planForm.adapterId.trim();
+                          req.jobTemplateId = Number(planForm.jobTemplateId);
+                        }
+                        void act("automationPlanCreate", req, "Automation plan created (read-only)");
+                      }}>
+                      Create plan</Button>
+                  </div>
+                  <p><small>Run a plan via Changesets: driver = plan driver, target payload
+                    {"{ planId, planHash }"} per frozen device, max-fail 0.</small></p>
+                </>) : <p><small>Read-only: automation:write is required to create plans.</small></p>}
               </Card>
             </div>
           ) : null}

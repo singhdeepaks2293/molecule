@@ -71,6 +71,7 @@ pub const TOKEN_GRANTABLE_PERMISSIONS: &[&str] = &[
     // are session-only writes; config:write/admin never grantable).
     "config:read",
     "push:read",
+    "automation:read",
 ];
 
 pub const DEFAULT_EXPIRY_DAYS: i64 = 90;
@@ -1218,7 +1219,7 @@ mod tests {
 
     #[test]
     fn allowlist_is_exactly_28_and_excludes_dangerous() {
-        assert_eq!(TOKEN_GRANTABLE_PERMISSIONS.len(), 28); // 27 + push:read (#83 T5)
+        assert_eq!(TOKEN_GRANTABLE_PERMISSIONS.len(), 29); // 28 + automation:read (#83 T6)
         for banned in [
             "api:admin",
             "sot:admin",

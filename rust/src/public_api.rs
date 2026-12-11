@@ -99,6 +99,9 @@ pub const ROUTES:&[Route]=&[
  Route{method:"GET",template:"/api/v1/config/renders/{id}",scope:Some("config:read"),auth:true},
  Route{method:"GET",template:"/api/v1/push/records",scope:Some("push:read"),auth:true},
  Route{method:"GET",template:"/api/v1/push/status",scope:Some("push:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/automation/plans",scope:Some("automation:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/automation/records",scope:Some("automation:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/automation/status",scope:Some("automation:read"),auth:true},
 ];
 pub const NEVER:&[&str]=&["vault","update","attestation","gate","adoption","recovery","operator","users","roles","sessions","tokens","maintenance","rpc","sql","filesystem","backup","restore","posture","secret","audit","events/manage","metrics"];
 pub const OPENAPI:&str=include_str!("../../docs/schema/openapi.yaml");
@@ -273,6 +276,9 @@ pub fn dispatch(e:&Engine,method:&str,p:&Value)->Result<Value,ApiError>{
  }
  if route.template.starts_with("/api/v1/push/"){
    return Ok(push_http(e,route,verified.as_ref().unwrap(),&actor,&rid));
+ }
+ if route.template.starts_with("/api/v1/automation/"){
+   return Ok(automation_http(e,route,verified.as_ref().unwrap(),&actor,&rid));
  }
  if route.template.starts_with("/api/v1/spine/"){
    return Ok(spine_http(e,route,path_id.as_deref(),p,verified.as_ref().unwrap(),&actor,&rid));
@@ -514,6 +520,28 @@ fn push_http(e:&Engine,route:&Route,v:&crate::tokens::VerifiedToken,actor:&str,r
  match crate::push::dispatch_as(e,method,&params,ctx){
   Ok(out)=>{
     let _=e.audit(actor,"api.push.request",route.template,"success",&format!("requestId={rid}"));
+    resp(200,scrub(out),rid)
+  }
+  Err(err)=>{
+    let m=err.message.clone();
+    if m.contains("not found"){err_resp(404,"NOT_FOUND",&m,rid)}
+    else{err_resp(422,"VALIDATION_FAILED",&m,rid)}
+  }
+ }
+}
+
+/// #83 T6 automation REST: read-only plans/records/status
+/// (automation:read). Plan create stays session-only.
+fn automation_http(e:&Engine,route:&Route,v:&crate::tokens::VerifiedToken,actor:&str,rid:&str)->Value{
+ let (method,params)=if route.template.ends_with("/status"){
+   ("automation.status",json!({}))
+ } else if route.template.ends_with("/plans") {
+   ("automation.plan.list",json!({"limit":200}))
+ } else { ("automation.record.list",json!({"limit":200})) };
+ let ctx=crate::engine::SessionCtx{id:v.id.clone(),username:v.owner.clone(),roles:vec![],permissions:v.scopes.clone(),mfa_verified:false};
+ match crate::automation::dispatch_as(e,method,&params,ctx){
+  Ok(out)=>{
+    let _=e.audit(actor,"api.automation.request",route.template,"success",&format!("requestId={rid}"));
     resp(200,scrub(out),rid)
   }
   Err(err)=>{

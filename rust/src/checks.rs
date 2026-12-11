@@ -8711,7 +8711,7 @@ end
     #[test]
     fn verify_methods_registered_in_known_methods() {
         // 459 + checks.verify.run + checks.rollback.execute/get.
-        assert_eq!(crate::handlers::KNOWN_METHODS.len(), 634); // 623 + 11 config.* (#83 T4)
+        assert_eq!(crate::handlers::KNOWN_METHODS.len(), 644); // 634 + 5 push.* T5 + 5 automation.* T6 (#83)
         for m in [
             "checks.verify.run",
             "checks.rollback.execute",

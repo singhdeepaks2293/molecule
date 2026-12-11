@@ -85,7 +85,7 @@ pub const TYPES: &[TypeInfo] = &[
         description: "ITSM; connection + health in T3 (outbound ticket-on-event later)." },
     TypeInfo { ty: "awx", label: "AWX", capability: "execution", health_path: "/api/v2/ping/",
         auth_schemes: &["bearer", "basic"], default_auth: "bearer", sync_supported: false,
-        description: "External Ansible AWX; connection + health in T3 (launch/poll/cancel later slice)." },
+        description: "External Ansible AWX; connection + health in T3, job-template launch/poll in T6 (#83)." },
     TypeInfo { ty: "custom", label: "Custom API", capability: "custom", health_path: "/health",
         auth_schemes: &["none", "bearer", "token", "api-key"], default_auth: "none", sync_supported: false,
         description: "Constrained custom endpoint: T3 is health-only (one configured GET path), no generic request execution." },
@@ -362,6 +362,11 @@ fn adapter_cfg(e: &Engine, id: &str) -> Result<AdapterCfg, ApiError> {
 /// only. Returns (status, parsed JSON or Null).
 fn http_get(e: &Engine, cfg: &AdapterCfg, path_and_query: &str,
             timeout_secs: u64) -> Result<(u16, Value), ApiError> {
+    http_request(e, cfg, "GET", path_and_query, None, timeout_secs)
+}
+fn http_request(e: &Engine, cfg: &AdapterCfg, method: &str, path_and_query: &str,
+                body: Option<&Value>, timeout_secs: u64)
+    -> Result<(u16, Value), ApiError> {
     check_url_policy(&cfg.base, cfg.allow_private, cfg.allow_insecure, true)?;
     let url = format!("{}{}{}", cfg.base.origin(), cfg.base.base_path, path_and_query);
     let agent = ureq::Agent::config_builder()
@@ -369,7 +374,8 @@ fn http_get(e: &Engine, cfg: &AdapterCfg, path_and_query: &str,
         .max_redirects(0)
         .build()
         .new_agent();
-    let mut req = agent.get(&url).header("Accept", "application/json");
+    let mut headers: Vec<(String, String)> =
+        vec![("Accept".into(), "application/json".into())];
     if cfg.auth_scheme != "none" {
         let secret_id = cfg.vault_ref.as_deref().ok_or_else(|| ApiError::validation(
             "adapter has no vaultRef credential configured"))?;
@@ -386,20 +392,28 @@ fn http_get(e: &Engine, cfg: &AdapterCfg, path_and_query: &str,
         let value = String::from_utf8(bytes.to_vec())
             .map_err(|_| ApiError::validation("adapter credential is not valid UTF-8 text"))?;
         let value = value.trim().to_string();
-        req = match cfg.auth_scheme.as_str() {
-            "token" => req.header("Authorization", &format!("Token {value}")),
-            "bearer" => req.header("Authorization", &format!("Bearer {value}")),
-            "private-token" => req.header("PRIVATE-TOKEN", &value),
-            "api-key" => req.header("X-API-Key", &value),
+        headers.push(match cfg.auth_scheme.as_str() {
+            "token" => ("Authorization".into(), format!("Token {value}")),
+            "bearer" => ("Authorization".into(), format!("Bearer {value}")),
+            "private-token" => ("PRIVATE-TOKEN".into(), value),
+            "api-key" => ("X-API-Key".into(), value),
             "basic" => {
-                // Stored value is "user:password"; base64 in memory only.
                 use data_encoding::BASE64;
-                req.header("Authorization", &format!("Basic {}", BASE64.encode(value.as_bytes())))
+                ("Authorization".into(), format!("Basic {}", BASE64.encode(value.as_bytes())))
             }
             _ => return Err(ApiError::validation("unknown authScheme")),
-        };
+        });
     }
-    match req.call() {
+    let result = if method == "POST" {
+        let mut req = agent.post(&url).header("Content-Type", "application/json");
+        for (k, v) in &headers { req = req.header(k, v); }
+        req.send(body.cloned().unwrap_or_else(|| json!({})).to_string().as_str())
+    } else {
+        let mut req = agent.get(&url);
+        for (k, v) in &headers { req = req.header(k, v); }
+        req.call()
+    };
+    match result {
         Ok(mut res) => {
             let status = res.status().as_u16();
             let bytes = res.body_mut().with_config().limit(5 * 1024 * 1024)
@@ -412,6 +426,75 @@ fn http_get(e: &Engine, cfg: &AdapterCfg, path_and_query: &str,
         Err(ureq::Error::StatusCode(code)) => Ok((code, Value::Null)),
         Err(err) => Err(ApiError::validation(format!("adapter request failed: {err}"))),
     }
+}
+
+/// #83 T6 AWX launch + poll through the adapter connection.
+/// Returns an outcome object, never Err: launch HTTP refusal is
+/// `launch-refused` (nothing launched), transport ambiguity
+/// after the launch POST or during polling is `unknown` (a job
+/// may exist — never blind retry), terminal job states map to
+/// succeeded/failed, poll-budget exhaustion is `unknown`.
+pub fn awx_launch_poll(e: &Engine, adapter_id: &str, job_template_id: i64,
+                       extra_vars: &Value, poll_attempts: i64,
+                       poll_interval_ms: i64) -> Value {
+    let cfg = match adapter_cfg(e, adapter_id) {
+        Ok(c) if c.ty == "awx" && c.enabled => c,
+        Ok(_) => return json!({"outcome":"launch-refused","jobId":Value::Null,
+            "jobStatus":"not-launched","polls":0,
+            "message":"adapter is not an enabled AWX connection"}),
+        Err(err) => return json!({"outcome":"launch-refused","jobId":Value::Null,
+            "jobStatus":"not-launched","polls":0,"message":err.message}),
+    };
+    let launch_path = format!("/api/v2/job_templates/{job_template_id}/launch/");
+    let (code, body) = match http_request(e, &cfg, "POST", &launch_path,
+            Some(&json!({"extra_vars": extra_vars})), 30) {
+        Ok(v) => v,
+        Err(err) => return json!({"outcome":"unknown","jobId":Value::Null,
+            "jobStatus":"unknown","polls":0,
+            "message":format!("launch transport error, job may exist: {}", err.message)}),
+    };
+    if !(200..300).contains(&(code as i64)) {
+        return json!({"outcome":"launch-refused","jobId":Value::Null,
+            "jobStatus":"not-launched","polls":0,
+            "message":format!("AWX launch HTTP {code}")});
+    }
+    let job_id = body.get("id").and_then(|v| v.as_i64())
+        .or_else(|| body.get("job").and_then(|v| v.as_i64()));
+    let Some(job_id) = job_id else {
+        return json!({"outcome":"unknown","jobId":Value::Null,
+            "jobStatus":"unknown","polls":0,
+            "message":"AWX launch response carried no job id"});
+    };
+    for poll in 1..=poll_attempts {
+        if poll > 1 && poll_interval_ms > 0 {
+            std::thread::sleep(Duration::from_millis(poll_interval_ms as u64));
+        }
+        match http_get(e, &cfg, &format!("/api/v2/jobs/{job_id}/"), 30) {
+            Ok((200, job)) => {
+                let st = job.get("status").and_then(|v| v.as_str())
+                    .unwrap_or("unknown").to_string();
+                match st.as_str() {
+                    "successful" => return json!({"outcome":"succeeded",
+                        "jobId":job_id,"jobStatus":st,"polls":poll,"message":""}),
+                    "failed" | "error" | "canceled" => return json!({"outcome":"failed",
+                        "jobId":job_id,"jobStatus":st,"polls":poll,"message":""}),
+                    "new" | "pending" | "waiting" | "running" => continue,
+                    _ => return json!({"outcome":"unknown","jobId":job_id,
+                        "jobStatus":st,"polls":poll,
+                        "message":"unrecognized AWX job status"}),
+                }
+            }
+            Ok((code, _)) => return json!({"outcome":"unknown","jobId":job_id,
+                "jobStatus":"unknown","polls":poll,
+                "message":format!("AWX poll HTTP {code}")}),
+            Err(err) => return json!({"outcome":"unknown","jobId":job_id,
+                "jobStatus":"unknown","polls":poll,
+                "message":format!("AWX poll transport error: {}", err.message)}),
+        }
+    }
+    json!({"outcome":"unknown","jobId":job_id,"jobStatus":"running",
+        "polls":poll_attempts,
+        "message":"AWX poll budget exhausted; job may still be running"})
 }
 
 // ---------------------------------------------------------------- CRUD

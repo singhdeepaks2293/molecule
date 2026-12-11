@@ -29,6 +29,7 @@ counting the code, not by copying a doc.
 | `13-adapters.md` | Adapters (#83 T3) | `adapter.*` RPC (12), tables v44, `adapter:read/write/admin`, typed NetBox/Nautobot/GitHub/GitLab/Jira/ServiceNow/AWX/Custom tabs, vault-ref credentials, SSRF policy, NetBox read sync (draft import, sidecar, drift conflicts, missing), custom health-only, REST `GET /api/v1/adapters*`, GUI `/app/adapters` |
 | `14-config.md` | Config (#83 T4) | `config.*` RPC (11), tables v45, `config:read/write/admin`, protected var precedence global→country→site→role→device, AND selector frozen, git-pinned strict sandboxed Jinja render + artifact hashes, drift vs observed running config (unknown never clean), spine changeset proposal, REST `GET /api/v1/config/renders*`, GUI `/app/config` |
 | `15-config-push.md` | Config-push (#83 T5) | `push.*` RPC (5), tables v46, `push:read/write/admin`, EOS full/IOS degraded/FortiOS refused, envelope verify, backup hash, dry-run, post-check, unknown, max-fail 0, kill switch, lab-simulated transport only (Relay read-only), REST `GET /api/v1/push/*`, GUI `/app/config` Push tab |
+| `16-automation.md` | Automation (#83 T6) | `automation.*` RPC (5), tables v47, `automation:read/write/admin`, read-only ansible-local (lab-simulated, EE sandbox plan) + awx-remote launch/poll, git-pinned scanned playbooks, frozen inventory, typed vars, EE digest required, redacted artifacts, unknown, max-fail 0, REST `GET /api/v1/automation/*`, GUI `/app/config` Automation tab |
 
 ## Verified inventory counts
 

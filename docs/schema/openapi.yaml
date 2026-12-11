@@ -1247,6 +1247,36 @@ paths:
         '403': {description: Scope denied or API disabled}
         '422': {description: Validation failed}
         '429': {description: Rate limited}
+  /api/v1/automation/plans:
+    get:
+      summary: List read-only automation plans (automation:read; ansible-local lab-simulated, awx-remote launch/poll)
+      x-required-scope: 'automation:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/automation/records:
+    get:
+      summary: List automation attempt records with redacted artifacts (automation:read)
+      x-required-scope: 'automation:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/automation/status:
+    get:
+      summary: Automation status, read-only drivers + EE sandbox plan (automation:read)
+      x-required-scope: 'automation:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
 components:
   securitySchemes:
     bearerAuth:

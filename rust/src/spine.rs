@@ -46,7 +46,7 @@ pub const PERM_READ: &str = "spine:read";
 pub const PERM_WRITE: &str = "spine:write";
 pub const PERM_APPROVE: &str = "spine:approve";
 pub const PERM_ADMIN: &str = "spine:admin";
-pub const DRIVERS: &[&str] = &["noop", "config-push"];
+pub const DRIVERS: &[&str] = &["noop", "config-push", "ansible-local", "awx-remote"];
 
 fn s(p: &Value, k: &str) -> Option<String> {
     p.get(k).and_then(|v| v.as_str()).map(|x| x.to_string())
@@ -225,7 +225,7 @@ fn create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let driver = s(p, "driver").unwrap_or_else(|| "noop".into());
     if !DRIVERS.contains(&driver.as_str()) {
         return Err(ApiError::validation(format!(
-            "driver {driver} not available (noop|config-push; ansible/awx are later slices)")));
+            "driver {driver} not available (noop|config-push|ansible-local|awx-remote)")));
     }
     let max_fail = p.get("maxFailPercent").and_then(|v| v.as_i64()).unwrap_or(0);
     if !(0..=100).contains(&max_fail) {
@@ -268,6 +268,10 @@ fn create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     if driver == "config-push" {
         let payloads: Vec<Value> = parsed.iter().map(|x| x.4.clone()).collect();
         crate::push::validate_create(max_fail, &vars, &payloads)?;
+    }
+    if driver == "ansible-local" || driver == "awx-remote" {
+        let payloads: Vec<Value> = parsed.iter().map(|x| x.4.clone()).collect();
+        crate::automation::validate_create(&driver, max_fail, &payloads)?;
     }
     // idempotency: same actor+key+request replays, different request 422
     let request_hash = crate::sot::canonical_hash(&json!({
@@ -592,6 +596,9 @@ fn run_start(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         let (state, code, message, evidence) = if driver_name == "config-push" {
             let out = crate::push::execute(e, &ctx, &cs, t, &run_id);
             (out.state, out.code, out.message, out.evidence)
+        } else if driver_name == "ansible-local" || driver_name == "awx-remote" {
+            let out = crate::automation::execute(e, &ctx, &cs, t, &run_id);
+            (out.state, out.code, out.message, out.evidence)
         } else {
             let simulate = t["payload"].get("simulate").and_then(|v| v.as_str()).unwrap_or("ok");
             let (state, code, message) = match simulate {
@@ -609,8 +616,8 @@ fn run_start(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             "failed" => failed += 1,
             _ => unknown += 1,
         }
-        // config-push max-fail=0: first failure/unknown aborts rest.
-        if driver_name == "config-push" && state != "succeeded" { abort = true; }
+        // config-push/automation max-fail=0: first failure/unknown aborts rest.
+        if driver_name != "noop" && state != "succeeded" { abort = true; }
         crate::itsm::in_tx(e, |e| {
             // fencing check: outcome writes only if we still hold lease
             let holder: Option<i64> = e.conn.query_row(
@@ -887,10 +894,12 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
                 {"name":"config-push","available":true,"touchesDevices":false,
                  "simulated":true,"transport":"lab-simulated",
                  "description":"#83 T5 EOS full / IOS degraded / FortiOS refused; lab-simulated transport only (Relay config.apply does not exist), kill switch + max-fail 0"},
-                {"name":"ansible-local","available":false,"touchesDevices":true,
-                 "description":"lightweight AWX, later #83 slice"},
-                {"name":"awx-remote","available":false,"touchesDevices":true,
-                 "description":"external AWX adapter, later #83 slice"},
+                {"name":"ansible-local","available":true,"touchesDevices":false,
+                 "simulated":true,"transport":"lab-simulated","readOnly":true,
+                 "description":"#83 T6 lightweight AWX read-only: git-pinned scanned playbook, frozen inventory, typed vars, EE digest; lab-simulated runner (EE sandbox not wired)"},
+                {"name":"awx-remote","available":true,"touchesDevices":true,
+                 "simulated":false,"transport":"awx-adapter","readOnly":true,
+                 "description":"#83 T6 external AWX read-only: job-template launch + poll via adapter connection, unknown on poll ambiguity"},
             ]}))
         }
         _ => Err(ApiError::validation("unknown spine method")),

@@ -9,6 +9,7 @@
 //! ever contains a secret, token, password, TOTP code, or recovery code.
 
 mod assurance;
+mod automation;
 mod checks;
 mod crypto;
 mod docker_gate;
