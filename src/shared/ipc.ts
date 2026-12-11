@@ -1159,6 +1159,11 @@ export type MoleculeMethod =
   | "push.labDevice.upsert"
   | "push.labDevice.list"
   | "push.record.list"
+  | "automation.status"
+  | "automation.plan.create"
+  | "automation.plan.list"
+  | "automation.plan.get"
+  | "automation.record.list"
   | "git.repo.list"
   | "git.repo.get"
   | "git.repo.create"
@@ -1880,6 +1885,11 @@ export interface MoleculeApi {
   pushLabDeviceUpsert(req: any): Promise<ApiResult<any>>;
   pushLabDeviceList(req: any): Promise<ApiResult<any>>;
   pushRecordList(req: any): Promise<ApiResult<any>>;
+  automationStatus(req: any): Promise<ApiResult<any>>;
+  automationPlanCreate(req: any): Promise<ApiResult<any>>;
+  automationPlanList(req: any): Promise<ApiResult<any>>;
+  automationPlanGet(req: any): Promise<ApiResult<any>>;
+  automationRecordList(req: any): Promise<ApiResult<any>>;
   getQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: { sessionId: string } & QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { sessionId: string; id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
