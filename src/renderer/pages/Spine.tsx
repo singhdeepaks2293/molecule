@@ -101,7 +101,7 @@ export function SpinePage() {
   return (
     <div>
       <PageHeader title="Changesets"
-        description="Governed change spine: immutable manifest, approval by a different human, serial waves, device leases with fencing, write-ahead journal. T2 runs the noop driver only — no device is touched. Unknown stays unknown until reconciled." />
+        description="Governed change spine: immutable manifest, approval by a different human, serial waves, device leases with fencing, write-ahead journal. Drivers: noop (proof) and config-push (T5, lab-simulated transport only — no real device is touched). Unknown stays unknown until reconciled." />
       {error ? <ErrorState title="Could not load" description={error} /> : loading ? <LoadingState /> : (
         <div style={{ display: "grid", gridTemplateColumns: "1fr 380px", gap: 16, alignItems: "start" }}>
           <div>
@@ -194,7 +194,7 @@ export function SpinePage() {
                 <div style={{ marginTop: 12 }}>
                   <Button variant="primary" loading={busy} onClick={create}>Create draft</Button>
                 </div>
-                <p><small>Approval needs a different user with spine:approve. Config-push / Ansible / AWX drivers arrive in later #83 slices.</small></p>
+                <p><small>Approval needs a different user with spine:approve. Ansible / AWX drivers arrive in later #83 slices; config-push proposals come from Config → Drift.</small></p>
               </Card>
             ) : <Card><p>Read-only: spine:write is required to create changesets.</p></Card>}
             <Card>

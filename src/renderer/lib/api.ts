@@ -851,6 +851,11 @@ export interface RendererApi {
   configDriftList(req?: any): Promise<ApiResult<any>>;
   configDriftGet(req?: any): Promise<ApiResult<any>>;
   configPropose(req?: any): Promise<ApiResult<any>>;
+  pushStatus(req?: any): Promise<ApiResult<any>>;
+  pushKillSwitchSet(req?: any): Promise<ApiResult<any>>;
+  pushLabDeviceUpsert(req?: any): Promise<ApiResult<any>>;
+  pushLabDeviceList(req?: any): Promise<ApiResult<any>>;
+  pushRecordList(req?: any): Promise<ApiResult<any>>;
   createApiToken(req?: any): Promise<ApiResult<any>>;
   listApiTokens(req?: any): Promise<ApiResult<any>>;
   revokeApiToken(req?: any): Promise<ApiResult<any>>;
@@ -3333,6 +3338,11 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     configDriftList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configDriftList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configDriftGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configDriftGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configPropose: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configPropose({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    pushStatus: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).pushStatus({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    pushKillSwitchSet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).pushKillSwitchSet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    pushLabDeviceUpsert: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).pushLabDeviceUpsert({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    pushLabDeviceList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).pushLabDeviceList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    pushRecordList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).pushRecordList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     createApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).createApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listApiTokens: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listApiTokens({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     revokeApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).revokeApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

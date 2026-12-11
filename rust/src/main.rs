@@ -29,6 +29,7 @@ mod itsm_step9;
 mod kafka;
 mod migrations;
 mod public_api;
+mod push;
 mod qapp;
 mod relay;
 mod search;

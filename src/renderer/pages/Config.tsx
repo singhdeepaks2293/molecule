@@ -24,6 +24,7 @@ const TABS = [
   { id: "varSets", label: "Var Sets" },
   { id: "renders", label: "Renders" },
   { id: "drift", label: "Drift" },
+  { id: "push", label: "Push" },
 ];
 const SCOPES = ["global", "country", "site", "role", "device"];
 const SELECTOR_FIELDS: { key: string; label: string; hint: string }[] = [
@@ -69,6 +70,8 @@ const blankRenderForm = (): RenderForm => ({
 export function ConfigPage() {
   const toast = useToast();
   const canWrite = hasPermission("config:write");
+  const canPushWrite = hasPermission("push:write");
+  const canPushAdmin = hasPermission("push:admin");
   const [tab, setTab] = useState("varSets");
   const [varSets, setVarSets] = useState<Row[]>([]);
   const [renders, setRenders] = useState<Row[]>([]);
@@ -94,17 +97,29 @@ export function ConfigPage() {
   const [observed, setObserved] = useState<Record<string, string>>({});
   const [proposeTitle, setProposeTitle] = useState("");
 
+  // Push (T5)
+  const [pushStatus, setPushStatus] = useState<Row | null>(null);
+  const [pushRecords, setPushRecords] = useState<Row[]>([]);
+  const [labDevices, setLabDevices] = useState<Row[]>([]);
+  const [labForm, setLabForm] = useState({ deviceId: "", platform: "eos", runningConfig: "" });
+
   const load = useCallback(async () => {
     setLoading(true); setError("");
-    const [vs, rn, dr] = await Promise.all([
+    const [vs, rn, dr, ps, pr, ld] = await Promise.all([
       call("configVarSetList"),
       call("configRenderList"),
       call("configDriftList"),
+      call("pushStatus"),
+      call("pushRecordList", { limit: 50 }),
+      call("pushLabDeviceList"),
     ]);
     if (!vs.ok || !rn.ok || !dr.ok) {
       setError("Could not load config (config:read required).");
     } else {
       setVarSets(items(vs)); setRenders(items(rn)); setDrifts(items(dr));
+      if (ps.ok) setPushStatus(ps.data);
+      if (pr.ok) setPushRecords(items(pr));
+      if (ld.ok) setLabDevices(items(ld));
     }
     setLoading(false);
   }, []);
@@ -507,6 +522,80 @@ export function ConfigPage() {
                       onClick={() => void createDrift()}>Run drift check</Button>
                   </div>
                 ) : <p><small>Read-only: config:write is required to run drift checks.</small></p>}
+              </Card>
+            </div>
+          ) : null}
+          {tab === "push" ? (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", gap: 16, alignItems: "start" }}>
+              <div>
+                <Card>
+                  <h2>Config-push (T5)</h2>
+                  <p><small>EOS full · IOS degraded (acknowledgement required, no atomicity
+                    guarantee) · FortiOS refused. Transport is <strong>lab-simulated only</strong> —
+                    the Relay is read-only and has no config.apply, so nothing here touches a
+                    real device. Max-fail is forced to 0; dry-run is the default mode.</small></p>
+                  <p>Kill switch:{" "}
+                    <Badge tone={pushStatus?.killSwitchEngaged ? "danger" : "ok"}>
+                      {pushStatus ? (pushStatus.killSwitchEngaged ? "ENGAGED — pushes blocked" : "released") : "unknown"}
+                    </Badge>
+                    {pushStatus?.killSwitchReason ? <small> ({pushStatus.killSwitchReason})</small> : null}</p>
+                  {canPushAdmin ? (
+                    <Button variant={pushStatus?.killSwitchEngaged ? "primary" : undefined}
+                      loading={busy}
+                      onClick={() => void act("pushKillSwitchSet",
+                        { engaged: !pushStatus?.killSwitchEngaged },
+                        pushStatus?.killSwitchEngaged ? "Kill switch released" : "Kill switch engaged")}>
+                      {pushStatus?.killSwitchEngaged ? "Release kill switch" : "Engage kill switch"}
+                    </Button>
+                  ) : <p><small>push:admin is required to change the kill switch.</small></p>}
+                </Card>
+                <Card>
+                  <h2>Push records ({pushRecords.length})</h2>
+                  {pushRecords.length === 0
+                    ? <EmptyState title="No push attempts yet"
+                        description="Propose a drift changeset, approve it on the spine, then run it." />
+                    : <table className="data-table"><thead><tr>
+                        <th>Device</th><th>Platform</th><th>Mode</th><th>Status</th>
+                        <th>Post-check</th><th>Backup</th><th>When</th>
+                      </tr></thead>
+                      <tbody>{pushRecords.map((r) => (
+                        <tr key={r.id}>
+                          <td><code>{shortHash(r.deviceId)}</code>
+                            {r.degraded ? <><br /><small>degraded</small></> : null}</td>
+                          <td>{r.platform}</td><td>{r.mode}</td>
+                          <td><Badge tone={tone(r.status)}>{r.status}</Badge>
+                            {r.errorCode ? <><br /><small>{r.errorCode}</small></> : null}</td>
+                          <td>{r.postcheck}</td>
+                          <td><code>{shortHash(r.backupHash)}</code></td>
+                          <td>{show(r.createdAt)}</td>
+                        </tr>))}</tbody></table>}
+                </Card>
+              </div>
+              <Card>
+                <h2>Lab-simulated devices ({labDevices.length})</h2>
+                {labDevices.map((d) => (
+                  <p key={d.deviceId}><code>{shortHash(d.deviceId)}</code> {d.platform}{" "}
+                    <small>running <code>{shortHash(d.runningHash)}</code> v{d.version}</small></p>
+                ))}
+                {canPushWrite ? (<>
+                  <TextField id="push-lab-device" label="SoT device ID" required
+                    value={labForm.deviceId}
+                    onChange={(e: any) => setLabForm({ ...labForm, deviceId: e.target.value })} />
+                  <Select id="push-lab-platform" label="Platform" value={labForm.platform}
+                    onChange={(e: any) => setLabForm({ ...labForm, platform: e.target.value })}>
+                    <option value="eos">eos (full)</option>
+                    <option value="ios">ios (degraded)</option>
+                    <option value="fortios">fortios (refused)</option>
+                  </Select>
+                  <Textarea id="push-lab-running" label="Simulated running config" rows={6}
+                    value={labForm.runningConfig}
+                    onChange={(e: any) => setLabForm({ ...labForm, runningConfig: e.target.value })} />
+                  <div style={{ marginTop: 12 }}>
+                    <Button variant="primary" loading={busy} disabled={!labForm.deviceId.trim()}
+                      onClick={() => void act("pushLabDeviceUpsert", labForm, "Lab device seeded")}>
+                      Seed lab device</Button>
+                  </div>
+                </>) : <p><small>Read-only: push:write is required to seed lab devices.</small></p>}
               </Card>
             </div>
           ) : null}

@@ -70,6 +70,7 @@ pub const TOKEN_GRANTABLE_PERMISSIONS: &[&str] = &[
     // #83 T4 config: read ONLY grantable (render/drift/propose
     // are session-only writes; config:write/admin never grantable).
     "config:read",
+    "push:read",
 ];
 
 pub const DEFAULT_EXPIRY_DAYS: i64 = 90;
@@ -1216,8 +1217,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allowlist_is_exactly_27_and_excludes_dangerous() {
-        assert_eq!(TOKEN_GRANTABLE_PERMISSIONS.len(), 27); // 26 + config:read (#83 T4)
+    fn allowlist_is_exactly_28_and_excludes_dangerous() {
+        assert_eq!(TOKEN_GRANTABLE_PERMISSIONS.len(), 28); // 27 + push:read (#83 T5)
         for banned in [
             "api:admin",
             "sot:admin",

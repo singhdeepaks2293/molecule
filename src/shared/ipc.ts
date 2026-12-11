@@ -1154,6 +1154,11 @@ export type MoleculeMethod =
   | "config.drift.list"
   | "config.drift.get"
   | "config.propose"
+  | "push.status"
+  | "push.killSwitch.set"
+  | "push.labDevice.upsert"
+  | "push.labDevice.list"
+  | "push.record.list"
   | "git.repo.list"
   | "git.repo.get"
   | "git.repo.create"
@@ -1870,6 +1875,11 @@ export interface MoleculeApi {
   configDriftList(req: any): Promise<ApiResult<any>>;
   configDriftGet(req: any): Promise<ApiResult<any>>;
   configPropose(req: any): Promise<ApiResult<any>>;
+  pushStatus(req: any): Promise<ApiResult<any>>;
+  pushKillSwitchSet(req: any): Promise<ApiResult<any>>;
+  pushLabDeviceUpsert(req: any): Promise<ApiResult<any>>;
+  pushLabDeviceList(req: any): Promise<ApiResult<any>>;
+  pushRecordList(req: any): Promise<ApiResult<any>>;
   getQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: { sessionId: string } & QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { sessionId: string; id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;

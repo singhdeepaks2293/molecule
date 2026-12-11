@@ -725,6 +725,9 @@ pub const KNOWN_METHODS: &[&str] = &[
     "config.varSet.delete","config.render.create","config.render.list",
     "config.render.get","config.drift.create","config.drift.list",
     "config.drift.get","config.propose",
+    // Config-push #83 T5 (5 methods; docs/schema/15-config-push.md)
+    "push.status","push.killSwitch.set","push.labDevice.upsert",
+    "push.labDevice.list","push.record.list",
 ];
 
 pub fn is_known_method(method: &str) -> bool {
@@ -766,6 +769,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
     }
     if method.starts_with("config.") {
         return crate::config::dispatch(engine, method, params);
+    }
+    if method.starts_with("push.") {
+        return crate::push::dispatch(engine, method, params);
     }
     if method.starts_with("git.") {
         return crate::git::dispatch(engine, method, params);

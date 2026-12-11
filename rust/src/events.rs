@@ -728,6 +728,8 @@ fn allowed_fields(event_type: &str) -> &'static [&'static str] {
         _ if event_type.starts_with("adapter.") => ADAPTER,
         // Config #83 T4: state/hash only, never vars or content.
         _ if event_type.starts_with("config.") => CONFIG,
+        // Config-push #83 T5: state/platform/mode/hash only.
+        _ if event_type.starts_with("push.") => CONFIG,
         _ if event_type.starts_with("itsm.integration.")
             || event_type.starts_with("itsm.sync.")
             || event_type.starts_with("itsm.webhook.") =>

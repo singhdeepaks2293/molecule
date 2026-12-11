@@ -1494,6 +1494,7 @@ pub const READ_METHODS: &[&str] = &[
     // Config #83 T4 reads.
     "config.varSet.list","config.render.list","config.render.get",
     "config.drift.list","config.drift.get",
+    "push.status","push.labDevice.list","push.record.list",
     "app.ping",
     "app.getStatus",
     "health.list",
@@ -1695,6 +1696,7 @@ pub const WRITE_METHODS: &[&str] = &[
     // Config #83 T4 writes (render reads git; propose writes spine).
     "config.varSet.create","config.varSet.update","config.varSet.delete",
     "config.render.create","config.drift.create","config.propose",
+    "push.killSwitch.set","push.labDevice.upsert",
     "auth.setupFirstAdmin",
     "auth.login",
     "auth.mfaChallenge",

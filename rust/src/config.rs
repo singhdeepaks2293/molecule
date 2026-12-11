@@ -612,12 +612,21 @@ fn drift_get(e: &Engine, p: &Value) -> Result<Value, ApiError> {
 }
 
 /// Remediation proposal: a governed spine changeset (draft)
-/// carrying the frozen artifact hashes. T4 never pushes; the
-/// config-push driver lands in T5, so the proposal uses the
-/// noop driver and says so in its payload.
+/// carrying the frozen artifact envelope for the T5 config-push
+/// driver (EOS full / IOS degraded-ack / FortiOS refused at run;
+/// lab-simulated transport only). Approval binds the envelope.
 fn propose(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let ctx = require(e, p, "config.propose", PERM_WRITE)?;
-    reject_unknown(p, &["driftId", "title"])?;
+    reject_unknown(p, &["driftId", "title", "platform", "mode", "acknowledgeDegraded"])?;
+    let platform = s(p, "platform").unwrap_or_else(|| "eos".into());
+    if !crate::push::PLATFORMS.contains(&platform.as_str()) {
+        return Err(ApiError::validation("platform must be eos|ios|fortios"));
+    }
+    let mode = s(p, "mode").unwrap_or_else(|| "apply".into());
+    if !matches!(mode.as_str(), "dryrun" | "apply") {
+        return Err(ApiError::validation("mode must be dryrun|apply"));
+    }
+    let ack = p.get("acknowledgeDegraded").and_then(|v| v.as_bool()).unwrap_or(false);
     let drift_id = req(p, "driftId")?;
     let drift = drift_row(e, &drift_id)?;
     if drift["changesetId"].is_string() {
@@ -628,7 +637,9 @@ fn propose(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         .into_iter().filter(|it| it["status"] != "clean")
         .map(|it| json!({"deviceId": it["deviceId"], "wave": 1, "payload": {
             "configRenderId": render["id"], "artifactHash": it["artifactHash"],
-            "driftStatus": it["status"], "driverNote": "config-push driver lands in T5; proposal only"}}))
+            "platform": platform, "transport": crate::push::TRANSPORT,
+            "acknowledgeDegraded": ack,
+            "driftStatus": it["status"]}}))
         .collect();
     if targets.is_empty() {
         return Err(ApiError::validation("no drifted/unknown devices to propose remediation for"));
@@ -636,13 +647,13 @@ fn propose(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let title = s(p, "title").unwrap_or_else(|| format!(
         "Config remediation: {} ({} devices)", render["name"].as_str().unwrap_or("render"), targets.len()));
     let cs = crate::spine::dispatch_as(e, "spine.changeset.create", &json!({
-        "title": title, "driver": "noop",
+        "title": title, "driver": "config-push", "maxFailPercent": 0,
         "templateRef": format!("{}@{}:{}",
             render["repo"].as_str().unwrap_or_default(),
             render["commit"].as_str().unwrap_or_default(),
             render["path"].as_str().unwrap_or_default()),
         "vars": {"configRenderId": render["id"], "templateHash": render["templateHash"],
-                 "driftReportId": drift_id},
+                 "driftReportId": drift_id, "mode": mode},
         "targets": targets,
         "idempotencyKey": format!("config-propose-{drift_id}"),
     }), ctx.clone())?;

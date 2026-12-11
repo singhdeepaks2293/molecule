@@ -1227,6 +1227,26 @@ paths:
         '404': {description: Not found}
         '422': {description: Validation failed}
         '429': {description: Rate limited}
+  /api/v1/push/records:
+    get:
+      summary: List config-push attempt records, hashes only (push:read; lab-simulated transport)
+      x-required-scope: 'push:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/push/status:
+    get:
+      summary: Config-push status, kill switch + platform support (push:read)
+      x-required-scope: 'push:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
 components:
   securitySchemes:
     bearerAuth:

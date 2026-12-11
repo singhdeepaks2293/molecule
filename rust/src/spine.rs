@@ -46,7 +46,7 @@ pub const PERM_READ: &str = "spine:read";
 pub const PERM_WRITE: &str = "spine:write";
 pub const PERM_APPROVE: &str = "spine:approve";
 pub const PERM_ADMIN: &str = "spine:admin";
-pub const DRIVERS: &[&str] = &["noop"];
+pub const DRIVERS: &[&str] = &["noop", "config-push"];
 
 fn s(p: &Value, k: &str) -> Option<String> {
     p.get(k).and_then(|v| v.as_str()).map(|x| x.to_string())
@@ -225,7 +225,7 @@ fn create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let driver = s(p, "driver").unwrap_or_else(|| "noop".into());
     if !DRIVERS.contains(&driver.as_str()) {
         return Err(ApiError::validation(format!(
-            "driver {driver} not available in T2 (noop only; config-push/ansible/awx are later slices)")));
+            "driver {driver} not available (noop|config-push; ansible/awx are later slices)")));
     }
     let max_fail = p.get("maxFailPercent").and_then(|v| v.as_i64()).unwrap_or(0);
     if !(0..=100).contains(&max_fail) {
@@ -264,6 +264,10 @@ fn create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             return Err(ApiError::validation(format!("device {name} is retired")));
         }
         parsed.push((device_id, name, wave, i as i64, payload));
+    }
+    if driver == "config-push" {
+        let payloads: Vec<Value> = parsed.iter().map(|x| x.4.clone()).collect();
+        crate::push::validate_create(max_fail, &vars, &payloads)?;
     }
     // idempotency: same actor+key+request replays, different request 422
     let request_hash = crate::sot::canonical_hash(&json!({
@@ -503,6 +507,10 @@ fn run_start(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         return Err(ApiError::conflict("approval does not bind to current manifest"));
     }
     baseline_gate(e, &ctx, &cs)?;
+    if cs["driver"].as_str() == Some("config-push") && crate::push::kill_switch_engaged(e) {
+        return Err(ApiError::conflict(
+            "KILL_SWITCH_ENGAGED: config-push kill switch is engaged; run refused, changeset stays approved"));
+    }
     let ttl = p.get("leaseTtlSeconds").and_then(|v| v.as_i64()).unwrap_or(300);
     if !(1..=3600).contains(&ttl) {
         return Err(ApiError::validation("leaseTtlSeconds must be 1..=3600"));
@@ -578,20 +586,31 @@ fn run_start(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             })?;
             continue;
         };
-        // ---- driver (noop only in T2; simulate is explicit test input)
-        let simulate = t["payload"].get("simulate").and_then(|v| v.as_str()).unwrap_or("ok");
-        let (state, code, message) = match simulate {
-            "ok" => ("succeeded", None, "noop driver: no device touched"),
-            "fail" => ("failed", Some("DRIVER_FAILED"), "noop driver simulated failure"),
-            "unknown" | "crash-after-intent" => ("unknown", Some("OUTCOME_UNKNOWN"),
-                "outcome unknown; lease retained until human reconcile — never blind retry"),
-            _ => ("failed", Some("VALIDATION_FAILED"), "unknown simulate value"),
+        // ---- driver dispatch (noop simulate is explicit test
+        // input; config-push verifies its envelope in push.rs)
+        let driver_name = cs["driver"].as_str().unwrap_or("noop").to_string();
+        let (state, code, message, evidence) = if driver_name == "config-push" {
+            let out = crate::push::execute(e, &ctx, &cs, t, &run_id);
+            (out.state, out.code, out.message, out.evidence)
+        } else {
+            let simulate = t["payload"].get("simulate").and_then(|v| v.as_str()).unwrap_or("ok");
+            let (state, code, message) = match simulate {
+                "ok" => ("succeeded", None, "noop driver: no device touched"),
+                "fail" => ("failed", Some("DRIVER_FAILED"), "noop driver simulated failure"),
+                "unknown" | "crash-after-intent" => ("unknown", Some("OUTCOME_UNKNOWN"),
+                    "outcome unknown; lease retained until human reconcile — never blind retry"),
+                _ => ("failed", Some("VALIDATION_FAILED"), "unknown simulate value"),
+            };
+            (state, code, message.to_string(),
+             json!({"driver":"noop","simulate":simulate,"fencingToken":fence}))
         };
         match state {
             "succeeded" => succeeded += 1,
             "failed" => failed += 1,
             _ => unknown += 1,
         }
+        // config-push max-fail=0: first failure/unknown aborts rest.
+        if driver_name == "config-push" && state != "succeeded" { abort = true; }
         crate::itsm::in_tx(e, |e| {
             // fencing check: outcome writes only if we still hold lease
             let holder: Option<i64> = e.conn.query_row(
@@ -609,7 +628,7 @@ fn run_start(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             e.conn.execute(
                 "UPDATE spine_run_targets SET status=?2,error_code=?3,message=?4,evidence_json=?5,finished_at=?6 WHERE id=?1",
                 params![run_target_id, state, code, message,
-                        json!({"driver":"noop","simulate":simulate,"fencingToken":fence}).to_string(),
+                        evidence.to_string(),
                         now_str()])?;
             e.conn.execute("UPDATE spine_targets SET status=?2 WHERE id=?1",
                            params![target_id, state])?;
@@ -625,7 +644,7 @@ fn run_start(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         else if failed == 0 && skipped == 0 { "completed" }
         else if succeeded > 0 { "partial" } else { "failed" };
     let summary = json!({"total":total,"succeeded":succeeded,"failed":failed,
-        "unknown":unknown,"skipped":skipped,"maxFailPercent":max_fail,"driver":"noop"});
+        "unknown":unknown,"skipped":skipped,"maxFailPercent":max_fail,"driver":cs["driver"]});
     crate::itsm::in_tx(e, |e| {
         e.conn.execute(
             "UPDATE spine_runs SET status=?2,finished_at=?3,summary_json=?4,version=version+1 WHERE id=?1",
@@ -865,8 +884,9 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
             Ok(json!({"items": [
                 {"name":"noop","available":true,"touchesDevices":false,
                  "description":"T2 spine proof driver; simulate ok|fail|unknown per target payload"},
-                {"name":"config-push","available":false,"touchesDevices":true,
-                 "description":"later #83 slice"},
+                {"name":"config-push","available":true,"touchesDevices":false,
+                 "simulated":true,"transport":"lab-simulated",
+                 "description":"#83 T5 EOS full / IOS degraded / FortiOS refused; lab-simulated transport only (Relay config.apply does not exist), kill switch + max-fail 0"},
                 {"name":"ansible-local","available":false,"touchesDevices":true,
                  "description":"lightweight AWX, later #83 slice"},
                 {"name":"awx-remote","available":false,"touchesDevices":true,
