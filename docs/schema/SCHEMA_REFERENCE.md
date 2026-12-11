@@ -27,6 +27,7 @@ counting the code, not by copying a doc.
 | `11-sot.md` | Source of Truth core (#83 T1) | `sot.*` RPC (55), tables v42, `sot:read/write/admin`, natural keys 409, ETag/If-Match 428/412, canonical snapshots, CSV export, provenance/observed sidecar, inventory migration, REST `/api/v1/sot/*`, GUI `/app/sot/*` |
 | `12-spine.md` | Changeset spine (#83 T2) | `spine.*` RPC (18), tables v43, `spine:read/write/approve/admin`, immutable manifest+baseline invalidation, leases/fencing, write-ahead journal, unknown/reconcile, noop driver, REST `/api/v1/spine/*` (no approve route), GUI `/app/spine` |
 | `13-adapters.md` | Adapters (#83 T3) | `adapter.*` RPC (12), tables v44, `adapter:read/write/admin`, typed NetBox/Nautobot/GitHub/GitLab/Jira/ServiceNow/AWX/Custom tabs, vault-ref credentials, SSRF policy, NetBox read sync (draft import, sidecar, drift conflicts, missing), custom health-only, REST `GET /api/v1/adapters*`, GUI `/app/adapters` |
+| `14-config.md` | Config (#83 T4) | `config.*` RPC (11), tables v45, `config:read/write/admin`, protected var precedence global→country→site→role→device, AND selector frozen, git-pinned strict sandboxed Jinja render + artifact hashes, drift vs observed running config (unknown never clean), spine changeset proposal, REST `GET /api/v1/config/renders*`, GUI `/app/config` |
 
 ## Verified inventory counts
 

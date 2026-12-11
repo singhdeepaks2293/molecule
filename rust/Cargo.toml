@@ -60,6 +60,8 @@ ureq = { version = "=3.5.2", features = ["rustls"] }
 # transitive dependency (rustls) at exactly this version; promoting it to
 # a direct pinned dependency does not change the resolved tree.
 ring = "=0.17.14"
+# #83 T4 config render: strict sandboxed Jinja (fuel + recursion caps).
+minijinja = { version = "3.1.0", features = ["serde", "fuel", "loop_controls"] }
 
 [profile.release]
 opt-level = 2

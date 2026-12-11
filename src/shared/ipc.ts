@@ -1143,6 +1143,17 @@ export type MoleculeMethod =
   | "adapter.conflict.list"
   | "adapter.conflict.resolve"
   | "adapter.syncRun.list"
+  | "config.varSet.list"
+  | "config.varSet.create"
+  | "config.varSet.update"
+  | "config.varSet.delete"
+  | "config.render.create"
+  | "config.render.list"
+  | "config.render.get"
+  | "config.drift.create"
+  | "config.drift.list"
+  | "config.drift.get"
+  | "config.propose"
   | "git.repo.list"
   | "git.repo.get"
   | "git.repo.create"
@@ -1848,6 +1859,17 @@ export interface MoleculeApi {
   adapterConflictList(req: any): Promise<ApiResult<any>>;
   adapterConflictResolve(req: any): Promise<ApiResult<any>>;
   adapterSyncRunList(req: any): Promise<ApiResult<any>>;
+  configVarSetList(req: any): Promise<ApiResult<any>>;
+  configVarSetCreate(req: any): Promise<ApiResult<any>>;
+  configVarSetUpdate(req: any): Promise<ApiResult<any>>;
+  configVarSetDelete(req: any): Promise<ApiResult<any>>;
+  configRenderCreate(req: any): Promise<ApiResult<any>>;
+  configRenderList(req: any): Promise<ApiResult<any>>;
+  configRenderGet(req: any): Promise<ApiResult<any>>;
+  configDriftCreate(req: any): Promise<ApiResult<any>>;
+  configDriftList(req: any): Promise<ApiResult<any>>;
+  configDriftGet(req: any): Promise<ApiResult<any>>;
+  configPropose(req: any): Promise<ApiResult<any>>;
   getQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: { sessionId: string } & QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { sessionId: string; id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;

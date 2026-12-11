@@ -1491,6 +1491,9 @@ pub const READ_METHODS: &[&str] = &[
     // Adapters #83 T3 reads.
     "adapter.type.list","adapter.list","adapter.get",
     "adapter.binding.list","adapter.conflict.list","adapter.syncRun.list",
+    // Config #83 T4 reads.
+    "config.varSet.list","config.render.list","config.render.get",
+    "config.drift.list","config.drift.get",
     "app.ping",
     "app.getStatus",
     "health.list",
@@ -1689,6 +1692,9 @@ pub const WRITE_METHODS: &[&str] = &[
     // Adapters #83 T3 writes (health/sync do outbound requests).
     "adapter.create","adapter.update","adapter.delete",
     "adapter.health.check","adapter.sync","adapter.conflict.resolve",
+    // Config #83 T4 writes (render reads git; propose writes spine).
+    "config.varSet.create","config.varSet.update","config.varSet.delete",
+    "config.render.create","config.drift.create","config.propose",
     "auth.setupFirstAdmin",
     "auth.login",
     "auth.mfaChallenge",

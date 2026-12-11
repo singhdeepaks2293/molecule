@@ -1206,6 +1206,27 @@ paths:
         '404': {description: Not found}
         '422': {description: Validation failed}
         '429': {description: Rate limited}
+  /api/v1/config/renders:
+    get:
+      summary: List config renders (config:read; frozen artifacts)
+      x-required-scope: 'config:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/config/renders/{id}:
+    get:
+      summary: Get config render with artifacts (config:read)
+      x-required-scope: 'config:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '404': {description: Not found}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
 components:
   securitySchemes:
     bearerAuth:

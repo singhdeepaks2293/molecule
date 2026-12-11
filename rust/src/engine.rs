@@ -137,6 +137,11 @@ pub const ALL_PERMISSIONS: &[&str] = &[
     "adapter:read",
     "adapter:write",
     "adapter:admin",
+    // Config #83 T4: Admin all; Operator read+write (var-set
+    // delete = admin); Read-Only/Approver read.
+    "config:read",
+    "config:write",
+    "config:admin",
 ];
 
 /// Built-in roles: (name, permissions, description).
@@ -194,6 +199,8 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "spine:write",
             "adapter:read",
             "adapter:write",
+            "config:read",
+            "config:write",
         ],
         "Builds and requests network changes; no user/role administration, no self-approval. Writes ITSM incidents (D-01) and changes (Step 3: read/write/execute/verify, NOT approve). Step 4 decision (matrix OPEN-2 option (a) recommendation — needs user confirmation): Operator also writes problems, requests, CIs, and knowledge, and reads the catalog and SLA policies; catalog write and SLA management stay Admin-only. Step 7 decision (needs user confirmation): Operator holds `itsm.sync:manage` (configure/run sync, resolve conflicts) but NOT `integration:admin` (instance/credential administration stays Admin-only).",
     ),
@@ -222,6 +229,7 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "sot:read",
             "spine:read",
             "adapter:read",
+            "config:read",
         ],
         "Read-only access to intents, audit, backups, and ITSM incidents, changes, problems, requests, CMDB, catalog, SLA policies, and knowledge (D-01; Step 4 reads added).",
     ),
@@ -243,6 +251,7 @@ pub const BUILTIN_ROLES: &[(&str, &[&str], &str)] = &[
             "spine:read",
             "spine:approve",
             "adapter:read",
+            "config:read",
         ],
         "Approves requested changes; cannot approve own requests. Step 3: holds itsm.change:approve plus itsm.change:read as a necessary companion (D-01 literal would blind the approver; see permission-matrix Step 3 decision — needs user confirmation). change:approve (AAA) and itsm.change:approve are DISTINCT permissions (matrix OPEN-6 recommendation). Holds no itsm.incident:read in Step 3. Step 4 decision (needs user confirmation): holds itsm.approval:decide (matrix OPEN-3 recommendation: one shared decide permission) plus itsm.request:read and itsm.knowledge:read as necessary companions — the same logic as the Step 3 change:read companion, since an approver cannot decide a request or knowledge-publish approval it cannot read. Holds no itsm.incident:read (matrix OPEN-8, still open).",
     ),

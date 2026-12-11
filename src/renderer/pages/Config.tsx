@@ -1,0 +1,523 @@
+import { useCallback, useEffect, useState } from "react";
+import { Badge, Button, Card, PageHeader, Select, Tabs, Textarea, TextField } from "../components/primitives";
+import { ConfirmDialog, EmptyState, ErrorState, LoadingState } from "../components/feedback";
+import { getApi, hasPermission } from "../lib/api";
+import { useToast } from "../lib/toast";
+import { navigate } from "../lib/router";
+
+/**
+ * #83 T4 Config: scoped var sets (global < country < site < role
+ * < device), Jinja renders frozen against a selector snapshot,
+ * and drift checks of rendered artifacts against observed running
+ * config. Drift is honest: clean / drifted / unknown — a device
+ * with no observed config is unknown, never clean. Proposing a
+ * drifted check creates a changeset on the spine for governed
+ * remediation; nothing is pushed from here. The engine enforces
+ * config:write; this page only presents.
+ */
+type Row = Record<string, any>;
+const api = () => getApi() as any;
+const call = (name: string, req?: any) => api()[name](req ?? {});
+const items = (res: any): Row[] => (res?.ok ? (res.data?.items ?? res.data ?? []) : []);
+
+const TABS = [
+  { id: "varSets", label: "Var Sets" },
+  { id: "renders", label: "Renders" },
+  { id: "drift", label: "Drift" },
+];
+const SCOPES = ["global", "country", "site", "role", "device"];
+const SELECTOR_FIELDS: { key: string; label: string; hint: string }[] = [
+  { key: "siteIds", label: "Site IDs", hint: "Comma-separated SoT site ids" },
+  { key: "countries", label: "Countries", hint: "Comma-separated country codes" },
+  { key: "roles", label: "Roles", hint: "Comma-separated device roles" },
+  { key: "tagsAll", label: "Tags (all must match)", hint: "Comma-separated tags" },
+  { key: "deviceIds", label: "Device IDs", hint: "Comma-separated SoT device ids" },
+  { key: "statuses", label: "Statuses", hint: "Comma-separated device statuses" },
+];
+
+function tone(status: string): any {
+  if (["clean", "succeeded", "completed", "ok", "ready"].includes(status)) return "ok";
+  if (["drifted", "failed", "error"].includes(status)) return "danger";
+  if (["running", "pending", "open"].includes(status)) return "warning";
+  return "muted"; // unknown is never green
+}
+const show = (v: any) => (v === null || v === undefined || v === "" ? "—" : String(v));
+const shortHash = (v: any) => (v ? `${String(v).slice(0, 12)}…` : "—");
+const commaList = (v: string): string[] =>
+  v.split(",").map((s) => s.trim()).filter(Boolean);
+const preStyle: React.CSSProperties = {
+  whiteSpace: "pre-wrap", wordBreak: "break-word", overflowX: "auto",
+  maxHeight: 400, overflowY: "auto", fontSize: 12,
+};
+
+interface VarForm {
+  name: string; scopeType: string; scopeKey: string;
+  vars: string; protectedKeys: string;
+}
+const blankVarForm = (): VarForm => ({
+  name: "", scopeType: "global", scopeKey: "", vars: "{}", protectedKeys: "",
+});
+interface RenderForm {
+  name: string; repo: string; commit: string; path: string;
+  selector: Record<string, string>;
+}
+const blankRenderForm = (): RenderForm => ({
+  name: "", repo: "", commit: "", path: "",
+  selector: Object.fromEntries(SELECTOR_FIELDS.map((f) => [f.key, ""])),
+});
+
+export function ConfigPage() {
+  const toast = useToast();
+  const canWrite = hasPermission("config:write");
+  const [tab, setTab] = useState("varSets");
+  const [varSets, setVarSets] = useState<Row[]>([]);
+  const [renders, setRenders] = useState<Row[]>([]);
+  const [drifts, setDrifts] = useState<Row[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  // Var sets
+  const [selectedVarSet, setSelectedVarSet] = useState<Row | null>(null);
+  const [varForm, setVarForm] = useState<VarForm>(blankVarForm());
+  const [varsError, setVarsError] = useState("");
+  const [pendingDelete, setPendingDelete] = useState(false);
+
+  // Renders
+  const [selectedRender, setSelectedRender] = useState<Row | null>(null);
+  const [renderForm, setRenderForm] = useState<RenderForm>(blankRenderForm());
+
+  // Drift
+  const [selectedDrift, setSelectedDrift] = useState<Row | null>(null);
+  const [driftRenderId, setDriftRenderId] = useState("");
+  const [driftDevices, setDriftDevices] = useState<Row[]>([]);
+  const [observed, setObserved] = useState<Record<string, string>>({});
+  const [proposeTitle, setProposeTitle] = useState("");
+
+  const load = useCallback(async () => {
+    setLoading(true); setError("");
+    const [vs, rn, dr] = await Promise.all([
+      call("configVarSetList"),
+      call("configRenderList"),
+      call("configDriftList"),
+    ]);
+    if (!vs.ok || !rn.ok || !dr.ok) {
+      setError("Could not load config (config:read required).");
+    } else {
+      setVarSets(items(vs)); setRenders(items(rn)); setDrifts(items(dr));
+    }
+    setLoading(false);
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+
+  /** Run a mutation, toast honestly, then reload all lists. */
+  const act = async (name: string, req: Row, okMsg: string) => {
+    if (busy) return null;
+    setBusy(true);
+    const res = await call(name, req);
+    setBusy(false);
+    if (!res.ok) {
+      toast.error(res.error?.message || "Engine refused");
+      await load();
+      return null;
+    }
+    toast.success(okMsg);
+    await load();
+    return res;
+  };
+
+  // ----- Var sets -----
+  const openVarSet = (v: Row) => {
+    setSelectedVarSet(v);
+    setVarsError("");
+    setVarForm({
+      name: v.name ?? "", scopeType: v.scopeType ?? "global",
+      scopeKey: v.scopeKey ?? "",
+      vars: JSON.stringify(v.vars ?? {}, null, 2),
+      protectedKeys: (v.protectedKeys ?? []).join(", "),
+    });
+  };
+  const newVarSet = () => {
+    setSelectedVarSet(null); setVarsError(""); setVarForm(blankVarForm());
+  };
+  const saveVarSet = async () => {
+    if (!varForm.name.trim()) { toast.error("Name required"); return; }
+    if (varForm.scopeType !== "global" && !varForm.scopeKey.trim()) {
+      toast.error(`Scope key required for ${varForm.scopeType} scope`); return;
+    }
+    let vars: any;
+    try {
+      vars = JSON.parse(varForm.vars || "{}");
+    } catch (e: any) {
+      setVarsError(`Invalid JSON: ${e.message}`); return;
+    }
+    if (!vars || typeof vars !== "object" || Array.isArray(vars)) {
+      setVarsError("Vars must be a JSON object, e.g. {\"ntp_server\": \"10.0.0.1\"}");
+      return;
+    }
+    setVarsError("");
+    const fields: Row = {
+      name: varForm.name.trim(), scopeType: varForm.scopeType,
+      scopeKey: varForm.scopeType === "global" ? "" : varForm.scopeKey.trim(),
+      vars, protectedKeys: commaList(varForm.protectedKeys),
+    };
+    const res = selectedVarSet
+      ? await act("configVarSetUpdate",
+          { id: selectedVarSet.id, expectedVersion: selectedVarSet.version, ...fields },
+          "Var set updated")
+      : await act("configVarSetCreate", fields, "Var set created");
+    if (res) {
+      // No varSet.get in the contract: refetch the list so the
+      // form/version reflect the engine, whatever save returned.
+      const id = res.data?.id ?? selectedVarSet?.id;
+      const list = await call("configVarSetList");
+      const fresh = items(list).find((v) => v.id === id);
+      if (fresh) { setVarSets(items(list)); openVarSet(fresh); }
+    }
+  };
+  const removeVarSet = async () => {
+    if (!selectedVarSet) return;
+    setPendingDelete(false);
+    const res = await act("configVarSetDelete", { id: selectedVarSet.id }, "Var set deleted");
+    if (res) newVarSet();
+  };
+  const setVar = (k: keyof VarForm) => (e: any) => {
+    if (k === "vars") setVarsError("");
+    setVarForm((f) => ({ ...f, [k]: e.target.value }));
+  };
+
+  // ----- Renders -----
+  const openRender = useCallback(async (id: string) => {
+    const res = await call("configRenderGet", { id });
+    if (!res.ok) { toast.error("Could not load render"); return; }
+    setSelectedRender(res.data);
+  }, [toast]);
+  const createRender = async () => {
+    const { name, repo, commit, path } = renderForm;
+    if (!name.trim() || !repo.trim() || !commit.trim() || !path.trim()) {
+      toast.error("Name, repo, commit and template path required"); return;
+    }
+    const selector: Row = {};
+    for (const f of SELECTOR_FIELDS) selector[f.key] = commaList(renderForm.selector[f.key] ?? "");
+    const res = await act("configRenderCreate", {
+      name: name.trim(), repo: repo.trim(), commit: commit.trim(),
+      path: path.trim(), selector,
+    }, "Render created");
+    if (res?.data?.id) {
+      setSelectedRender(res.data.artifacts ? res.data : null);
+      if (!res.data.artifacts) await openRender(res.data.id);
+      setRenderForm(blankRenderForm());
+    }
+  };
+
+  // ----- Drift -----
+  const openDrift = useCallback(async (id: string) => {
+    const res = await call("configDriftGet", { id });
+    if (!res.ok) { toast.error("Could not load drift check"); return; }
+    setSelectedDrift(res.data);
+    setProposeTitle("");
+  }, [toast]);
+  const pickDriftRender = async (id: string) => {
+    setDriftRenderId(id); setObserved({}); setDriftDevices([]);
+    if (!id) return;
+    const res = await call("configRenderGet", { id });
+    if (!res.ok) { toast.error("Could not load render devices"); return; }
+    setDriftDevices(res.data.artifacts ?? []);
+  };
+  const createDrift = async () => {
+    if (!driftRenderId) { toast.error("Pick a render first"); return; }
+    const observedMap: Record<string, string> = {};
+    for (const [deviceId, text] of Object.entries(observed)) {
+      if (text.trim()) observedMap[deviceId] = text;
+    }
+    if (Object.keys(observedMap).length === 0) {
+      toast.error("Paste observed running config for at least one device (blank devices stay unknown)");
+      return;
+    }
+    const res = await act("configDriftCreate",
+      { renderId: driftRenderId, observed: observedMap }, "Drift check created");
+    if (res?.data?.id) {
+      if (res.data.items) setSelectedDrift(res.data);
+      else await openDrift(res.data.id);
+    }
+  };
+  const propose = async () => {
+    if (!selectedDrift) return;
+    const req: Row = { driftId: selectedDrift.id };
+    if (proposeTitle.trim()) req.title = proposeTitle.trim();
+    const res = await act("configPropose", req, "Changeset proposed from drift");
+    if (res?.data) {
+      if (res.data.drift) setSelectedDrift(res.data.drift);
+      else await openDrift(selectedDrift.id);
+      setProposeTitle("");
+    }
+  };
+
+  const renderName = (id: string) =>
+    renders.find((r) => r.id === id)?.name ?? `${String(id).slice(0, 8)}…`;
+
+  return (
+    <div>
+      <PageHeader title="Config"
+        description="Scoped var sets, Jinja renders frozen against a device selector, and drift checks against observed running config. Unknown stays unknown — a device with no observed config is never reported clean. Proposing drift creates a governed changeset; nothing is pushed from here." />
+      <Tabs tabs={TABS} active={tab} onChange={setTab} ariaLabel="Config sections" />
+      {error ? <ErrorState title="Could not load" description={error} />
+        : loading ? <LoadingState /> : (
+        <>
+          {tab === "varSets" ? (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", gap: 16, alignItems: "start" }}>
+              <Card>
+                <h2>Var sets ({varSets.length})</h2>
+                {varSets.length === 0
+                  ? <EmptyState title="No var sets yet"
+                      description={canWrite ? "Create one in the form — start with a global set." : "config:write is required to create one."} />
+                  : <table className="data-table"><thead><tr>
+                      <th>Name</th><th>Scope</th><th>Keys</th><th>Protected</th><th>Version</th><th>Updated</th>
+                    </tr></thead>
+                    <tbody>{varSets.map((v) => (
+                      <tr key={v.id} onClick={() => openVarSet(v)} style={{ cursor: "pointer" }}>
+                        <td>{v.name}<br /><small>by {show(v.createdBy)}</small></td>
+                        <td><Badge tone="info">{v.scopeType}</Badge>
+                          {v.scopeKey ? <><br /><small><code>{v.scopeKey}</code></small></> : null}</td>
+                        <td>{Object.keys(v.vars ?? {}).length}</td>
+                        <td>{(v.protectedKeys ?? []).length
+                          ? (v.protectedKeys as string[]).join(", ") : "—"}</td>
+                        <td>{show(v.version)}</td>
+                        <td>{show(v.updatedAt ?? v.createdAt)}</td>
+                      </tr>))}</tbody></table>}
+                {canWrite ? <div style={{ marginTop: 12 }}>
+                  <Button onClick={newVarSet}>New var set</Button></div> : null}
+              </Card>
+              <Card>
+                <h2>{selectedVarSet ? selectedVarSet.name : "New var set"}</h2>
+                <TextField id="config-varset-name" label="Name" required value={varForm.name}
+                  disabled={!canWrite} onChange={setVar("name")} />
+                <Select id="config-varset-scope" label="Scope" value={varForm.scopeType}
+                  disabled={!canWrite} onChange={setVar("scopeType")}>
+                  {SCOPES.map((s) => <option key={s} value={s}>{s}</option>)}
+                </Select>
+                <TextField id="config-varset-scope-key" label="Scope key"
+                  required={varForm.scopeType !== "global"}
+                  value={varForm.scopeKey}
+                  disabled={!canWrite || varForm.scopeType === "global"}
+                  onChange={setVar("scopeKey")}
+                  hint={varForm.scopeType === "global"
+                    ? "Global sets have no scope key."
+                    : `The ${varForm.scopeType} this set applies to (country code, site/role/device id).`} />
+                <Textarea id="config-varset-vars" label="Vars (JSON object)" rows={10}
+                  value={varForm.vars} disabled={!canWrite} error={varsError || undefined}
+                  onChange={setVar("vars")} placeholder={'{\n  "ntp_server": "10.0.0.1"\n}'} />
+                <TextField id="config-varset-protected" label="Protected keys"
+                  value={varForm.protectedKeys} disabled={!canWrite}
+                  onChange={setVar("protectedKeys")}
+                  hint="Comma-separated keys lower scopes may not override." />
+                {canWrite ? (
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
+                    <Button variant="primary" loading={busy} onClick={() => void saveVarSet()}>
+                      {selectedVarSet ? "Save changes" : "Create var set"}</Button>
+                    {selectedVarSet
+                      ? <Button variant="danger" loading={busy}
+                          onClick={() => setPendingDelete(true)}>Delete</Button> : null}
+                  </div>
+                ) : <p><small>Read-only: config:write is required to change var sets.</small></p>}
+                {selectedVarSet ? <p><small>Version {show(selectedVarSet.version)} ·
+                  created by {show(selectedVarSet.createdBy)} at {show(selectedVarSet.createdAt)}</small></p> : null}
+              </Card>
+            </div>
+          ) : null}
+
+          {tab === "renders" ? (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", gap: 16, alignItems: "start" }}>
+              <div>
+                <Card>
+                  <h2>Renders ({renders.length})</h2>
+                  {renders.length === 0
+                    ? <EmptyState title="No renders yet"
+                        description={canWrite ? "Render a Jinja template from a repo commit against a device selector." : "config:write is required to create one."} />
+                    : <table className="data-table"><thead><tr>
+                        <th>Name</th><th>Template</th><th>Status</th><th>Devices</th><th>Created</th>
+                      </tr></thead>
+                      <tbody>{renders.map((r) => (
+                        <tr key={r.id} onClick={() => void openRender(r.id)} style={{ cursor: "pointer" }}>
+                          <td>{r.name}<br /><small>by {show(r.createdBy)}</small></td>
+                          <td><code>{show(r.repo)}@{shortHash(r.commit)}</code>
+                            <br /><small><code>{show(r.path)}</code></small></td>
+                          <td><Badge tone={tone(r.status)}>{r.status ?? "unknown"}</Badge></td>
+                          <td>{(r.frozenDeviceIds ?? r.artifacts ?? []).length}</td>
+                          <td>{show(r.createdAt)}</td>
+                        </tr>))}</tbody></table>}
+                </Card>
+                {selectedRender ? (
+                  <Card>
+                    <h2>{selectedRender.name}{" "}
+                      <Badge tone={tone(selectedRender.status)}>{selectedRender.status ?? "unknown"}</Badge></h2>
+                    <p><small>
+                      <code>{show(selectedRender.repo)}@{show(selectedRender.commit)}</code> ·
+                      {" "}<code>{show(selectedRender.path)}</code><br />
+                      Template: <code>{shortHash(selectedRender.templateHash)}</code> ·
+                      Snapshot: <code>{shortHash(selectedRender.snapshotHash)}</code> ·
+                      Devices frozen: {(selectedRender.frozenDeviceIds ?? []).length}<br />
+                      Selector: <code>{JSON.stringify(selectedRender.selector ?? {})}</code>
+                    </small></p>
+                    {(selectedRender.artifacts ?? []).length === 0
+                      ? <p>No artifacts — the selector matched no devices, or the render has not produced any yet.</p>
+                      : (selectedRender.artifacts as Row[]).map((a) => (
+                        <details key={a.id ?? a.deviceId} style={{ marginTop: 10 }}>
+                          <summary>{a.deviceName ?? a.deviceId}{" "}
+                            <small>artifact <code>{shortHash(a.artifactHash)}</code> ·
+                            vars <code>{shortHash(a.varsHash)}</code></small></summary>
+                          <h3>Rendered config</h3>
+                          <pre style={preStyle}>{a.content ?? ""}</pre>
+                          <h3>Vars</h3>
+                          <pre style={preStyle}>{JSON.stringify(a.vars ?? {}, null, 2)}</pre>
+                          {a.provenance ? <>
+                            <h3>Provenance</h3>
+                            <pre style={preStyle}>{typeof a.provenance === "string"
+                              ? a.provenance : JSON.stringify(a.provenance, null, 2)}</pre>
+                          </> : null}
+                        </details>))}
+                  </Card>
+                ) : null}
+              </div>
+              <Card>
+                <h2>New render</h2>
+                <TextField id="config-render-name" label="Name" required value={renderForm.name}
+                  disabled={!canWrite}
+                  onChange={(e: any) => setRenderForm((f) => ({ ...f, name: e.target.value }))} />
+                <TextField id="config-render-repo" label="Repo" required value={renderForm.repo}
+                  disabled={!canWrite}
+                  onChange={(e: any) => setRenderForm((f) => ({ ...f, repo: e.target.value }))} />
+                <TextField id="config-render-commit" label="Commit" required value={renderForm.commit}
+                  disabled={!canWrite}
+                  onChange={(e: any) => setRenderForm((f) => ({ ...f, commit: e.target.value }))} />
+                <TextField id="config-render-path" label="Template path" required value={renderForm.path}
+                  disabled={!canWrite} placeholder="templates/router.j2"
+                  onChange={(e: any) => setRenderForm((f) => ({ ...f, path: e.target.value }))} />
+                <p><small>Selector — comma-separated lists; empty means unconstrained.
+                  The matched device set is frozen into the render.</small></p>
+                {SELECTOR_FIELDS.map((f) => (
+                  <TextField key={f.key} id={`config-render-selector-${f.key}`}
+                    label={f.label} hint={f.hint} value={renderForm.selector[f.key] ?? ""}
+                    disabled={!canWrite}
+                    onChange={(e: any) => setRenderForm((prev) => ({
+                      ...prev, selector: { ...prev.selector, [f.key]: e.target.value },
+                    }))} />
+                ))}
+                {canWrite ? (
+                  <div style={{ marginTop: 12 }}>
+                    <Button variant="primary" loading={busy} onClick={() => void createRender()}>
+                      Create render</Button>
+                  </div>
+                ) : <p><small>Read-only: config:write is required to create renders.</small></p>}
+              </Card>
+            </div>
+          ) : null}
+
+          {tab === "drift" ? (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", gap: 16, alignItems: "start" }}>
+              <div>
+                <Card>
+                  <h2>Drift checks ({drifts.length})</h2>
+                  {drifts.length === 0
+                    ? <EmptyState title="No drift checks yet"
+                        description={canWrite ? "Pick a render and paste observed running config to compare." : "config:write is required to create one."} />
+                    : <table className="data-table"><thead><tr>
+                        <th>Render</th><th>Status</th><th>Devices</th><th>Changeset</th><th>Created</th>
+                      </tr></thead>
+                      <tbody>{drifts.map((d) => {
+                        const list: Row[] = d.items ?? [];
+                        const count = (s: string) => list.filter((i) => i.status === s).length;
+                        return (
+                          <tr key={d.id} onClick={() => void openDrift(d.id)} style={{ cursor: "pointer" }}>
+                            <td>{renderName(d.renderId)}<br /><small>by {show(d.createdBy)}</small></td>
+                            <td><Badge tone={tone(d.status)}>{d.status ?? "unknown"}</Badge></td>
+                            <td>{list.length
+                              ? <small>{count("clean")} clean · {count("drifted")} drifted · {count("unknown")} unknown</small>
+                              : "—"}</td>
+                            <td>{d.changesetId ? <code>{shortHash(d.changesetId)}</code> : "—"}</td>
+                            <td>{show(d.createdAt)}</td>
+                          </tr>);
+                      })}</tbody></table>}
+                </Card>
+                {selectedDrift ? (
+                  <Card>
+                    <h2>Drift: {renderName(selectedDrift.renderId)}{" "}
+                      <Badge tone={tone(selectedDrift.status)}>{selectedDrift.status ?? "unknown"}</Badge></h2>
+                    <p><small>Checked by {show(selectedDrift.createdBy)} at {show(selectedDrift.createdAt)}
+                      {selectedDrift.changesetId
+                        ? <> · Changeset <code>{selectedDrift.changesetId}</code></> : null}</small></p>
+                    {(selectedDrift.items ?? []).length === 0
+                      ? <p>No device results in this check.</p>
+                      : (selectedDrift.items as Row[]).map((i) => (
+                        <details key={i.deviceId} style={{ marginTop: 10 }}
+                          open={i.status === "drifted"}>
+                          <summary>{i.deviceName ?? i.deviceId}{" "}
+                            <Badge tone={tone(i.status)}>{i.status ?? "unknown"}</Badge>{" "}
+                            <small>artifact <code>{shortHash(i.artifactHash)}</code> ·
+                            observed <code>{shortHash(i.observedHash)}</code></small></summary>
+                          {i.diff
+                            ? <pre style={preStyle}>{i.diff}</pre>
+                            : <p><small>{i.status === "clean"
+                                ? "Observed config matches the rendered artifact."
+                                : i.status === "unknown"
+                                  ? "No observed config — status is unknown, not clean."
+                                  : "No diff recorded."}</small></p>}
+                        </details>))}
+                    {canWrite && !selectedDrift.changesetId ? (
+                      <div style={{ marginTop: 16 }}>
+                        <TextField id="config-propose-title" label="Changeset title (optional)"
+                          value={proposeTitle}
+                          onChange={(e: any) => setProposeTitle(e.target.value)} />
+                        <Button variant="primary" loading={busy} onClick={() => void propose()}>
+                          Propose changeset</Button>
+                        <p><small>Creates a draft changeset on the spine for governed
+                          remediation — approval and execution happen there.</small></p>
+                      </div>
+                    ) : null}
+                    {selectedDrift.changesetId ? (
+                      <div style={{ marginTop: 12 }}>
+                        <Button onClick={() => navigate("/app/spine")}>Open Changesets</Button>
+                      </div>
+                    ) : null}
+                    {!canWrite ? <p><small>Read-only: config:write is required to propose a changeset.</small></p> : null}
+                  </Card>
+                ) : null}
+              </div>
+              <Card>
+                <h2>New drift check</h2>
+                <Select id="config-drift-render" label="Render" value={driftRenderId}
+                  disabled={!canWrite} onChange={(e: any) => void pickDriftRender(e.target.value)}>
+                  <option value="">—</option>
+                  {renders.map((r) => (
+                    <option key={r.id} value={r.id}>{r.name} ({r.status ?? "unknown"})</option>
+                  ))}
+                </Select>
+                {driftRenderId && driftDevices.length === 0
+                  ? <p><small>This render has no artifacts to compare against.</small></p> : null}
+                {driftDevices.map((a) => (
+                  <Textarea key={a.deviceId} id={`config-drift-observed-${a.deviceId}`}
+                    label={`Observed running config — ${a.deviceName ?? a.deviceId}`}
+                    rows={6} value={observed[a.deviceId] ?? ""} disabled={!canWrite}
+                    hint="Leave blank to leave this device unknown."
+                    onChange={(e: any) => setObserved((o) => ({ ...o, [a.deviceId]: e.target.value }))} />
+                ))}
+                {canWrite ? (
+                  <div style={{ marginTop: 12 }}>
+                    <Button variant="primary" loading={busy} disabled={!driftRenderId}
+                      onClick={() => void createDrift()}>Run drift check</Button>
+                  </div>
+                ) : <p><small>Read-only: config:write is required to run drift checks.</small></p>}
+              </Card>
+            </div>
+          ) : null}
+        </>
+      )}
+      <ConfirmDialog open={pendingDelete} title="Delete var set?"
+        description={selectedVarSet
+          ? `${selectedVarSet.name} (${selectedVarSet.scopeType}${selectedVarSet.scopeKey ? ` ${selectedVarSet.scopeKey}` : ""}) will be removed. Future renders will no longer see its vars. This cannot be undone.`
+          : ""}
+        confirmLabel="Delete" loading={busy}
+        onCancel={() => setPendingDelete(false)} onConfirm={() => void removeVarSet()} />
+    </div>
+  );
+}

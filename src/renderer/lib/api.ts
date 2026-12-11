@@ -840,6 +840,17 @@ export interface RendererApi {
   adapterConflictList(req?: any): Promise<ApiResult<any>>;
   adapterConflictResolve(req?: any): Promise<ApiResult<any>>;
   adapterSyncRunList(req?: any): Promise<ApiResult<any>>;
+  configVarSetList(req?: any): Promise<ApiResult<any>>;
+  configVarSetCreate(req?: any): Promise<ApiResult<any>>;
+  configVarSetUpdate(req?: any): Promise<ApiResult<any>>;
+  configVarSetDelete(req?: any): Promise<ApiResult<any>>;
+  configRenderCreate(req?: any): Promise<ApiResult<any>>;
+  configRenderList(req?: any): Promise<ApiResult<any>>;
+  configRenderGet(req?: any): Promise<ApiResult<any>>;
+  configDriftCreate(req?: any): Promise<ApiResult<any>>;
+  configDriftList(req?: any): Promise<ApiResult<any>>;
+  configDriftGet(req?: any): Promise<ApiResult<any>>;
+  configPropose(req?: any): Promise<ApiResult<any>>;
   createApiToken(req?: any): Promise<ApiResult<any>>;
   listApiTokens(req?: any): Promise<ApiResult<any>>;
   revokeApiToken(req?: any): Promise<ApiResult<any>>;
@@ -3311,6 +3322,17 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     adapterConflictList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterConflictList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterConflictResolve: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterConflictResolve({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterSyncRunList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterSyncRunList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    configVarSetList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    configVarSetCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    configVarSetUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    configVarSetDelete: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetDelete({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    configRenderCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configRenderCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    configRenderList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configRenderList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    configRenderGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configRenderGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    configDriftCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configDriftCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    configDriftList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configDriftList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    configDriftGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configDriftGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    configPropose: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configPropose({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     createApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).createApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listApiTokens: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listApiTokens({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     revokeApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).revokeApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

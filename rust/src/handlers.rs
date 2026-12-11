@@ -720,6 +720,11 @@ pub const KNOWN_METHODS: &[&str] = &[
     "adapter.update","adapter.delete","adapter.health.check","adapter.sync",
     "adapter.binding.list","adapter.conflict.list","adapter.conflict.resolve",
     "adapter.syncRun.list",
+    // Config #83 T4 (11 methods; docs/schema/14-config.md)
+    "config.varSet.list","config.varSet.create","config.varSet.update",
+    "config.varSet.delete","config.render.create","config.render.list",
+    "config.render.get","config.drift.create","config.drift.list",
+    "config.drift.get","config.propose",
 ];
 
 pub fn is_known_method(method: &str) -> bool {
@@ -758,6 +763,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
     }
     if method.starts_with("adapter.") {
         return crate::adapters::dispatch(engine, method, params);
+    }
+    if method.starts_with("config.") {
+        return crate::config::dispatch(engine, method, params);
     }
     if method.starts_with("git.") {
         return crate::git::dispatch(engine, method, params);
