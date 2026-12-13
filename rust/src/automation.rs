@@ -718,3 +718,13 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
         _ => Err(ApiError::validation(format!("unknown automation method {method}"))),
     }
 }
+
+#[cfg(test)]
+mod fixture_tests_89 {
+    #[test]
+    fn demo_readonly_fixture_89() {
+        let c = include_str!("../../examples/playbooks/demo-readonly.yml");
+        let m = super::scan_playbook(c).expect("fixture passes scan");
+        assert!(m.contains(&"ping".to_string()));
+    }
+}

@@ -70,3 +70,5 @@ RPC: `config.varSet.list/create/update/delete`,
 `config.propose` (11 methods).
 REST: `GET /api/v1/config/renders[/{id}]` under `config:read`.
 GUI: `/app/config` (Var Sets / Renders / Drift tabs).
+
+Drift propose templateRef format `repo @ commit : path` (spaced, #90 — unspaced tripped secret scan).

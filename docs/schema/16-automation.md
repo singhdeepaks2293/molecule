@@ -106,3 +106,5 @@ No real local execution until the EE sandbox runner is wired;
 no AWX cancel/stdout fetch; no mutating playbooks (by design
 in v1 — config change goes through T5 config-push); no secret
 vars; synchronous execution inherited from the spine.
+
+Demo fixture: `examples/playbooks/demo-readonly.yml` (hosts + ping/debug) passes read-only scan; use as pinned playbook path for DemoCorp.

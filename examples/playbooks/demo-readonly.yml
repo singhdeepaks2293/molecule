@@ -1,0 +1,10 @@
+# DemoCorp read-only fixture (#89): passes automation scan (hosts + allowlisted modules only).
+- name: DemoCorp read-only facts
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Ping device
+      ping:
+    - name: Show demo marker
+      debug:
+        msg: "democorp readonly"

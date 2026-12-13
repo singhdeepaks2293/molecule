@@ -449,6 +449,12 @@ mod tests {
     }
 
     #[test]
+    fn drift_template_ref_not_secret_shaped_90() {
+        // #90: repo @ 40hex : path (spaced) must pass; unspaced was long-token FP.
+        let v = json!({"templateRef": "live-test @ 2980243dbd2980243dbd2980243dbd2980243dbd : README.md"});
+        assert!(scan_json(&v, "changeset").is_ok());
+    }
+    #[test]
     fn audit_content_boundary_rejects_and_caps() {
         assert!(validate_audit_content("admin", "login", "user", "success", "ok").is_ok());
         assert!(validate_audit_content(

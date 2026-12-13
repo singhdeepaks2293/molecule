@@ -131,6 +131,13 @@ export function InventoryPage() {
     setItems((prev) => prev.filter((i) => i.id !== item.id));
     toast.success(`Deleted ${item.name}`);
   };
+  const collect = async () => {
+    if (!selected || busy) return; setBusy(true);
+    const res = await getApi().submitRelayJob({ capability: "inventory.collect", targetCiId: selected.id, idempotencyKey: `collect-${selected.id}-${Date.now()}` });
+    setBusy(false);
+    if (!res.ok) { toast.error(`Collect refused: ${safeInventoryError(res.error.code)} (needs Relay endpoint/credential for this CI)`); return; }
+    toast.success(`inventory.collect submitted (${res.data.state}); platform facts update on completion, then checks can run`);
+  };
   const pick = (item: InventoryItem) => {
     setSelected(item);
     setEditDeclared(JSON.stringify(item.declared, null, 2));
@@ -229,6 +236,9 @@ export function InventoryPage() {
               ) : (
                 <p className="form-note">No observed fields recorded. Observed state is supplied by authorized ingestion/automation, not edited here, and only allowlisted normalized fields are shown.</p>
               )}
+              <h4>Platform collect (#88)</h4>
+              <p className="form-note">Runs inventory.collect via Relay for CI {selected.id}; requires endpoint + device credential in vault. Without platform facts, checks refuse.</p>
+              <Button onClick={() => void collect()} disabled={busy}>Collect platform</Button>{" "}
               <Button onClick={() => setSelected(null)}>Close inspector</Button>
             </Card>
           ) : (

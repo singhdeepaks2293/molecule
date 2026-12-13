@@ -648,7 +648,7 @@ fn propose(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         "Config remediation: {} ({} devices)", render["name"].as_str().unwrap_or("render"), targets.len()));
     let cs = crate::spine::dispatch_as(e, "spine.changeset.create", &json!({
         "title": title, "driver": "config-push", "maxFailPercent": 0,
-        "templateRef": format!("{}@{}:{}",
+        "templateRef": format!("{} @ {} : {}",
             render["repo"].as_str().unwrap_or_default(),
             render["commit"].as_str().unwrap_or_default(),
             render["path"].as_str().unwrap_or_default()),
