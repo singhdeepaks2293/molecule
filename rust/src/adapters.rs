@@ -367,6 +367,16 @@ fn http_get(e: &Engine, cfg: &AdapterCfg, path_and_query: &str,
 fn http_request(e: &Engine, cfg: &AdapterCfg, method: &str, path_and_query: &str,
                 body: Option<&Value>, timeout_secs: u64)
     -> Result<(u16, Value), ApiError> {
+    let (code, body, _etag) = http_request_h(e, cfg, method, path_and_query, body, timeout_secs, &[])?;
+    Ok((code, body))
+}
+/// Like http_request plus caller headers (If-Match/If-None-Match)
+/// and the response ETag (T7 writeback CAS). StatusCode errors
+/// lose headers in ureq, so a 412 arrives with etag=None.
+fn http_request_h(e: &Engine, cfg: &AdapterCfg, method: &str, path_and_query: &str,
+                body: Option<&Value>, timeout_secs: u64,
+                extra_headers: &[(String, String)])
+    -> Result<(u16, Value, Option<String>), ApiError> {
     check_url_policy(&cfg.base, cfg.allow_private, cfg.allow_insecure, true)?;
     let url = format!("{}{}{}", cfg.base.origin(), cfg.base.base_path, path_and_query);
     let agent = ureq::Agent::config_builder()
@@ -404,8 +414,10 @@ fn http_request(e: &Engine, cfg: &AdapterCfg, method: &str, path_and_query: &str
             _ => return Err(ApiError::validation("unknown authScheme")),
         });
     }
-    let result = if method == "POST" {
-        let mut req = agent.post(&url).header("Content-Type", "application/json");
+    headers.extend(extra_headers.iter().cloned());
+    let result = if method == "POST" || method == "PATCH" {
+        let mut req = if method == "PATCH" { agent.patch(&url) } else { agent.post(&url) }
+            .header("Content-Type", "application/json");
         for (k, v) in &headers { req = req.header(k, v); }
         req.send(body.cloned().unwrap_or_else(|| json!({})).to_string().as_str())
     } else {
@@ -421,11 +433,47 @@ fn http_request(e: &Engine, cfg: &AdapterCfg, method: &str, path_and_query: &str
                 .map_err(|err| ApiError::validation(format!("adapter response unreadable/too large: {err}")))?;
             let body = if bytes.is_empty() { Value::Null }
                 else { serde_json::from_slice(&bytes).unwrap_or(Value::Null) };
-            Ok((status, body))
+            let etag = res.headers().get("etag")
+                .and_then(|v| v.to_str().ok()).map(|v| v.to_string());
+            Ok((status, body, etag))
         }
-        Err(ureq::Error::StatusCode(code)) => Ok((code, Value::Null)),
+        Err(ureq::Error::StatusCode(code)) => Ok((code, Value::Null, None)),
         Err(err) => Err(ApiError::validation(format!("adapter request failed: {err}"))),
     }
+}
+
+/// #83 T7: is this adapter a real (enabled + credentialled)
+/// NetBox connection? A disabled adapter is explicitly not
+/// live: writeback uses the honest lab-simulated transport,
+/// never a silent real write.
+pub fn netbox_transport(e: &Engine, adapter_id: &str) -> Result<Value, ApiError> {
+    let cfg = adapter_cfg(e, adapter_id)?;
+    if cfg.ty != "netbox" {
+        return Err(ApiError::validation("writeback v1 is NetBox only"));
+    }
+    let real = cfg.enabled && cfg.auth_scheme != "none" && cfg.vault_ref.is_some();
+    Ok(json!({"adapterId": cfg.id, "slug": cfg.slug, "enabled": cfg.enabled,
+              "real": real, "transport": if real { "netbox-adapter" } else { "lab-simulated" }}))
+}
+/// GET one NetBox object; returns {status, body, etag}.
+pub fn netbox_get_object(e: &Engine, adapter_id: &str, path: &str,
+                         if_none_match: Option<&str>) -> Result<Value, ApiError> {
+    let cfg = adapter_cfg(e, adapter_id)?;
+    let extra: Vec<(String,String)> = if_none_match
+        .map(|t| vec![("If-None-Match".into(), t.to_string())]).unwrap_or_default();
+    let (code, body, etag) = http_request_h(e, &cfg, "GET", path, None, 30, &extra)?;
+    Ok(json!({"status": code, "body": body, "etag": etag}))
+}
+/// PATCH custom_fields only, with If-Match CAS. Transport error
+/// is Err (caller maps to UNKNOWN: the write may have landed).
+pub fn netbox_patch_custom_fields(e: &Engine, adapter_id: &str, path: &str,
+                                  custom_fields: &Value, if_match: &str)
+    -> Result<Value, ApiError> {
+    let cfg = adapter_cfg(e, adapter_id)?;
+    let (code, body, etag) = http_request_h(e, &cfg, "PATCH", path,
+        Some(&json!({"custom_fields": custom_fields})), 30,
+        &[("If-Match".into(), if_match.to_string())])?;
+    Ok(json!({"status": code, "body": body, "etag": etag}))
 }
 
 /// #83 T6 AWX launch + poll through the adapter connection.

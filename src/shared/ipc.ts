@@ -1164,6 +1164,20 @@ export type MoleculeMethod =
   | "automation.plan.list"
   | "automation.plan.get"
   | "automation.record.list"
+  | "writeback.status"
+  | "writeback.field.register"
+  | "writeback.field.list"
+  | "writeback.binding.confirm"
+  | "writeback.binding.list"
+  | "writeback.binding.revoke"
+  | "writeback.probe"
+  | "writeback.labObject.upsert"
+  | "writeback.proposal.create"
+  | "writeback.proposal.list"
+  | "writeback.proposal.get"
+  | "writeback.outbox.list"
+  | "writeback.reconcile"
+  | "writeback.compensate"
   | "git.repo.list"
   | "git.repo.get"
   | "git.repo.create"
@@ -1890,6 +1904,20 @@ export interface MoleculeApi {
   automationPlanList(req: any): Promise<ApiResult<any>>;
   automationPlanGet(req: any): Promise<ApiResult<any>>;
   automationRecordList(req: any): Promise<ApiResult<any>>;
+  writebackStatus(req: any): Promise<ApiResult<any>>;
+  writebackFieldRegister(req: any): Promise<ApiResult<any>>;
+  writebackFieldList(req: any): Promise<ApiResult<any>>;
+  writebackBindingConfirm(req: any): Promise<ApiResult<any>>;
+  writebackBindingList(req: any): Promise<ApiResult<any>>;
+  writebackBindingRevoke(req: any): Promise<ApiResult<any>>;
+  writebackProbe(req: any): Promise<ApiResult<any>>;
+  writebackLabObjectUpsert(req: any): Promise<ApiResult<any>>;
+  writebackProposalCreate(req: any): Promise<ApiResult<any>>;
+  writebackProposalList(req: any): Promise<ApiResult<any>>;
+  writebackProposalGet(req: any): Promise<ApiResult<any>>;
+  writebackOutboxList(req: any): Promise<ApiResult<any>>;
+  writebackReconcile(req: any): Promise<ApiResult<any>>;
+  writebackCompensate(req: any): Promise<ApiResult<any>>;
   getQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: { sessionId: string } & QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { sessionId: string; id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;

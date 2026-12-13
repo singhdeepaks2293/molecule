@@ -731,6 +731,12 @@ pub const KNOWN_METHODS: &[&str] = &[
     // Automation #83 T6 (5 methods; docs/schema/16-automation.md)
     "automation.status","automation.plan.create","automation.plan.list",
     "automation.plan.get","automation.record.list",
+    // Writeback #83 T7 (14 methods; docs/schema/17-writeback.md)
+    "writeback.status","writeback.field.register","writeback.field.list",
+    "writeback.binding.confirm","writeback.binding.list","writeback.binding.revoke",
+    "writeback.probe","writeback.labObject.upsert","writeback.proposal.create",
+    "writeback.proposal.list","writeback.proposal.get","writeback.outbox.list",
+    "writeback.reconcile","writeback.compensate",
 ];
 
 pub fn is_known_method(method: &str) -> bool {
@@ -778,6 +784,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
     }
     if method.starts_with("automation.") {
         return crate::automation::dispatch(engine, method, params);
+    }
+    if method.starts_with("writeback.") {
+        return crate::writeback::dispatch(engine, method, params);
     }
     if method.starts_with("git.") {
         return crate::git::dispatch(engine, method, params);

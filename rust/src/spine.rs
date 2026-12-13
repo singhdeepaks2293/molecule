@@ -46,7 +46,7 @@ pub const PERM_READ: &str = "spine:read";
 pub const PERM_WRITE: &str = "spine:write";
 pub const PERM_APPROVE: &str = "spine:approve";
 pub const PERM_ADMIN: &str = "spine:admin";
-pub const DRIVERS: &[&str] = &["noop", "config-push", "ansible-local", "awx-remote"];
+pub const DRIVERS: &[&str] = &["noop", "config-push", "ansible-local", "awx-remote", "netbox-writeback"];
 
 fn s(p: &Value, k: &str) -> Option<String> {
     p.get(k).and_then(|v| v.as_str()).map(|x| x.to_string())
@@ -225,7 +225,7 @@ fn create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let driver = s(p, "driver").unwrap_or_else(|| "noop".into());
     if !DRIVERS.contains(&driver.as_str()) {
         return Err(ApiError::validation(format!(
-            "driver {driver} not available (noop|config-push|ansible-local|awx-remote)")));
+            "driver {driver} not available (noop|config-push|ansible-local|awx-remote|netbox-writeback)")));
     }
     let max_fail = p.get("maxFailPercent").and_then(|v| v.as_i64()).unwrap_or(0);
     if !(0..=100).contains(&max_fail) {
@@ -272,6 +272,10 @@ fn create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     if driver == "ansible-local" || driver == "awx-remote" {
         let payloads: Vec<Value> = parsed.iter().map(|x| x.4.clone()).collect();
         crate::automation::validate_create(&driver, max_fail, &payloads)?;
+    }
+    if driver == "netbox-writeback" {
+        let payloads: Vec<Value> = parsed.iter().map(|x| x.4.clone()).collect();
+        crate::writeback::validate_create(max_fail, &payloads)?;
     }
     // idempotency: same actor+key+request replays, different request 422
     let request_hash = crate::sot::canonical_hash(&json!({
@@ -599,6 +603,9 @@ fn run_start(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         } else if driver_name == "ansible-local" || driver_name == "awx-remote" {
             let out = crate::automation::execute(e, &ctx, &cs, t, &run_id);
             (out.state, out.code, out.message, out.evidence)
+        } else if driver_name == "netbox-writeback" {
+            let out = crate::writeback::execute(e, &ctx, &cs, t, &run_id);
+            (out.state, out.code, out.message, out.evidence)
         } else {
             let simulate = t["payload"].get("simulate").and_then(|v| v.as_str()).unwrap_or("ok");
             let (state, code, message) = match simulate {
@@ -897,6 +904,9 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
                 {"name":"ansible-local","available":true,"touchesDevices":false,
                  "simulated":true,"transport":"lab-simulated","readOnly":true,
                  "description":"#83 T6 lightweight AWX read-only: git-pinned scanned playbook, frozen inventory, typed vars, EE digest; lab-simulated runner (EE sandbox not wired)"},
+                {"name":"netbox-writeback","available":true,"touchesDevices":false,
+                 "simulated":false,"transport":"netbox-adapter|lab-simulated",
+                 "description":"#83 T7 governed NetBox update-only single-object molecule_* custom fields; ETag CAS probe blocks unproven, 60m approval, durable outbox + read-back; lab-simulated without vault-ref credential"},
                 {"name":"awx-remote","available":true,"touchesDevices":true,
                  "simulated":false,"transport":"awx-adapter","readOnly":true,
                  "description":"#83 T6 external AWX read-only: job-template launch + poll via adapter connection, unknown on poll ambiguity"},

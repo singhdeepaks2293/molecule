@@ -26,6 +26,7 @@ const TABS = [
   { id: "drift", label: "Drift" },
   { id: "push", label: "Push" },
   { id: "automation", label: "Automation" },
+  { id: "writeback", label: "Writeback" },
 ];
 const SCOPES = ["global", "country", "site", "role", "device"];
 const SELECTOR_FIELDS: { key: string; label: string; hint: string }[] = [
@@ -74,6 +75,8 @@ export function ConfigPage() {
   const canPushWrite = hasPermission("push:write");
   const canPushAdmin = hasPermission("push:admin");
   const canAutomationWrite = hasPermission("automation:write");
+  const canWritebackWrite = hasPermission("writeback:write");
+  const canWritebackAdmin = hasPermission("writeback:admin");
   const [tab, setTab] = useState("varSets");
   const [varSets, setVarSets] = useState<Row[]>([]);
   const [renders, setRenders] = useState<Row[]>([]);
@@ -109,6 +112,17 @@ export function ConfigPage() {
   const [autoStatus, setAutoStatus] = useState<Row | null>(null);
   const [autoPlans, setAutoPlans] = useState<Row[]>([]);
   const [autoRecords, setAutoRecords] = useState<Row[]>([]);
+  // Writeback (T7, NetBox molecule_* only)
+  const [wbStatus, setWbStatus] = useState<Row | null>(null);
+  const [wbFields, setWbFields] = useState<Row[]>([]);
+  const [wbBindings, setWbBindings] = useState<Row[]>([]);
+  const [wbProposals, setWbProposals] = useState<Row[]>([]);
+  const [wbOutbox, setWbOutbox] = useState<Row[]>([]);
+  const [wbForm, setWbForm] = useState({
+    adapterId: "", fieldName: "molecule_owner", valueType: "string",
+    deviceId: "", externalPk: "", bindingId: "", changes: "{}",
+    labFields: "{}",
+  });
   const [planForm, setPlanForm] = useState({
     name: "", driver: "ansible-local", repo: "", commit: "", path: "playbook.yml",
     eeImage: "", eeDigest: "", deviceIds: "", adapterId: "", jobTemplateId: "",
@@ -117,7 +131,7 @@ export function ConfigPage() {
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
-    const [vs, rn, dr, ps, pr, ld, as, ap, ar] = await Promise.all([
+    const [vs, rn, dr, ps, pr, ld, as, ap, ar, ws, wf, wb, wp, wo] = await Promise.all([
       call("configVarSetList"),
       call("configRenderList"),
       call("configDriftList"),
@@ -127,6 +141,11 @@ export function ConfigPage() {
       call("automationStatus"),
       call("automationPlanList", { limit: 50 }),
       call("automationRecordList", { limit: 50 }),
+      call("writebackStatus"),
+      call("writebackFieldList", { limit: 50 }),
+      call("writebackBindingList", { limit: 50 }),
+      call("writebackProposalList", { limit: 50 }),
+      call("writebackOutboxList", { limit: 50 }),
     ]);
     if (!vs.ok || !rn.ok || !dr.ok) {
       setError("Could not load config (config:read required).");
@@ -138,6 +157,11 @@ export function ConfigPage() {
       if (as.ok) setAutoStatus(as.data);
       if (ap.ok) setAutoPlans(items(ap));
       if (ar.ok) setAutoRecords(items(ar));
+      if (ws.ok) setWbStatus(ws.data);
+      if (wf.ok) setWbFields(items(wf));
+      if (wb.ok) setWbBindings(items(wb));
+      if (wp.ok) setWbProposals(items(wp));
+      if (wo.ok) setWbOutbox(items(wo));
     }
     setLoading(false);
   }, []);
@@ -746,6 +770,159 @@ export function ConfigPage() {
                   <p><small>Run a plan via Changesets: driver = plan driver, target payload
                     {"{ planId, planHash }"} per frozen device, max-fail 0.</small></p>
                 </>) : <p><small>Read-only: automation:write is required to create plans.</small></p>}
+              </Card>
+            </div>
+          ) : null}
+
+          {tab === "writeback" ? (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", gap: 16, alignItems: "start" }}>
+              <div>
+                <Card>
+                  <h2>Writeback — governed NetBox (T7)</h2>
+                  <p><small>Update-only, single object, registered <strong>molecule_*</strong>
+                    custom fields only — never ordinary fields, create/delete or bulk.
+                    Human-confirmed PK binding, immutable manifest + dry-run, spine
+                    approval with a 60-minute execution window, ETag/If-Match CAS
+                    (unproven blocks), durable outbox and independent read-back.
+                    With a disabled NetBox adapter this runs
+                    <strong> lab-simulated</strong> and records say so.</small></p>
+                  <p>ETag CAS required:{" "}
+                    <Badge tone="warning">{wbStatus ? String(wbStatus.etagCasRequired) : "unknown"}</Badge>{" "}
+                    approval window: {wbStatus ? `${wbStatus.approvalWindowMinutes}m` : "unknown"}</p>
+                </Card>
+                <Card>
+                  <h2>Registered fields ({wbFields.length})</h2>
+                  {wbFields.length === 0
+                    ? <EmptyState title="No molecule_* fields registered"
+                        description="An admin registers each writable field per adapter/object type." />
+                    : <table className="data-table"><thead><tr>
+                        <th>Field</th><th>Object</th><th>Type</th><th>Authority</th><th>Enabled</th>
+                      </tr></thead>
+                      <tbody>{wbFields.map((r) => (
+                        <tr key={r.id}><td><code>{r.fieldName}</code></td><td>{r.objectType}</td>
+                          <td>{r.valueType}</td><td>{r.authority}</td>
+                          <td>{String(r.enabled)}</td></tr>))}</tbody></table>}
+                </Card>
+                <Card>
+                  <h2>Bindings ({wbBindings.length})</h2>
+                  {wbBindings.length === 0
+                    ? <EmptyState title="No confirmed PK bindings"
+                        description="Confirm a device to NetBox PK binding explicitly; never inferred." />
+                    : <table className="data-table"><thead><tr>
+                        <th>Device</th><th>External</th><th>State</th><th>Confirmed by</th><th></th>
+                      </tr></thead>
+                      <tbody>{wbBindings.map((r) => (
+                        <tr key={r.id}><td><code>{shortHash(r.entityId)}</code></td>
+                          <td>{r.externalType} pk={r.externalPk}</td>
+                          <td><Badge tone={tone(r.state)}>{r.state}</Badge></td>
+                          <td>{r.confirmedBy}</td>
+                          <td><Button loading={busy} onClick={() => void act("writebackProbe",
+                            { bindingId: r.id }, "Probe complete (see toast/engine)")}>Probe ETag</Button></td>
+                        </tr>))}</tbody></table>}
+                </Card>
+                <Card>
+                  <h2>Proposals ({wbProposals.length})</h2>
+                  {wbProposals.length === 0
+                    ? <EmptyState title="No writeback proposals yet"
+                        description="Create a proposal for a dry-run diff + manifest; approval happens on the changeset." />
+                    : <table className="data-table"><thead><tr>
+                        <th>Object</th><th>Changes</th><th>Status</th><th>ETag</th><th>Transport</th><th></th>
+                      </tr></thead>
+                      <tbody>{wbProposals.map((r) => (
+                        <tr key={r.id}>
+                          <td>{r.externalType} pk={r.externalPk}
+                            {r.simulated ? <><br /><small>simulated</small></> : null}</td>
+                          <td>{(r.changes ?? []).map((c: any) =>
+                            `${c.field}: ${JSON.stringify(c.from)} -> ${JSON.stringify(c.to)}`).join("; ")}</td>
+                          <td><Badge tone={tone(r.status)}>{r.status}</Badge></td>
+                          <td>{r.etagState}</td><td>{r.transport}</td>
+                          <td>
+                            <Button loading={busy} onClick={() => void act("writebackReconcile",
+                              { proposalId: r.id }, "Reconciled by read-back")}>Reconcile</Button>{" "}
+                            <Button loading={busy} onClick={() => void act("writebackCompensate",
+                              { proposalId: r.id }, "Compensation proposal created")}>Compensate</Button>
+                          </td>
+                        </tr>))}</tbody></table>}
+                </Card>
+                <Card>
+                  <h2>Outbox ({wbOutbox.length})</h2>
+                  {wbOutbox.length === 0
+                    ? <EmptyState title="Outbox empty" description="Durable send/read-back states appear here." />
+                    : <table className="data-table"><thead><tr>
+                        <th>State</th><th>HTTP</th><th>Message</th><th>When</th>
+                      </tr></thead>
+                      <tbody>{wbOutbox.map((r) => (
+                        <tr key={r.id}><td><Badge tone={tone(r.state)}>{r.state}</Badge></td>
+                          <td>{show(r.httpStatus)}</td><td>{r.message}</td>
+                          <td>{show(r.updatedAt)}</td></tr>))}</tbody></table>}
+                </Card>
+              </div>
+              <Card>
+                <h2>Register / bind / propose</h2>
+                <TextField id="wb-adapter" label="NetBox adapter ID/slug" required value={wbForm.adapterId}
+                  onChange={(e: any) => setWbForm({ ...wbForm, adapterId: e.target.value })} />
+                {canWritebackAdmin ? (<>
+                  <TextField id="wb-field" label="molecule_* field" required value={wbForm.fieldName}
+                    onChange={(e: any) => setWbForm({ ...wbForm, fieldName: e.target.value })} />
+                  <Select id="wb-vtype" label="Value type" value={wbForm.valueType}
+                    onChange={(e: any) => setWbForm({ ...wbForm, valueType: e.target.value })}>
+                    <option value="string">string</option><option value="integer">integer</option>
+                    <option value="boolean">boolean</option><option value="number">number</option>
+                  </Select>
+                  <div style={{ margin: "8px 0" }}>
+                    <Button loading={busy} disabled={!wbForm.adapterId.trim() || !wbForm.fieldName.trim()}
+                      onClick={() => void act("writebackFieldRegister", {
+                        adapterId: wbForm.adapterId.trim(), objectType: "dcim.device",
+                        fieldName: wbForm.fieldName.trim(), valueType: wbForm.valueType,
+                      }, "Field registered")}>Register field (admin)</Button>
+                  </div>
+                  <Textarea id="wb-lab" label="Lab object custom fields (JSON, simulated only)" rows={3}
+                    value={wbForm.labFields}
+                    onChange={(e: any) => setWbForm({ ...wbForm, labFields: e.target.value })} />
+                </>) : <p><small>writeback:admin required to register fields / seed lab objects.</small></p>}
+                {canWritebackWrite ? (<>
+                  <TextField id="wb-device" label="SoT device ID" value={wbForm.deviceId}
+                    onChange={(e: any) => setWbForm({ ...wbForm, deviceId: e.target.value })} />
+                  <TextField id="wb-pk" label="NetBox PK" value={wbForm.externalPk}
+                    onChange={(e: any) => setWbForm({ ...wbForm, externalPk: e.target.value })} />
+                  <div style={{ margin: "8px 0", display: "flex", gap: 8 }}>
+                    <Button loading={busy} disabled={!wbForm.adapterId.trim() || !wbForm.deviceId.trim() || !wbForm.externalPk.trim()}
+                      onClick={() => void act("writebackBindingConfirm", {
+                        adapterId: wbForm.adapterId.trim(), deviceId: wbForm.deviceId.trim(),
+                        externalType: "dcim.device", externalPk: Number(wbForm.externalPk),
+                        confirm: true,
+                      }, "Binding confirmed")}>Confirm PK binding</Button>
+                    {canWritebackAdmin ? (
+                      <Button loading={busy} disabled={!wbForm.adapterId.trim() || !wbForm.externalPk.trim()}
+                        onClick={() => {
+                          let customFields: any;
+                          try { customFields = JSON.parse(wbForm.labFields || "{}"); }
+                          catch (e: any) { toast.error(`Invalid JSON: ${e.message}`); return; }
+                          void act("writebackLabObjectUpsert", {
+                            adapterId: wbForm.adapterId.trim(), externalType: "dcim.device",
+                            externalPk: Number(wbForm.externalPk), customFields,
+                          }, "Lab object seeded (simulated)");
+                        }}>Seed lab object</Button>) : null}
+                  </div>
+                  <TextField id="wb-binding" label="Binding ID" value={wbForm.bindingId}
+                    onChange={(e: any) => setWbForm({ ...wbForm, bindingId: e.target.value })} />
+                  <Textarea id="wb-changes" label="Changes (JSON molecule_* only)" rows={4}
+                    value={wbForm.changes}
+                    onChange={(e: any) => setWbForm({ ...wbForm, changes: e.target.value })} />
+                  <div style={{ marginTop: 12 }}>
+                    <Button variant="primary" loading={busy} disabled={!wbForm.bindingId.trim()}
+                      onClick={() => {
+                        let changes: any;
+                        try { changes = JSON.parse(wbForm.changes || "{}"); }
+                        catch (e: any) { toast.error(`Invalid JSON: ${e.message}`); return; }
+                        void act("writebackProposalCreate",
+                          { bindingId: wbForm.bindingId.trim(), changes },
+                          "Proposal created — plan/approve/run its changeset");
+                      }}>Create proposal (dry-run)</Button>
+                  </div>
+                  <p><small>Then plan, submit, approve (different user) and run the
+                    changeset within 60 minutes.</small></p>
+                </>) : <p><small>Read-only: writeback:write is required.</small></p>}
               </Card>
             </div>
           ) : null}

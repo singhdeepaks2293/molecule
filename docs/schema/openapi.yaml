@@ -1277,6 +1277,36 @@ paths:
         '403': {description: Scope denied or API disabled}
         '422': {description: Validation failed}
         '429': {description: Rate limited}
+  /api/v1/writeback/proposals:
+    get:
+      summary: List governed NetBox writeback proposals with dry-run diffs (writeback:read)
+      x-required-scope: 'writeback:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/writeback/outbox:
+    get:
+      summary: List writeback outbox states (writeback:read)
+      x-required-scope: 'writeback:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/writeback/status:
+    get:
+      summary: Writeback status: update-only molecule_* fields, ETag CAS, 60m approval (writeback:read)
+      x-required-scope: 'writeback:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
 components:
   securitySchemes:
     bearerAuth:

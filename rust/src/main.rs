@@ -42,6 +42,7 @@ mod sot;
 mod spine;
 mod update;
 mod vault;
+mod writeback;
 mod workflow;
 
 use std::{

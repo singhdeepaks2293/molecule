@@ -861,6 +861,20 @@ export interface RendererApi {
   automationPlanList(req?: any): Promise<ApiResult<any>>;
   automationPlanGet(req?: any): Promise<ApiResult<any>>;
   automationRecordList(req?: any): Promise<ApiResult<any>>;
+  writebackStatus(req?: any): Promise<ApiResult<any>>;
+  writebackFieldRegister(req?: any): Promise<ApiResult<any>>;
+  writebackFieldList(req?: any): Promise<ApiResult<any>>;
+  writebackBindingConfirm(req?: any): Promise<ApiResult<any>>;
+  writebackBindingList(req?: any): Promise<ApiResult<any>>;
+  writebackBindingRevoke(req?: any): Promise<ApiResult<any>>;
+  writebackProbe(req?: any): Promise<ApiResult<any>>;
+  writebackLabObjectUpsert(req?: any): Promise<ApiResult<any>>;
+  writebackProposalCreate(req?: any): Promise<ApiResult<any>>;
+  writebackProposalList(req?: any): Promise<ApiResult<any>>;
+  writebackProposalGet(req?: any): Promise<ApiResult<any>>;
+  writebackOutboxList(req?: any): Promise<ApiResult<any>>;
+  writebackReconcile(req?: any): Promise<ApiResult<any>>;
+  writebackCompensate(req?: any): Promise<ApiResult<any>>;
   createApiToken(req?: any): Promise<ApiResult<any>>;
   listApiTokens(req?: any): Promise<ApiResult<any>>;
   revokeApiToken(req?: any): Promise<ApiResult<any>>;
@@ -3353,6 +3367,20 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     automationPlanList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).automationPlanList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     automationPlanGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).automationPlanGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     automationRecordList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).automationRecordList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    writebackStatus: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackStatus({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    writebackFieldRegister: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackFieldRegister({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    writebackFieldList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackFieldList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    writebackBindingConfirm: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackBindingConfirm({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    writebackBindingList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackBindingList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    writebackBindingRevoke: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackBindingRevoke({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    writebackProbe: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackProbe({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    writebackLabObjectUpsert: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackLabObjectUpsert({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    writebackProposalCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackProposalCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    writebackProposalList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackProposalList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    writebackProposalGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackProposalGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    writebackOutboxList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackOutboxList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    writebackReconcile: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackReconcile({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    writebackCompensate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackCompensate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     createApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).createApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listApiTokens: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listApiTokens({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     revokeApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).revokeApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
