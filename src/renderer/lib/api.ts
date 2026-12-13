@@ -875,6 +875,19 @@ export interface RendererApi {
   writebackOutboxList(req?: any): Promise<ApiResult<any>>;
   writebackReconcile(req?: any): Promise<ApiResult<any>>;
   writebackCompensate(req?: any): Promise<ApiResult<any>>;
+  discoveryStatus(req?: any): Promise<ApiResult<any>>;
+  discoveryScopeCreate(req?: any): Promise<ApiResult<any>>;
+  discoveryScopeList(req?: any): Promise<ApiResult<any>>;
+  discoveryScopeGet(req?: any): Promise<ApiResult<any>>;
+  discoveryScopeSign(req?: any): Promise<ApiResult<any>>;
+  discoveryLabTargetUpsert(req?: any): Promise<ApiResult<any>>;
+  discoveryRunCreate(req?: any): Promise<ApiResult<any>>;
+  discoveryRunList(req?: any): Promise<ApiResult<any>>;
+  discoveryRunGet(req?: any): Promise<ApiResult<any>>;
+  discoveryDraftList(req?: any): Promise<ApiResult<any>>;
+  discoveryDraftGet(req?: any): Promise<ApiResult<any>>;
+  discoveryDraftPromote(req?: any): Promise<ApiResult<any>>;
+  discoveryDraftReject(req?: any): Promise<ApiResult<any>>;
   createApiToken(req?: any): Promise<ApiResult<any>>;
   listApiTokens(req?: any): Promise<ApiResult<any>>;
   revokeApiToken(req?: any): Promise<ApiResult<any>>;
@@ -3381,6 +3394,19 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     writebackOutboxList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackOutboxList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     writebackReconcile: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackReconcile({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     writebackCompensate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).writebackCompensate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoveryStatus: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryStatus({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoveryScopeCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryScopeCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoveryScopeList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryScopeList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoveryScopeGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryScopeGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoveryScopeSign: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryScopeSign({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoveryLabTargetUpsert: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryLabTargetUpsert({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoveryRunCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryRunCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoveryRunList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryRunList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoveryRunGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryRunGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoveryDraftList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryDraftList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoveryDraftGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryDraftGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoveryDraftPromote: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryDraftPromote({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoveryDraftReject: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryDraftReject({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     createApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).createApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listApiTokens: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listApiTokens({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     revokeApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).revokeApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

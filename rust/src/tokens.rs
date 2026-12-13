@@ -74,6 +74,8 @@ pub const TOKEN_GRANTABLE_PERMISSIONS: &[&str] = &[
     "automation:read",
     // #83 T7 writeback: read ONLY grantable.
     "writeback:read",
+    // #83 T8 discovery: read ONLY grantable (run probes network).
+    "discovery:read",
 ];
 
 pub const DEFAULT_EXPIRY_DAYS: i64 = 90;
@@ -1221,7 +1223,7 @@ mod tests {
 
     #[test]
     fn allowlist_is_exactly_28_and_excludes_dangerous() {
-        assert_eq!(TOKEN_GRANTABLE_PERMISSIONS.len(), 30); // 29 + writeback:read (#83 T7)
+        assert_eq!(TOKEN_GRANTABLE_PERMISSIONS.len(), 31); // 30 + discovery:read (#83 T8)
         for banned in [
             "api:admin",
             "sot:admin",

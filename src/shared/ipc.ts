@@ -1178,6 +1178,19 @@ export type MoleculeMethod =
   | "writeback.outbox.list"
   | "writeback.reconcile"
   | "writeback.compensate"
+  | "discovery.status"
+  | "discovery.scope.create"
+  | "discovery.scope.list"
+  | "discovery.scope.get"
+  | "discovery.scope.sign"
+  | "discovery.labTarget.upsert"
+  | "discovery.run.create"
+  | "discovery.run.list"
+  | "discovery.run.get"
+  | "discovery.draft.list"
+  | "discovery.draft.get"
+  | "discovery.draft.promote"
+  | "discovery.draft.reject"
   | "git.repo.list"
   | "git.repo.get"
   | "git.repo.create"
@@ -1918,6 +1931,19 @@ export interface MoleculeApi {
   writebackOutboxList(req: any): Promise<ApiResult<any>>;
   writebackReconcile(req: any): Promise<ApiResult<any>>;
   writebackCompensate(req: any): Promise<ApiResult<any>>;
+  discoveryStatus(req: any): Promise<ApiResult<any>>;
+  discoveryScopeCreate(req: any): Promise<ApiResult<any>>;
+  discoveryScopeList(req: any): Promise<ApiResult<any>>;
+  discoveryScopeGet(req: any): Promise<ApiResult<any>>;
+  discoveryScopeSign(req: any): Promise<ApiResult<any>>;
+  discoveryLabTargetUpsert(req: any): Promise<ApiResult<any>>;
+  discoveryRunCreate(req: any): Promise<ApiResult<any>>;
+  discoveryRunList(req: any): Promise<ApiResult<any>>;
+  discoveryRunGet(req: any): Promise<ApiResult<any>>;
+  discoveryDraftList(req: any): Promise<ApiResult<any>>;
+  discoveryDraftGet(req: any): Promise<ApiResult<any>>;
+  discoveryDraftPromote(req: any): Promise<ApiResult<any>>;
+  discoveryDraftReject(req: any): Promise<ApiResult<any>>;
   getQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: { sessionId: string } & QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { sessionId: string; id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;

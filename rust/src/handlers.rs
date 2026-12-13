@@ -737,6 +737,12 @@ pub const KNOWN_METHODS: &[&str] = &[
     "writeback.probe","writeback.labObject.upsert","writeback.proposal.create",
     "writeback.proposal.list","writeback.proposal.get","writeback.outbox.list",
     "writeback.reconcile","writeback.compensate",
+    // Discovery #83 T8 (13 methods; docs/schema/18-discovery.md)
+    "discovery.status","discovery.scope.create","discovery.scope.list",
+    "discovery.scope.get","discovery.scope.sign","discovery.labTarget.upsert",
+    "discovery.run.create","discovery.run.list","discovery.run.get",
+    "discovery.draft.list","discovery.draft.get","discovery.draft.promote",
+    "discovery.draft.reject",
 ];
 
 pub fn is_known_method(method: &str) -> bool {
@@ -787,6 +793,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
     }
     if method.starts_with("writeback.") {
         return crate::writeback::dispatch(engine, method, params);
+    }
+    if method.starts_with("discovery.") {
+        return crate::discovery::dispatch(engine, method, params);
     }
     if method.starts_with("git.") {
         return crate::git::dispatch(engine, method, params);

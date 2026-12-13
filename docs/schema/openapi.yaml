@@ -1307,6 +1307,46 @@ paths:
         '403': {description: Scope denied or API disabled}
         '422': {description: Validation failed}
         '429': {description: Rate limited}
+  /api/v1/discovery/scopes:
+    get:
+      summary: List signed discovery scopes with frozen scope hashes (discovery:read)
+      x-required-scope: 'discovery:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/discovery/runs:
+    get:
+      summary: List discovery runs with per-target unknown/discovered states (discovery:read)
+      x-required-scope: 'discovery:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/discovery/drafts:
+    get:
+      summary: List discovery draft facts pending SoD promotion (discovery:read)
+      x-required-scope: 'discovery:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/discovery/status:
+    get:
+      summary: Discovery status: signed scope caps, typed collectors, breaker (discovery:read)
+      x-required-scope: 'discovery:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
 components:
   securitySchemes:
     bearerAuth:

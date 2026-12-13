@@ -27,6 +27,7 @@ const TABS = [
   { id: "push", label: "Push" },
   { id: "automation", label: "Automation" },
   { id: "writeback", label: "Writeback" },
+  { id: "discovery", label: "Discovery" },
 ];
 const SCOPES = ["global", "country", "site", "role", "device"];
 const SELECTOR_FIELDS: { key: string; label: string; hint: string }[] = [
@@ -77,6 +78,8 @@ export function ConfigPage() {
   const canAutomationWrite = hasPermission("automation:write");
   const canWritebackWrite = hasPermission("writeback:write");
   const canWritebackAdmin = hasPermission("writeback:admin");
+  const canDiscoveryWrite = hasPermission("discovery:write");
+  const canDiscoveryAdmin = hasPermission("discovery:admin");
   const [tab, setTab] = useState("varSets");
   const [varSets, setVarSets] = useState<Row[]>([]);
   const [renders, setRenders] = useState<Row[]>([]);
@@ -123,6 +126,16 @@ export function ConfigPage() {
     deviceId: "", externalPk: "", bindingId: "", changes: "{}",
     labFields: "{}",
   });
+  // Discovery (T8, signed scope, facts-only drafts)
+  const [discStatus, setDiscStatus] = useState<Row | null>(null);
+  const [discScopes, setDiscScopes] = useState<Row[]>([]);
+  const [discRuns, setDiscRuns] = useState<Row[]>([]);
+  const [discDrafts, setDiscDrafts] = useState<Row[]>([]);
+  const [discForm, setDiscForm] = useState({
+    name: "", siteId: "", targets: "", credentialRefs: "",
+    collectors: '[{\"kind\":\"ssh\",\"port\":22,\"hostKeyPins\":{}}]',
+    labAddress: "", labFacts: "{}", labFault: "",
+  });
   const [planForm, setPlanForm] = useState({
     name: "", driver: "ansible-local", repo: "", commit: "", path: "playbook.yml",
     eeImage: "", eeDigest: "", deviceIds: "", adapterId: "", jobTemplateId: "",
@@ -131,7 +144,7 @@ export function ConfigPage() {
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
-    const [vs, rn, dr, ps, pr, ld, as, ap, ar, ws, wf, wb, wp, wo] = await Promise.all([
+    const [vs, rn, dr, ps, pr, ld, as, ap, ar, ws, wf, wb, wp, wo, ds, dsc, drn, dd] = await Promise.all([
       call("configVarSetList"),
       call("configRenderList"),
       call("configDriftList"),
@@ -146,6 +159,10 @@ export function ConfigPage() {
       call("writebackBindingList", { limit: 50 }),
       call("writebackProposalList", { limit: 50 }),
       call("writebackOutboxList", { limit: 50 }),
+      call("discoveryStatus"),
+      call("discoveryScopeList", { limit: 50 }),
+      call("discoveryRunList", { limit: 50 }),
+      call("discoveryDraftList", { limit: 50 }),
     ]);
     if (!vs.ok || !rn.ok || !dr.ok) {
       setError("Could not load config (config:read required).");
@@ -162,6 +179,10 @@ export function ConfigPage() {
       if (wb.ok) setWbBindings(items(wb));
       if (wp.ok) setWbProposals(items(wp));
       if (wo.ok) setWbOutbox(items(wo));
+      if (ds.ok) setDiscStatus(ds.data);
+      if (dsc.ok) setDiscScopes(items(dsc));
+      if (drn.ok) setDiscRuns(items(drn));
+      if (dd.ok) setDiscDrafts(items(dd));
     }
     setLoading(false);
   }, []);
@@ -923,6 +944,136 @@ export function ConfigPage() {
                   <p><small>Then plan, submit, approve (different user) and run the
                     changeset within 60 minutes.</small></p>
                 </>) : <p><small>Read-only: writeback:write is required.</small></p>}
+              </Card>
+            </div>
+          ) : null}
+
+          {tab === "discovery" ? (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", gap: 16, alignItems: "start" }}>
+              <div>
+                <Card>
+                  <h2>Discovery — signed scope, facts-only (T8)</h2>
+                  <p><small>Scope is frozen under a hash and signed by a different
+                    admin (SoD) before any run: at most <strong>256 literal
+                    RFC1918/ULA addresses</strong>, SSH:22 with OOB host-key pins
+                    and/or SNMPv3 authPriv only, vault-ref credentials
+                    (max 2 auth attempts), typed facts only — no running-config,
+                    pcap, neighbor crawl or schedule. Drafts expire in 7 days and
+                    promote (promoter ≠ run creator) into SoT <strong>draft</strong>.
+                    No SSH/SNMP client in the engine yet: real targets report
+                    <strong> unknown</strong>, seeded lab targets are
+                    <strong> lab-simulated</strong> and say so.</small></p>
+                  <p>Cap: {discStatus ? discStatus.maxAddresses : "unknown"} addresses ·
+                    breaker: {discStatus ? discStatus.breakerThreshold : "unknown"} consecutive failures ·
+                    draft TTL: {discStatus ? `${discStatus.draftTtlDays}d` : "unknown"}</p>
+                </Card>
+                <Card>
+                  <h2>Scopes ({discScopes.length})</h2>
+                  {discScopes.length === 0
+                    ? <EmptyState title="No discovery scopes" description="Create a scope, then a different admin signs/freezes it." />
+                    : <table className="data-table"><thead><tr>
+                        <th>Name</th><th>Addresses</th><th>Status</th><th>Hash</th><th>Created by</th><th></th>
+                      </tr></thead>
+                      <tbody>{discScopes.map((r) => (
+                        <tr key={r.id}><td>{r.name}</td><td>{(r.addresses ?? []).length}</td>
+                          <td><Badge tone={tone(r.status)}>{r.status}</Badge></td>
+                          <td><code>{shortHash(r.scopeHash)}</code></td><td>{r.createdBy}</td>
+                          <td>
+                            {r.status === "draft" && canDiscoveryAdmin ? (
+                              <Button loading={busy} onClick={() => void act("discoveryScopeSign",
+                                { id: r.id, scopeHash: r.scopeHash, confirm: true },
+                                "Scope signed/frozen")}>Sign (admin, SoD)</Button>) : null}{" "}
+                            {r.status === "signed" && canDiscoveryWrite ? (
+                              <Button loading={busy} onClick={() => void act("discoveryRunCreate",
+                                { scopeId: r.id }, "Discovery run finished")}>Run</Button>) : null}
+                          </td></tr>))}</tbody></table>}
+                </Card>
+                <Card>
+                  <h2>Runs ({discRuns.length})</h2>
+                  {discRuns.length === 0
+                    ? <EmptyState title="No discovery runs" description="Runs execute only signed scopes; unknown stays unknown." />
+                    : <table className="data-table"><thead><tr>
+                        <th>Status</th><th>Discovered</th><th>Unknown</th><th>Failed</th><th>Breaker</th><th>Simulated</th>
+                      </tr></thead>
+                      <tbody>{discRuns.map((r) => (
+                        <tr key={r.id}><td><Badge tone={tone(r.status)}>{r.status}</Badge></td>
+                          <td>{r.discovered}/{r.total}</td><td>{r.unknown}</td><td>{r.failed}</td>
+                          <td>{String(r.breakerOpen)}</td><td>{String(r.simulated)}</td></tr>))}</tbody></table>}
+                </Card>
+                <Card>
+                  <h2>Draft facts ({discDrafts.length})</h2>
+                  {discDrafts.length === 0
+                    ? <EmptyState title="No draft facts" description="Discovered facts land here for SoD promotion into SoT draft." />
+                    : <table className="data-table"><thead><tr>
+                        <th>Address</th><th>Hostname</th><th>Status</th><th>Expires</th><th>Simulated</th><th></th>
+                      </tr></thead>
+                      <tbody>{discDrafts.map((r) => (
+                        <tr key={r.id}><td>{r.address}</td><td>{show(r.facts?.hostname)}</td>
+                          <td><Badge tone={tone(r.status)}>{r.status}</Badge></td>
+                          <td>{show(r.expiresAt)}</td><td>{String(r.simulated)}</td>
+                          <td>{r.status === "draft" && canDiscoveryWrite ? (<>
+                            <Button loading={busy} onClick={() => void act("discoveryDraftPromote",
+                              { id: r.id, confirm: true }, "Promoted to SoT draft")}>Promote (SoD)</Button>{" "}
+                            <Button loading={busy} onClick={() => void act("discoveryDraftReject",
+                              { id: r.id }, "Draft rejected")}>Reject</Button></>) : null}</td>
+                        </tr>))}</tbody></table>}
+                </Card>
+              </div>
+              <Card>
+                <h2>Create scope / seed lab</h2>
+                {canDiscoveryWrite ? (<>
+                  <TextField id="disc-name" label="Scope name" required value={discForm.name}
+                    onChange={(e: any) => setDiscForm({ ...discForm, name: e.target.value })} />
+                  <TextField id="disc-site" label="SoT site ID" required value={discForm.siteId}
+                    onChange={(e: any) => setDiscForm({ ...discForm, siteId: e.target.value })} />
+                  <Textarea id="disc-targets" label="Targets (literal RFC1918/ULA IPs/CIDRs, comma separated, ≤256)" rows={3}
+                    value={discForm.targets}
+                    onChange={(e: any) => setDiscForm({ ...discForm, targets: e.target.value })} />
+                  <Textarea id="disc-collectors" label="Collectors (JSON: ssh hostKeyPins / snmpv3 authPriv)" rows={4}
+                    value={discForm.collectors}
+                    onChange={(e: any) => setDiscForm({ ...discForm, collectors: e.target.value })} />
+                  <TextField id="disc-refs" label="Vault credential refs (secret IDs, comma separated, ≤2)" required
+                    value={discForm.credentialRefs}
+                    onChange={(e: any) => setDiscForm({ ...discForm, credentialRefs: e.target.value })} />
+                  <div style={{ margin: "8px 0" }}>
+                    <Button variant="primary" loading={busy}
+                      disabled={!discForm.name.trim() || !discForm.siteId.trim() || !discForm.targets.trim()}
+                      onClick={() => {
+                        let collectors: any;
+                        try { collectors = JSON.parse(discForm.collectors || "[]"); }
+                        catch (e: any) { toast.error(`Invalid JSON: ${e.message}`); return; }
+                        void act("discoveryScopeCreate", {
+                          name: discForm.name.trim(), siteId: discForm.siteId.trim(),
+                          targets: commaList(discForm.targets), collectors,
+                          credentialRefs: commaList(discForm.credentialRefs),
+                        }, "Scope created (draft — needs admin sign)");
+                      }}>Create scope</Button>
+                  </div>
+                </>) : <p><small>Read-only: discovery:write is required.</small></p>}
+                {canDiscoveryAdmin ? (<>
+                  <TextField id="disc-lab-addr" label="Lab target address (simulated)" value={discForm.labAddress}
+                    onChange={(e: any) => setDiscForm({ ...discForm, labAddress: e.target.value })} />
+                  <Textarea id="disc-lab-facts" label="Lab facts (JSON typed facts only)" rows={3}
+                    value={discForm.labFacts}
+                    onChange={(e: any) => setDiscForm({ ...discForm, labFacts: e.target.value })} />
+                  <Select id="disc-lab-fault" label="Lab fault" value={discForm.labFault}
+                    onChange={(e: any) => setDiscForm({ ...discForm, labFault: e.target.value })}>
+                    <option value="">none</option><option value="timeout">timeout</option>
+                    <option value="auth-failed">auth-failed</option>
+                    <option value="hostkey-mismatch">hostkey-mismatch</option>
+                  </Select>
+                  <div style={{ marginTop: 8 }}>
+                    <Button loading={busy} disabled={!discForm.labAddress.trim()}
+                      onClick={() => {
+                        let facts: any;
+                        try { facts = JSON.parse(discForm.labFacts || "{}"); }
+                        catch (e: any) { toast.error(`Invalid JSON: ${e.message}`); return; }
+                        const req: Row = { address: discForm.labAddress.trim(), facts };
+                        if (discForm.labFault) req.fault = discForm.labFault;
+                        void act("discoveryLabTargetUpsert", req, "Lab target seeded (simulated)");
+                      }}>Seed lab target</Button>
+                  </div>
+                </>) : <p><small>discovery:admin required to seed lab targets / sign scopes.</small></p>}
               </Card>
             </div>
           ) : null}
