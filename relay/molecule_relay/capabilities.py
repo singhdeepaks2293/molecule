@@ -549,6 +549,7 @@ class CapabilityContext:
         parameters: Optional[dict[str, Any]] = None,
         parse_debug: bool = False,
         apply: Optional[dict[str, Any]] = None,
+        transport: Optional[str] = None,
     ) -> None:
         self.ci_id = ci_id
         self.platform = platform
@@ -571,6 +572,9 @@ class CapabilityContext:
         # debug excerpt.
         self.parse_debug = parse_debug is True
         self.apply = apply
+        # Endpoint transport for THIS job (ssh|tcp-cli|eapi); error
+        # mapping is transport-aware for every capability.
+        self.transport = transport
 
     def cancelled(self) -> bool:
         return bool(self.cancel_check and self.cancel_check())
@@ -640,7 +644,7 @@ def run_capability(capability: str, ctx: CapabilityContext) -> dict[str, Any]:
                 result["timing"]["connectMs"] = connect_ms
             return result
         except BaseException as exc:  # connect/auth/transport failure mid-run
-            code, kind, detail = map_driver_error(exc, phase="command")
+            code, kind, detail = map_driver_error(exc, phase="command", transport=ctx.transport)
             result["status"] = "failed"
             result["failureKind"] = kind
             result["failureCode"] = code
@@ -673,7 +677,7 @@ def run_capability(capability: str, ctx: CapabilityContext) -> dict[str, Any]:
             # driver (including test doubles) at the capability layer.
             check_output_rejection(outputs[command])
     except BaseException as exc:  # driver errors map; anything else is a worker error
-        code, kind, detail = map_driver_error(exc, phase="command")
+        code, kind, detail = map_driver_error(exc, phase="command", transport=ctx.transport)
         result["status"] = "failed"
         result["failureKind"] = kind
         result["failureCode"] = code
@@ -741,7 +745,7 @@ def _run_apply(ctx: CapabilityContext, result: dict[str, Any], started: float) -
         before = ctx.driver.run_command("show running-config", ctx.read_timeout)
         check_output_rejection(before)
     except BaseException as exc:
-        code, kind, detail = map_driver_error(exc, phase="command")
+        code, kind, detail = map_driver_error(exc, phase="command", transport=ctx.transport)
         result["failureKind"] = kind
         return done("failed", f"config.apply backup fetch failed: {detail}",
                     {"failureDetail": detail}, code)
@@ -762,7 +766,7 @@ def _run_apply(ctx: CapabilityContext, result: dict[str, Any], started: float) -
         ctx.driver.run_config(lines, ctx.read_timeout)
         after = ctx.driver.run_command("show running-config", ctx.read_timeout)
     except BaseException as exc:
-        code, kind, detail = map_driver_error(exc, phase="command")
+        code, kind, detail = map_driver_error(exc, phase="command", transport=ctx.transport)
         result["failureKind"] = kind
         return done("failed",
                     f"config.apply outcome unknown after dispatch: {detail}; reconcile, never blind retry",
@@ -1505,7 +1509,7 @@ def _run_precheck(
         except CommandRejected as exc:
             # NetmikoDriver raises on inline rejection; the rejection
             # text itself was not returned, so there is no raw output.
-            code, kind, _detail = map_driver_error(exc, phase="command")
+            code, kind, _detail = map_driver_error(exc, phase="command", transport=ctx.transport)
             collected[command] = ("rejected", "", (code, kind))
             continue
         pattern = detect_command_rejection(raw)

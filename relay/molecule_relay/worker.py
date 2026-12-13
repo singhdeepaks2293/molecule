@@ -369,12 +369,12 @@ class Worker:
                 work_dir=work_dir,
             )
         except BaseException as exc:
-            code, kind, detail = map_driver_error(exc, phase="connect")
+            code, kind, detail = map_driver_error(exc, phase="connect", transport=str(endpoint.get("transport")))
             result["status"] = "failed"
             result["failureKind"] = kind
             result["failureCode"] = code
             result["summary"] = "driver setup failed: %s" % detail
-            result["details"] = {"phase": "connect"}
+            result["details"] = {"phase": "connect", "transport": str(endpoint.get("transport"))}
             # Attribute the failure to the target: without a
             # capabilityResults entry the engine reports the job as
             # MISSING_TARGET_RESULT and the real cause (e.g.
@@ -417,6 +417,7 @@ class Worker:
                 parameters=parameters if isinstance(parameters, dict) else None,
                 parse_debug=parse_debug is True,
                 apply=apply,
+                transport=str(endpoint.get("transport")),
             )
             cap_result = run_capability(capability, ctx)
             self._emit_progress(job_id, "uploading-evidence", "evidence staged")
@@ -437,7 +438,7 @@ class Worker:
                 result["summary"] = cap_result.get("summary", "capability failed")
             return self._complete_result(result, evidence, started_at)
         except BaseException as exc:  # worker-side bug: protocol-response, never a crash
-            code, kind, detail = map_driver_error(exc, phase="command")
+            code, kind, detail = map_driver_error(exc, phase="command", transport=str(endpoint.get("transport")))
             result["status"] = "failed"
             result["failureKind"] = kind
             result["failureCode"] = code

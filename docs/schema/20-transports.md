@@ -113,7 +113,14 @@ the flags above stay off/unavailable until then.
   backup-hash → apply → re-fetch post-check; mismatch/transport
   error after dispatch = outcome unknown, reconcile, never blind
   retry/rollback.
-- Device transports (endpoint.transport, no fallback): `ssh`
+- Device transports (endpoint.transport, no fallback, honored by
+  EVERY Relay job — collect/fetch/backup/diff/checks/verify/apply):
+  canonical `ssh|tcp-cli|eapi` validated at endpoint create/update,
+  dispatch resolve, worker envelope, and driver selection;
+  missing/unknown transport fails closed, never defaults to SSH.
+  Non-SSH socket/HTTP failures report `TRANSPORT_FAILED`
+  (connectivity, detail names the transport), never
+  `NETMIKO_SSH_FAILED`. `ssh`
   Netmiko pinned host key; `tcp-cli` lab console (Drones :2200,
   lab-only groups, vault credential used if device prompts);
   `eapi` EOS HTTPS JSON-RPC Basic auth from vault credential,

@@ -130,6 +130,16 @@ pub const READ_ONLY_CAPABILITIES: &[&str] = &[
 /// running v21 against an OLD worker (no advertisement) fails every
 /// submit closed — never assumes support.
 pub const KNOWN_RELAY_PLATFORMS: &[&str] = &["ios-xe", "eos", "fortios"];
+pub const KNOWN_RELAY_TRANSPORTS: &[&str] = &["ssh", "tcp-cli", "eapi"];
+
+/// Canonical endpoint transport (ssh|tcp-cli|eapi), or None.
+/// Never defaults unknown/missing to ssh at dispatch: that sent
+/// Netmiko SSH at a tcp-cli lab console (NETMIKO_SSH_FAILED).
+pub fn normalize_relay_transport(raw: &str) -> Option<String> {
+    let t = raw.trim().to_ascii_lowercase().replace('_', "-");
+    let t = if t == "tcpcli" || t == "tcp" { "tcp-cli".to_string() } else { t };
+    KNOWN_RELAY_TRANSPORTS.contains(&t.as_str()).then_some(t)
+}
 pub const KNOWN_WORKER_CAPABILITIES: &[&str] = &[
     "inventory.collect",
     "config.fetch",
@@ -713,6 +723,8 @@ pub fn failure_kind_for_code(code: &str, phase: Option<&str>) -> &'static str {
         // Paramiko SSHException / ConnectionException: SSH
         // negotiation failure, banner timeout, transport-level.
         "NETMIKO_SSH_FAILED" => "connectivity",
+        // tcp-cli/eapi socket/HTTP failure (never SSH).
+        "TRANSPORT_FAILED" => "connectivity",
         // Host-key mismatch is recorded as `connectivity` with
         // the distinct code HOST_KEY_MISMATCH so it is not
         // confused with a network outage (and it emits
@@ -2929,7 +2941,12 @@ fn resolve_target(
                 ))
             })?,
     };
-    let (endpoint_id, address, port, kind, transport) = endpoint;
+    let (endpoint_id, address, port, kind, transport_raw) = endpoint;
+    let transport = normalize_relay_transport(&transport_raw).ok_or_else(|| {
+        ApiError::validation(format!(
+            "UNKNOWN_TRANSPORT: endpoint '{endpoint_id}' transport '{transport_raw}' is not ssh|tcp-cli|eapi; refusing to dispatch (no ssh fallback)"
+        ))
+    })?;
     // Credential: endpoint-scoped first, then CI-wide; suspended
     // and expired references are never dispatched with. When
     // several active credentials match, the NEWEST wins
@@ -6884,7 +6901,12 @@ pub fn rpc_endpoint_create(engine: &Engine, params: &Value) -> Result<Value, Api
             "port must be 1-65535 (got {port})"
         )));
     }
-    let transport = p_opt(params, "transport").unwrap_or_else(|| "ssh".to_string());
+    let transport = match p_opt(params, "transport") {
+        Some(raw) => normalize_relay_transport(&raw).ok_or_else(|| {
+            ApiError::validation(format!("transport must be ssh|tcp-cli|eapi (got '{raw}')"))
+        })?,
+        None => "ssh".to_string(),
+    };
     let is_primary = params
         .get("isPrimary")
         .and_then(|v| v.as_bool())
@@ -6998,7 +7020,12 @@ pub fn rpc_endpoint_update(engine: &Engine, params: &Value) -> Result<Value, Api
             )));
         }
     }
-    let transport = p_opt(params, "transport");
+    let transport = match p_opt(params, "transport") {
+        Some(raw) => Some(normalize_relay_transport(&raw).ok_or_else(|| {
+            ApiError::validation(format!("transport must be ssh|tcp-cli|eapi (got '{raw}')"))
+        })?),
+        None => None,
+    };
     let new_kind = p_opt(params, "kind");
     let is_primary = params.get("isPrimary").and_then(|v| v.as_bool());
     let state = p_opt(params, "state");

@@ -452,6 +452,24 @@ class EapiDriver(Driver):
         self.credential = {}
 
 
+TRANSPORTS = ("ssh", "tcp-cli", "eapi")
+
+
+def normalize_transport(value: Any) -> Optional[str]:
+    """Canonical endpoint transport, or None if unknown/missing.
+
+    Never defaults to ssh: a missing/unknown transport must fail
+    closed, not silently dispatch Netmiko SSH at a tcp-cli/eapi
+    endpoint (live E2E: tcp-cli collect reported NETMIKO_SSH_FAILED).
+    """
+    if not isinstance(value, str):
+        return None
+    t = value.strip().lower().replace("_", "-")
+    if t in ("tcpcli", "tcp"):
+        t = "tcp-cli"
+    return t if t in TRANSPORTS else None
+
+
 def build_driver(
     endpoint: dict[str, Any],
     credential: dict[str, Any],
@@ -466,13 +484,16 @@ def build_driver(
     host key), tcp-cli (lab console), eapi (EOS HTTPS). No silent
     fallback between them.
     """
-    transport = str(endpoint.get("transport") or "ssh")
+    transport = normalize_transport(endpoint.get("transport"))
+    if transport is None:
+        raise DriverUnavailable(
+            "unknown/missing endpoint transport %r (expected ssh|tcp-cli|eapi; no ssh fallback)"
+            % (endpoint.get("transport"),))
+    endpoint = {**endpoint, "transport": transport}
     if transport == "tcp-cli":
         return TcpCliDriver(endpoint, credential, connect_timeout)
     if transport == "eapi":
         return EapiDriver(endpoint, credential, connect_timeout)
-    if transport != "ssh":
-        raise DriverUnavailable("unknown endpoint transport %r" % transport)
     return NetmikoDriver(
         endpoint=endpoint,
         credential=credential,
@@ -483,7 +504,8 @@ def build_driver(
     )
 
 
-def map_driver_error(exc: BaseException, phase: str) -> tuple[str, str, str]:
+def map_driver_error(exc: BaseException, phase: str,
+                     transport: Optional[str] = None) -> tuple[str, str, str]:
     """Map any error raised on the driver path to (code, kind, detail).
 
     HostKeyMismatch / HostKeyUnavailable are raised before auth and
@@ -498,4 +520,9 @@ def map_driver_error(exc: BaseException, phase: str) -> tuple[str, str, str]:
         return ("COMMAND_REJECTED", "command-acceptance", exc.pattern)
     if isinstance(exc, DriverUnavailable):
         return ("WORKER_ERROR", "protocol-response", "driver-unavailable")
+    t = normalize_transport(transport)
+    if t in ("tcp-cli", "eapi") and isinstance(exc, OSError):
+        # Socket/HTTP failure on a non-SSH transport is connectivity
+        # for THAT transport — never NETMIKO_SSH_FAILED.
+        return ("TRANSPORT_FAILED", "connectivity", "%s-%s-error" % (t, phase))
     return map_exception(exc, phase=phase)

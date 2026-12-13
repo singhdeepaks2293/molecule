@@ -175,6 +175,10 @@ def validate_job_message(msg: Any) -> tuple[bool, Optional[str], dict[str, Any]]
     for field in ("address", "port", "transport", "platform"):
         if field not in endpoint:
             return False, "missing-field", {"missingField": f"endpoint.{field}"}
+    from molecule_relay.drivers import normalize_transport
+
+    if normalize_transport(endpoint.get("transport")) is None:
+        return False, "malformed-job", {"missingField": "endpoint.transport (ssh|tcp-cli|eapi)"}
     credential = msg.get("credential")
     if not isinstance(credential, dict) or "username" not in credential or "password" not in credential:
         return False, "missing-field", {"missingField": "credential.username/password"}

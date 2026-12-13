@@ -19,7 +19,9 @@ Rules (Relay Design §9):
   must match this set):
 
     NETMIKO_TIMEOUT, NETMIKO_AUTH_FAILED, NETMIKO_SSH_FAILED,
-    HOST_KEY_MISMATCH, COMMAND_REJECTED, STATE_MISMATCH, WORKER_ERROR
+    TRANSPORT_FAILED (tcp-cli/eapi socket/HTTP failure — never
+    reported as SSH), HOST_KEY_MISMATCH, COMMAND_REJECTED,
+    STATE_MISMATCH, WORKER_ERROR
 
 Mapping is by exception class NAME (walked up the MRO), not by
 importing netmiko at module load: the mapping must work — and be
@@ -37,6 +39,7 @@ CODES = (
     "NETMIKO_TIMEOUT",
     "NETMIKO_AUTH_FAILED",
     "NETMIKO_SSH_FAILED",
+    "TRANSPORT_FAILED",
     "HOST_KEY_MISMATCH",
     "COMMAND_REJECTED",
     "STATE_MISMATCH",
@@ -49,6 +52,7 @@ CORE_KIND_BY_CODE = {
     "NETMIKO_TIMEOUT": "protocol-response",  # mid-command; connect-phase maps below
     "NETMIKO_AUTH_FAILED": "authentication",
     "NETMIKO_SSH_FAILED": "connectivity",
+    "TRANSPORT_FAILED": "connectivity",
     "HOST_KEY_MISMATCH": "connectivity",
     "COMMAND_REJECTED": "command-acceptance",
     "STATE_MISMATCH": "resulting-state",
