@@ -3,7 +3,7 @@ import { Badge, Button, Card, Select, TextField } from "../components/primitives
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { PERM_RELAY_MANAGE, newIdempotencyKey } from "../lib/step16";
-import type { RelayEndpoint, RelayCredentialRef, RelayPlatformCapability } from "../../shared/ipc";
+import type { RelayEndpoint, RelayCredentialRef, RelayPlatformCapability, ConfigurationItem, SecretRef, CheckPack } from "../../shared/ipc";
 
 /** E2E Relay management: endpoint/credential/platform + payload templates.
  * Secrets are vault refs only — never values. Apply shadow never mutates;
@@ -41,12 +41,18 @@ export function RelayE2E({ onChanged }: { onChanged: () => void }) {
   const [template, setTemplate] = useState<string>("collect");
   const [planRef, setPlanRef] = useState(""); const [hostname, setHostname] = useState("demo-eos1");
   const [busy, setBusy] = useState(false); const [result, setResult] = useState("");
+  const [cis, setCis] = useState<ConfigurationItem[]>([]); const [secrets, setSecrets] = useState<SecretRef[]>([]);
+  const [packs, setPacks] = useState<CheckPack[]>([]); const [packId, setPackId] = useState("");
 
   const load = useCallback(async () => {
     const api = getApi();
-    const [e, c] = await Promise.all([api.listRelayEndpoints({}), api.listRelayCapabilities()]);
+    const [e, c, ci, sec, pk] = await Promise.all([api.listRelayEndpoints({}), api.listRelayCapabilities(),
+      api.listCis({}), api.listSecrets(), api.listCheckPacks({})]);
     if (e.ok) setEndpoints(e.data);
     if (c.ok) setCaps(c.data);
+    if (ci.ok) { setCis(ci.data); setCiId((v) => v || ci.data.find((x) => x.name === "switch1")?.id || ci.data[0]?.id || ""); }
+    if (sec.ok) { setSecrets(sec.data); setSecretRef((v) => v || sec.data.find((x) => x.name === "switch1-device-credential")?.id || ""); }
+    if (pk.ok) { setPacks(pk.data); setPackId((v) => v || pk.data.find((x) => x.platform === "eos")?.id || pk.data[0]?.id || ""); }
   }, []);
   useEffect(() => { void load(); }, [load]);
 
@@ -57,17 +63,22 @@ export function RelayE2E({ onChanged }: { onChanged: () => void }) {
     await load(); onChanged();
   };
 
+  const pack = packs.find((x) => x.id === packId);
+  const ci = cis.find((x) => x.id === ciId);
+  const autoPlanRef = template === "checks" ? (pack?.current?.id ?? "")
+    : template.startsWith("apply") ? `e2e-relay-${ci?.number ?? ciId}-${new Date().toISOString().slice(0, 10)}` : "";
+  const effectivePlanRef = planRef || autoPlanRef;
   if (!canManage) return <Card title="E2E device management"><p className="form-note">Needs relay:manage.</p></Card>;
   return (<>
     <div style={{ marginTop: 20 }}><Card title="E2E device management (endpoint / credential / platform)">
       <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
-        <TextField id="e2e-ci" label="Target CI id" value={ciId} onChange={(e) => setCiId(e.target.value)} required />
+        <Select id="e2e-ci" label="Target CI (by name)" value={ciId} options={cis.map((x) => ({ value: x.id, label: `${x.name} (${x.number}, ${x.lifecycleState})` }))} onChange={(e) => setCiId(e.target.value)} />
         <TextField id="e2e-addr" label="Address" hint="e.g. 172.24.23.4" value={address} onChange={(e) => setAddress(e.target.value)} />
         <TextField id="e2e-port" label="Port" value={port} onChange={(e) => setPort(e.target.value)} />
         <Select id="e2e-transport" label="Transport" value={transport} options={["tcp-cli", "ssh", "eapi"]} onChange={(e) => setTransport(e.target.value)} />
         <TextField id="e2e-kind" label="Kind" value={kind} onChange={(e) => setKind(e.target.value)} />
         <Select id="e2e-platform" label="Platform" value={platform} options={["eos", "ios-xe", "fortios"]} onChange={(e) => setPlatform(e.target.value)} />
-        <TextField id="e2e-secret" label="Vault secret ref (id only)" value={secretRef} onChange={(e) => setSecretRef(e.target.value)} />
+        <Select id="e2e-secret" label="Vault secret (by name)" value={secretRef} options={secrets.map((x) => ({ value: x.id, label: `${x.name} (${x.kind})` }))} onChange={(e) => setSecretRef(e.target.value)} />
         <TextField id="e2e-user" label="Device username" value={username} onChange={(e) => setUsername(e.target.value)} />
       </div>
       <p style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
@@ -84,15 +95,20 @@ export function RelayE2E({ onChanged }: { onChanged: () => void }) {
     <div style={{ marginTop: 20 }}><Card title="Payload templates (collect / checks / drift / apply / automation)">
       <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
         <Select id="e2e-template" label="Template" value={template} options={RELAY_TEMPLATES.map((t) => ({ value: t.id, label: t.label }))} onChange={(e) => setTemplate(e.target.value)} />
-        <TextField id="e2e-plan" label="planRef (checks/apply)" value={planRef} onChange={(e) => setPlanRef(e.target.value)} />
+        <Select id="e2e-pack" label="Check pack (by name)" value={packId} options={packs.map((x) => ({ value: x.id, label: `${x.name} (${x.platform} v${x.currentVersion})` }))} onChange={(e) => setPackId(e.target.value)} />
+        <TextField id="e2e-plan" label="planRef override (blank = auto)" hint={effectivePlanRef ? `auto: ${effectivePlanRef}` : "auto from pack/CI"} value={planRef} onChange={(e) => setPlanRef(e.target.value)} />
         <TextField id="e2e-hostname" label="Apply hostname op" value={hostname} onChange={(e) => setHostname(e.target.value)} />
       </div>
       <p className="form-note">Shadow never mutates. Real canary: single device, planRef required, relayConfigApply flag must be enabled in Transports. Drift template fetches config; compare baseline separately below.</p>
       <p style={{ display: "flex", gap: 8, marginTop: 12 }}>
         <Button disabled={busy || !ciId} onClick={() => {
           const t = RELAY_TEMPLATES.find((x) => x.id === template)!;
-          void run(`${t.label} submitted`, () => getApi().submitRelayJob({ capability: t.capability, targetCiId: ciId,
-            idempotencyKey: newIdempotencyKey(), ...templatePayload(template, { planRef, hostname, platformHint: platform }) } as never));
+          if (template === "checks" && pack) {
+            void run("Checks submitted", () => getApi().runPrecheck({ packId: pack.id, packVersion: pack.currentVersion, targetCiId: ciId }));
+          } else {
+            void run(`${t.label} submitted`, () => getApi().submitRelayJob({ capability: t.capability, targetCiId: ciId,
+              idempotencyKey: newIdempotencyKey(), ...templatePayload(template, { planRef: effectivePlanRef, hostname, platformHint: platform }) } as never));
+          }
         }}>Submit template</Button>
         <Button disabled={busy || !ciId} onClick={() => void run("Baseline compared", () => getApi().compareRelayBaseline({ ciId }))}>Compare baseline (drift)</Button>
         <Badge tone="info">{template}</Badge>
