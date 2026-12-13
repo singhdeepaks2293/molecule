@@ -1278,7 +1278,7 @@ function assertAttestationStateBinding(att, op, refuse) {
   const exact = attState === dbState && evState === dbState;
   const gateComposite = attState === 'maintenance' &&
     ['verifying', 'building', 'preflight'].includes(evState) &&
-    [evState, 'maintenance', 'migrating', 'validating'].includes(dbState);
+    [evState, 'maintenance', 'migrating', 'validating', 'rolling_back'].includes(dbState);
   if (ev?.operationId !== op.operationId ||
       att.operationTerminal === true || ev?.operationTerminal === true ||
       (!exact && !gateComposite))
@@ -1344,8 +1344,23 @@ async function terminalizeExecuteFailedOperation(sc, { op, att, records, running
   const candidateStarted = records.some((r) => r.operationId === operationId &&
     ((r.kind === 'intent' && r.action === 'compose-up-candidate') ||
      (r.kind === 'observation' && r.action === 'candidate-container')));
-  if (candidateStarted)
+  // Candidate-started rollback finalize (live b4d5d80: candidate
+  // capture refused 'publishes no host port', rollback restored
+  // previous healthy, but rollback capture/finalize threw the same
+  // way — gate set, row maintenance/verifying/rolling_back, env
+  // maintenance=1, bootstrap sign-in gated, no exit). Finalize
+  // 'rolled_back' only on rollback journal proof + verified backup
+  // + full deployed proof below incl. health schema == backup.
+  const rollbackStart = [...records].reverse().find((r) =>
+    r.kind === 'observation' && r.action === 'rollback-start' &&
+    r.operationId === operationId) || null;
+  const backupVerified = [...records].reverse().find((r) =>
+    r.kind === 'backup-verified' && r.operationId === operationId) || null;
+  const rollbackFinalize = candidateStarted && !!rollbackStart;
+  if (candidateStarted && !rollbackFinalize)
     refuse('journal shows the candidate container started; rollback/recovery proof required, not terminalize');
+  if (rollbackFinalize && !backupVerified)
+    refuse('candidate started and rollback began but no backup-verified journal record; schema proof unavailable');
   const gateClearFailed = [...records].reverse().find((r) =>
     r.kind === 'observation' && r.action === 'gate-clear-failed' &&
     r.operationId === operationId) || null;
@@ -1371,7 +1386,8 @@ async function terminalizeExecuteFailedOperation(sc, { op, att, records, running
   const envPath = envFilePath(sc.cfg);
   if (!fs.existsSync(envPath)) refuse('.env absent; env proof unavailable');
   const managed = parseManaged(fs.readFileSync(envPath, 'utf8'));
-  if (managed.MOLECULE_START_MAINTENANCE !== '0')
+  if (managed.MOLECULE_START_MAINTENANCE !== '0' &&
+      !(rollbackFinalize && managed.MOLECULE_START_MAINTENANCE === '1'))
     refuse(`.env MOLECULE_START_MAINTENANCE=${managed.MOLECULE_START_MAINTENANCE ?? null} != 0`);
   if (!managed.MOLECULE_IMAGE) refuse('.env MOLECULE_IMAGE unset');
   if (managed.MOLECULE_IMAGE === commitTag(candidateCommit))
@@ -1432,17 +1448,26 @@ async function terminalizeExecuteFailedOperation(sc, { op, att, records, running
     refuse(`previous release health failed: ${health?.reason || 'no health report'}`);
   if (health.report?.commit && health.report.commit !== deployedCommit)
     refuse(`health commit ${health.report.commit} != deployed ${deployedCommit}`);
-  const reason = failure?.error || (crashInterrupted
+  if (rollbackFinalize &&
+      health.report?.schemaVersion !== backupVerified.schemaVersion)
+    refuse(`health schema ${health.report?.schemaVersion ?? null} != verified backup schema ${backupVerified.schemaVersion}; candidate migration unproven`);
+  const outcome = rollbackFinalize ? 'rolled_back' : 'failed';
+  const reason = rollbackFinalize
+    ? `candidate failed (${rollbackStart.reason || failure?.error || 'unknown'}); previous release restored healthy, rollback finalized by operator recovery on full deployed proof`
+    : failure?.error || (crashInterrupted
     ? `crash-interrupted gated operation terminalized by operator recovery: sidecar died after gate set (last journal record ${lastStageRecord?.kind ?? '?'}/${lastStageRecord?.action ?? '?'} seq ${lastStageRecord?.seq ?? '?'}), candidate never started, deployed release sole writer and healthy`
     : 'execute-failure without error detail; terminalized by operator recovery on full deployed-release proof');
-  await sc.engine.recordOutcome(operationId, 'failed', op.state, reason);
-  sc.orchestrator.opState = 'failed';
+  await sc.engine.recordOutcome(operationId, outcome, op.state, reason);
+  sc.orchestrator.opState = outcome;
   sc.journal.append('terminal', {
-    operationId, outcome: 'failed', reason,
+    operationId, outcome, reason,
     phase: failure?.phase ?? null,
-    via: crashInterrupted
-      ? 'operator-terminalize-crash-interrupted'
-      : 'operator-terminalize-execute-failure',
+    via: rollbackFinalize
+      ? 'operator-finalize-rollback-healthy'
+      : crashInterrupted
+        ? 'operator-terminalize-crash-interrupted'
+        : 'operator-terminalize-execute-failure',
+    rollbackFinalize,
     crashInterrupted,
     lastStageSeq: lastStageRecord?.seq ?? null,
     lastStageAction: lastStageRecord?.action ?? lastStageRecord?.kind ?? null,
@@ -1452,7 +1477,7 @@ async function terminalizeExecuteFailedOperation(sc, { op, att, records, running
     runningCommit, containerId: container.Id,
     envImage: managed.MOLECULE_IMAGE,
   });
-  return { reason, phase: failure?.phase ?? null, crashInterrupted,
+  return { reason, outcome, rollbackFinalize, phase: failure?.phase ?? null, crashInterrupted,
     containerId: container.Id,
     deployedImageId: expectedImageId, healthReport: health.report ?? null };
 }
@@ -1649,7 +1674,7 @@ export async function reconcileTerminalGate(sc, body = {}) {
       // on the full evidence proof, then clear below.
       terminalized = await terminalizeExecuteFailedOperation(sc, {
         op, att, records, runningCommit, deployedCommit });
-      operationState = 'failed';
+      operationState = terminalized.outcome || 'failed';
     }
   }
   if (journalTerminal && conclusive.includes(operationState) &&
@@ -1668,7 +1693,7 @@ export async function reconcileTerminalGate(sc, body = {}) {
     attestedGateState: att.gateState, attestedOperationId: att.operationId ?? null,
     runningCommit, deployedCommit,
     journalOutcome: journalTerminal?.outcome ??
-      (finalized ? 'promoted' : terminalized ? 'failed' : null),
+      (finalized ? 'promoted' : terminalized ? operationState : null),
     reason: journalTerminal?.reason ?? terminalized?.reason ?? null,
     terminalizedExecuteFailure: !!terminalized,
     terminalizedCrashInterrupted: !!terminalized?.crashInterrupted,

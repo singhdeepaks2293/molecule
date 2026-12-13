@@ -835,12 +835,30 @@ export class UpdateOrchestrator {
         throw new Error(`${label} container ${container.Id} started at ${startedAt}, before this create (${notBefore.toISOString()}); refusing leftover container`);
       }
     }
-    const publishedPorts = await this.assertPortOwnership(container, label);
+    // Inspect can race Docker port assignment right after compose
+    // up (live b4d5d80: candidate capture saw no host port, forced
+    // rollback, rollback capture threw identically, gate stuck).
+    // Bounded re-inspect of the SAME container only; a container
+    // that truly publishes nothing still refuses fail-closed.
+    let captured = container;
+    let publishedPorts;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        publishedPorts = await this.assertPortOwnership(captured, label);
+        break;
+      } catch (e) {
+        if (!/publishes no host port/.test(e.message) || attempt >= 5) throw e;
+        await new Promise((r) => setTimeout(r, this.cfg.capturePortRetryMs ?? 1000));
+        const again = await this.docker.findAppContainer(this.cfg.projectName, this.cfg.service);
+        if (!again || again.Id !== container.Id) throw e;
+        captured = again;
+      }
+    }
     this.journal.observation(`${label}-container`, {
-      operationId, containerId: container.Id, imageId: container.Image,
-      startedAt, publishedPorts,
+      operationId, containerId: captured.Id, imageId: captured.Image,
+      startedAt: captured.State?.StartedAt || startedAt, publishedPorts,
     });
-    return container;
+    return captured;
   }
 
   // Reuse an already-built candidate image (e.g. staged by a prior

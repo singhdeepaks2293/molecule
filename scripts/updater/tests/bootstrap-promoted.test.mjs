@@ -923,3 +923,69 @@ test('reconcileTerminalGate terminalizes execute-failed maintenance op on full p
     fs.rmSync(bad.dir, { recursive: true, force: true });
   }
 });
+
+test('reconcileTerminalGate finalizes candidate-started rollback healthy (no host port)', async () => {
+  const { reconcileTerminalGate } = await import('../sidecar.mjs');
+  const fs = await import('node:fs'); const os = await import('node:os'); const path = await import('node:path');
+  const prev = 'b4138db05674ca687853ddb6edea0612648604b1';
+  const cand = 'b4d5d80a954ec7f917eba21ed02c2c0b7e6f3f61';
+  const prevImg = 'sha256:' + 'a'.repeat(64); const candImg = 'sha256:' + 'b'.repeat(64);
+  const mk = ({ schema = 51, withBackup = true } = {}) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rollback-finalize-'));
+    fs.writeFileSync(path.join(dir, '.env'),
+      `MOLECULE_IMAGE=molecule-web:${prev.slice(0, 12)}\nMOLECULE_START_MAINTENANCE=1\n`);
+    const calls = []; let opState = 'rolling_back';
+    const records = [
+      { kind: 'intent', action: 'compose-up-candidate', operationId: 'op1', seq: 10 },
+      ...(withBackup ? [{ kind: 'backup-verified', operationId: 'op1', seq: 9, schemaVersion: 51 }] : []),
+      { kind: 'observation', action: 'rollback-start', operationId: 'op1', seq: 11,
+        reason: 'candidate container x publishes no host port; port ownership unproven, refusing health' },
+      { kind: 'observation', action: 'execute-failure', operationId: 'op1', seq: 12,
+        phase: 'candidate-start', error: 'previous container y publishes no host port' },
+    ];
+    const sc = { journalError: null, needsOperator: true,
+      cfg: { projectDirectory: dir, projectName: 'molecule', service: 'molecule-web',
+        dataVolumeName: 'molecule_molecule-data', operatorUid: process.getuid(), expectedRpcGid: process.getgid() },
+      journal: { records, append: (kind, rec) => { calls.push(['journal', kind, rec]); records.push({ kind, ...rec }); },
+        intent: (a, rec) => ({ seq: 1, action: a, ...rec }), outcome: (a, rec) => calls.push(['outcome', a, rec]),
+        observation: (a, rec) => calls.push(['obs', a, rec]) },
+      gate: { gatePresent: () => true, readGateFile: () => ({ operationId: 'op1', cause: 'maintenance' }),
+        readAttestation: () => ({ attestationSeq: 33, gateState: 'set', operationId: 'op1',
+          operationState: 'maintenance', operationTerminal: false,
+          dbOperationEvidence: { operationId: 'op1', operationState: 'verifying', operationTerminal: false } }),
+        operatorReconcileClear: async (a) => { calls.push(['clear', a]);
+          assert.equal(a.operationState, 'rolled_back');
+          const ev = await a.dbEvidenceProvider(); assert.equal(ev.operationTerminal, true);
+          return { attestationB: { attestationSeq: 35 } }; } },
+      engine: { status: async () => ({ operation: { operationId: 'op1', state: opState, candidateCommit: cand },
+          deployment: { commit: prev, gate: { decision: opState === 'rolled_back' ? 'normal' : 'gated',
+            gated: opState !== 'rolled_back', gatePresent: opState !== 'rolled_back', reasons: [] } } }),
+        recordOutcome: async (id, outcome, expected) => { calls.push(['recordOutcome', id, outcome, expected]);
+          assert.equal(expected, 'rolling_back'); opState = outcome; } },
+      docker: { imageIdOf: async (ref) => ref.includes(cand.slice(0, 12)) ? candImg : prevImg,
+        findAppContainer: async () => ({ Id: 'app1', Image: prevImg, State: { Running: true },
+          Config: { Labels: { 'org.opencontainers.image.revision': prev } } }),
+        assertSoleDataWriter: async () => ['app1'],
+        listContainers: async () => [{ Id: 'app1', ImageID: prevImg }] },
+      orchestrator: { runningOperationId: null, needsOperator: true, opState: null,
+        latestDeployedCommit: () => prev, latestDeployedImageId: () => prevImg,
+        pollHealth: async () => ({ passed: true, report: { passed: true, commit: prev, schemaVersion: schema } }),
+        dbEvidence: async (operationId) => ({ operationId, operationState: opState,
+          operationTerminal: opState === 'rolled_back' }) },
+      compose: { upService: async () => calls.push(['up']) } };
+    return { sc, calls, dir };
+  };
+  const ok = mk(); const res = await reconcileTerminalGate(ok.sc, { acknowledge: true });
+  assert.equal(res.cleared, true); assert.equal(res.operationState, 'rolled_back');
+  assert.equal(res.engineGate.gated, false); assert.equal(ok.sc.needsOperator, false);
+  assert.ok(ok.calls.some((c) => c[0] === 'recordOutcome' && c[2] === 'rolled_back'));
+  const term = ok.calls.find((c) => c[0] === 'journal' && c[1] === 'terminal')[2];
+  assert.equal(term.via, 'operator-finalize-rollback-healthy');
+  fs.rmSync(ok.dir, { recursive: true, force: true });
+  for (const opts of [{ schema: 52 }, { withBackup: false }]) {
+    const bad = mk(opts);
+    await assert.rejects(reconcileTerminalGate(bad.sc, { acknowledge: true }), /schema|backup-verified/);
+    assert.ok(!bad.calls.some((c) => c[0] === 'recordOutcome' || c[0] === 'clear'));
+    fs.rmSync(bad.dir, { recursive: true, force: true });
+  }
+});
