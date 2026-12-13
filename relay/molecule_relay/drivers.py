@@ -20,8 +20,13 @@ arbitrary CLI text is ever sent. It is never used on the job path.
 
 from __future__ import annotations
 
+import base64
+import json
 import os
+import socket
+import ssl
 import time
+import urllib.request
 from typing import Any, Optional
 
 from molecule_relay.failures import detect_command_rejection, map_exception
@@ -101,6 +106,9 @@ class Driver:
     def run_command(self, command: str, read_timeout: float) -> str:
         raise NotImplementedError
 
+    def run_config(self, lines: list[str], read_timeout: float) -> str:
+        raise DriverUnavailable("driver has no config-apply path")
+
     def close(self) -> None:
         raise NotImplementedError
 
@@ -117,6 +125,7 @@ class FakeDriver(Driver):
     def __init__(self, outputs: dict[str, Any]) -> None:
         self.outputs = dict(outputs)
         self.commands_run: list[str] = []
+        self.config_lines: list[str] = []
         self.closed = False
 
     def run_command(self, command: str, read_timeout: float) -> str:
@@ -127,6 +136,14 @@ class FakeDriver(Driver):
         if isinstance(value, BaseException):
             raise value
         return str(value)
+
+    def run_config(self, lines: list[str], read_timeout: float) -> str:
+        self.config_lines.extend(lines)
+        # Simulate device state: subsequent show running-config
+        # returns prior canned config plus applied lines.
+        prior = str(self.outputs.get("show running-config", ""))
+        self.outputs["show running-config"] = prior + "\n" + "\n".join(lines) + "\n"
+        return "configured"
 
     def close(self) -> None:
         self.closed = True
@@ -263,6 +280,19 @@ class NetmikoDriver(Driver):
             output = str(output)
         return check_output_rejection(output)
 
+    def run_config(self, lines: list[str], read_timeout: float) -> str:
+        from nornir_netmiko.tasks import netmiko_send_config
+
+        if self._nornir is None:
+            raise DriverUnavailable("driver was closed")
+        result = self._nornir.run(
+            task=netmiko_send_config, config_commands=lines, read_timeout=read_timeout)
+        host_result = result[self._host_name]
+        if host_result.failed:
+            exc = host_result.exception
+            raise exc if exc is not None else RuntimeError("nornir config task failed")
+        return check_output_rejection(str(host_result.result))
+
     @property
     def connect_ms(self) -> Optional[int]:
         return self._connect_ms
@@ -296,6 +326,132 @@ class NetmikoDriver(Driver):
             self._known_hosts_file = None
 
 
+class TcpCliDriver(Driver):
+    """Lab TCP-CLI console (Drones, transport=tcp-cli).
+
+    Plaintext lab console only — the engine restricts it to
+    lab-only relay groups. If the device prompts Username/Password
+    the vault credential is used; an unauthenticated lab console
+    is reported as-is in evidence, never claimed authenticated.
+    """
+
+    def __init__(self, endpoint, credential, connect_timeout=15):
+        self.endpoint = endpoint
+        self.credential = credential
+        self._connect_ms = None
+        started = time.monotonic()
+        self._sock = socket.create_connection(
+            (str(endpoint["address"]), int(endpoint["port"])), timeout=connect_timeout)
+        self._sock.settimeout(connect_timeout)
+        self._buf = b""
+        banner = self._read_until_prompt(connect_timeout)
+        if "sername" in banner:
+            self._send(str(credential.get("username", "")))
+            self._read_until_prompt(connect_timeout)
+            self._send(str(credential.get("password", "")))
+            self._read_until_prompt(connect_timeout)
+        self._connect_ms = int((time.monotonic() - started) * 1000)
+
+    @property
+    def connect_ms(self):
+        return self._connect_ms
+
+    def _send(self, line: str) -> None:
+        self._sock.sendall((line + "\n").encode())
+
+    def _read_until_prompt(self, timeout: float) -> str:
+        self._sock.settimeout(timeout)
+        deadline = time.monotonic() + timeout
+        data = self._buf
+        self._buf = b""
+        while time.monotonic() < deadline:
+            text = data.decode("utf-8", "replace")
+            tail = text.rstrip()
+            if tail.endswith((">", "#", ":", "Password:", "Username:")):
+                return text
+            try:
+                chunk = self._sock.recv(65536)
+            except socket.timeout:
+                break
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > 1024 * 1024:
+                raise DriverUnavailable("tcp-cli output exceeded 1 MiB cap")
+        return data.decode("utf-8", "replace")
+
+    def run_command(self, command: str, read_timeout: float) -> str:
+        self._send(command)
+        return check_output_rejection(self._read_until_prompt(read_timeout))
+
+    def run_config(self, lines: list[str], read_timeout: float) -> str:
+        out = [self.run_command("enable", read_timeout),
+               self.run_command("configure terminal", read_timeout)]
+        for line in lines:
+            out.append(self.run_command(line, read_timeout))
+        out.append(self.run_command("end", read_timeout))
+        return "\n".join(out)
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except Exception:
+            pass
+        self.credential = {}
+
+
+class EapiDriver(Driver):
+    """EOS eAPI HTTPS JSON-RPC (transport=eapi).
+
+    Vault credential as HTTP Basic auth; TLS verification on by
+    default (endpoint.tlsVerify=false is an explicit lab opt-out
+    recorded by the engine). Commands arrive only from fixed
+    tables / typed-op rendering — never user text.
+    """
+
+    def __init__(self, endpoint, credential, connect_timeout=15):
+        self.endpoint = endpoint
+        self.credential = credential
+        self.timeout = connect_timeout
+        self._connect_ms = None
+
+    @property
+    def connect_ms(self):
+        return self._connect_ms
+
+    def _run_cmds(self, cmds: list[str], read_timeout: float) -> list[str]:
+        body = json.dumps({"jsonrpc": "2.0", "method": "runCmds",
+                           "params": {"version": 1, "cmds": cmds, "format": "text"},
+                           "id": "molecule-relay"}).encode()
+        url = "https://%s:%d/command-api" % (self.endpoint["address"], int(self.endpoint["port"]))
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        token = base64.b64encode(("%s:%s" % (self.credential.get("username", ""),
+                                              self.credential.get("password", ""))).encode()).decode()
+        req.add_header("Authorization", "Basic " + token)
+        ctx = ssl.create_default_context()
+        if self.endpoint.get("tlsVerify") is False:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        started = time.monotonic()
+        with urllib.request.urlopen(req, timeout=read_timeout, context=ctx) as resp:
+            payload = json.loads(resp.read(1024 * 1024).decode())
+        if self._connect_ms is None:
+            self._connect_ms = int((time.monotonic() - started) * 1000)
+        if "error" in payload:
+            raise CommandRejected("eapi-error")
+        return [str(r.get("output", "")) for r in payload.get("result", [])]
+
+    def run_command(self, command: str, read_timeout: float) -> str:
+        return check_output_rejection(self._run_cmds([command], read_timeout)[0])
+
+    def run_config(self, lines: list[str], read_timeout: float) -> str:
+        outs = self._run_cmds(["enable", "configure"] + lines, read_timeout)
+        return check_output_rejection("\n".join(outs))
+
+    def close(self) -> None:
+        self.credential = {}
+
+
 def build_driver(
     endpoint: dict[str, Any],
     credential: dict[str, Any],
@@ -303,8 +459,20 @@ def build_driver(
     connect_timeout: float,
     read_timeout: float,
     work_dir: str,
-) -> NetmikoDriver:
-    """Build the Step 16 driver for one job (single target, no fallback)."""
+) -> Driver:
+    """Build the driver for one job (single target, no fallback).
+
+    Transport is explicit on the endpoint: ssh (Netmiko, pinned
+    host key), tcp-cli (lab console), eapi (EOS HTTPS). No silent
+    fallback between them.
+    """
+    transport = str(endpoint.get("transport") or "ssh")
+    if transport == "tcp-cli":
+        return TcpCliDriver(endpoint, credential, connect_timeout)
+    if transport == "eapi":
+        return EapiDriver(endpoint, credential, connect_timeout)
+    if transport != "ssh":
+        raise DriverUnavailable("unknown endpoint transport %r" % transport)
     return NetmikoDriver(
         endpoint=endpoint,
         credential=credential,

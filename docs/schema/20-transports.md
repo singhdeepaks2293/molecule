@@ -99,3 +99,34 @@ SNMPv3 authPriv client, Relay `config.apply`, NetBox real
 writeback, EOS mutation, key-based SSH auth, scheduled runs,
 running-config collection. Each needs its own phase + review;
 the flags above stay off/unavailable until then.
+
+## Phase 2 — Relay config.apply + collect (#86)
+
+- Relay worker capability `config.apply` (eos/ios-xe; fortios refused):
+  typed ops only — `set_hostname`, `set_interface_description`,
+  `set_ntp_server`. No arbitrary CLI, no chaining/metacharacters;
+  unknown op/field refused in engine AND worker before device contact.
+- Gates: `relayConfigApply` flag **default off** + transport kill
+  switch; `planRef` required; single target; `mode:shadow` fetches
+  running-config, records backup hash + diff, mutates nothing
+  (`applied:false`); `mode:real` requires `canary:true`, then
+  backup-hash → apply → re-fetch post-check; mismatch/transport
+  error after dispatch = outcome unknown, reconcile, never blind
+  retry/rollback.
+- Device transports (endpoint.transport, no fallback): `ssh`
+  Netmiko pinned host key; `tcp-cli` lab console (Drones :2200,
+  lab-only groups, vault credential used if device prompts);
+  `eapi` EOS HTTPS JSON-RPC Basic auth from vault credential,
+  TLS verify on unless endpoint explicitly opts out for lab.
+- Collect: `inventory.collect` via same Relay path; first collect
+  may pass `platformHint` (eos|ios-xe|fortios) when no platform
+  facts exist yet — collected facts overwrite the hint. Non-SSH
+  transports need no SSH host-key pin.
+- Credential: engine resolves device credential secret_ref via
+  vault lease per job; plaintext only in worker memory for the job.
+
+### Packet capture (standing rule)
+Before enabling real mode on a lab device, capture and log in
+`docs/schema/21-relay-apply-capture-log.md`: symptom/goal, capture
+evidence (decoded summary + saved pcap path), root-cause reasoning,
+fix, verification capture. Shadow first, then one canary device.

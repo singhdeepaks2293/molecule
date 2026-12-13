@@ -113,8 +113,8 @@ pub fn capability(key: &str) -> Option<(bool, &'static str)> {
             "real SSH client (russh): pinned host key, vault-ref password auth, fixed 'show version' only")),
         "snmpv3Discovery" => Some((false,
             "unavailable: no audited SNMPv3 authPriv client in tree; hand-rolled USM crypto refused")),
-        "relayConfigApply" => Some((false,
-            "unavailable: Relay is read-only (config.apply refused there, worker not in repo); no EOS mutation in phase 1")),
+        "relayConfigApply" => Some((true,
+            "Relay config.apply typed ops only (hostname/interface-description/ntp), shadow before canary, flag default off")),
         "netboxWriteback" => Some((false,
             "unavailable in phase 1: no NetBox mutation; T7 lab-simulated path unchanged")),
         _ => None,
@@ -186,7 +186,7 @@ fn status(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         json!({"key": k, "enabled": st.enabled(k), "available": available, "note": note})
     }).collect();
     Ok(json!({
-        "phase": 1,
+        "phase": 2,
         "modes": MODES,
         "modeSemantics": {
             "simulated": "lab targets only, records say simulated:true (T8 behaviour)",
@@ -198,7 +198,7 @@ fn status(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         "transports": transports,
         "sshFixedCommands": SSH_FIXED_COMMANDS,
         "sshOutputCapBytes": SSH_OUTPUT_CAP,
-        "mutation": "none in phase 1: no NetBox write, no EOS/config apply",
+        "mutation": "relay config.apply typed ops only when relayConfigApply enabled (default off), shadow first, real canary single-device; no NetBox write",
     }))
 }
 

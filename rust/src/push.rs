@@ -329,8 +329,8 @@ fn status(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         "killSwitchEngaged": ks != 0, "killSwitchReason": reason,
         "killSwitchUpdatedBy": by, "killSwitchUpdatedAt": at,
         "transport": TRANSPORT, "simulated": true,
-        "relayApplyAvailable": false,
-        "transportNote": "Relay is read-only (config.apply refused there); T5 pushes only to seeded lab-simulated devices",
+        "relayApplyAvailable": true,
+        "transportNote": "T5 changeset push is lab-simulated; real device apply is Relay config.apply typed ops via relay.job.submit (flag relayConfigApply default off, shadow then canary)",
         "platforms": [
             {"platform": "eos", "support": "full", "atomic": true},
             {"platform": "ios", "support": "degraded", "atomic": false,

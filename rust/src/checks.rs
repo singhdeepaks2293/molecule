@@ -4197,6 +4197,8 @@ pub(crate) fn run_pack_phase_opts(
             // `checks.pack.test` (phase `test`) is the sole phase
             // that requests them; pre/post/soak never do.
             parse_debug: phase == "test",
+            apply: None,
+            platform_hint: None,
         };
         let job = match crate::relay::submit_job_inner(engine, actor, req) {
             Ok(j) => j,

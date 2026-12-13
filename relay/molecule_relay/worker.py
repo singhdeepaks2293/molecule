@@ -324,6 +324,7 @@ class Worker:
                 templates=msg.get("templates"),
                 parameters=msg.get("parameters"),
                 parse_debug=msg.get("parseDebug") is True,
+                apply=msg.get("apply"),
             )
         finally:
             REGISTRY.clear()
@@ -353,6 +354,7 @@ class Worker:
         templates: Optional[list[dict[str, Any]]] = None,
         parameters: Optional[dict[str, Any]] = None,
         parse_debug: bool = False,
+        apply: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         result = self._new_result(job_id, started_at)
         work_dir = evidence.dir
@@ -414,6 +416,7 @@ class Worker:
                 templates=templates if isinstance(templates, list) else None,
                 parameters=parameters if isinstance(parameters, dict) else None,
                 parse_debug=parse_debug is True,
+                apply=apply,
             )
             cap_result = run_capability(capability, ctx)
             self._emit_progress(job_id, "uploading-evidence", "evidence staged")

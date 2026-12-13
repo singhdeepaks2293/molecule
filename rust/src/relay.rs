@@ -137,6 +137,7 @@ pub const KNOWN_WORKER_CAPABILITIES: &[&str] = &[
     "config.diff",
     "precheck.run",
     "verify.run",
+    "config.apply",
 ];
 pub const MAX_ADVERTISEMENT_BYTES: usize = 4096;
 
@@ -2831,6 +2832,12 @@ pub(crate) struct SubmitRequest {
     /// other capability so a production pre/post run can never
     /// carry debug excerpts.
     pub(crate) parse_debug: bool,
+    /// #86 config.apply typed-ops payload {mode,canary,ops}. Only
+    /// for capability config.apply; validated engine + worker.
+    pub(crate) apply: Option<Value>,
+    /// First-collect platform hint (inventory.collect only, when
+    /// no platform facts exist yet). Facts overwrite it after.
+    pub(crate) platform_hint: Option<String>,
 }
 
 /// Validate the change side of a direct `relay.job.submit` (no
@@ -2871,6 +2878,7 @@ fn resolve_target(
     ci_id: &str,
     capability: &str,
     endpoint_id: Option<&str>,
+    platform_hint: Option<&str>,
 ) -> Result<ResolvedTarget, ApiError> {
     // Primary active endpoint (exactly one primary per CI per
     // kind; the Relay uses the primary unless a job names another
@@ -2992,7 +3000,11 @@ fn resolve_target(
         )
         .optional()
         .map_err(ApiError::from)?
-        .unwrap_or_else(|| "unknown".to_string());
+        .unwrap_or_else(|| match (capability, platform_hint) {
+            ("inventory.collect", Some(h))
+                if KNOWN_RELAY_PLATFORMS.contains(&h) => h.to_string(),
+            _ => "unknown".to_string(),
+        });
     if capability != "inventory.collect" && platform == "unknown" {
         return Err(ApiError::validation(format!(
             "NO_PLATFORM_FACTS: relay target CI '{ci_id}' has no platform facts (platform unknown); run inventory.collect first"
@@ -3005,7 +3017,12 @@ fn resolve_target(
     // submit refuses here (fail-closed, no job row) instead of
     // creating a job the worker must deterministically reject.
     // Trust one with relay.hostkey.trust first.
-    let host_key = engine
+    // Non-SSH transports have no SSH host key: tcp-cli is a lab
+    // console, eapi is TLS. SSH still requires a trusted pin.
+    let host_key: (String, String) = if transport != "ssh" {
+        ("none".to_string(), "none".to_string())
+    } else {
+        engine
         .conn
         .query_row(
             "SELECT algorithm, fingerprint FROM relay_host_keys WHERE endpoint_id = ?1 AND state = 'trusted' ORDER BY created_at DESC LIMIT 1",
@@ -3018,7 +3035,8 @@ fn resolve_target(
             ApiError::validation(format!(
                 "NO_TRUSTED_HOST_KEY: relay target CI '{ci_id}' endpoint '{endpoint_id}' has no trusted host key (trust one with relay.hostkey.trust first); the worker refuses jobs without an expected host key"
             ))
-        })?;
+        })?
+    };
     let (host_key_algorithm, host_key_fingerprint) = host_key;
     // Resolve the credential reference through the secrets path
     // (AES-256-GCM); the plaintext lives in Core memory only, for
@@ -3085,6 +3103,7 @@ fn build_job_message(
     precheck: Option<&Value>,
     parse_debug: bool,
     dispatch_id: &str,
+    apply: Option<&Value>,
 ) -> String {
     let mut envelope = json!({
         "protocol": "molecule.relay/1",
@@ -3118,7 +3137,7 @@ fn build_job_message(
     // envelope. `templateId` in each template entry is the pack's
     // parse NAME (the worker matches (command, templateId == parse
     // name)).
-    if precheck.is_some() {
+    if precheck.is_some() || apply.is_some() {
         if let Some(plan_ref) = plan_ref {
             envelope["planRef"] = json!(plan_ref);
         }
@@ -3162,6 +3181,9 @@ fn build_job_message(
     // ambiguity — on every production precheck/verify job.
     if parse_debug {
         msg["parseDebug"] = json!(true);
+    }
+    if let Some(apply) = apply {
+        msg["apply"] = apply.clone();
     }
     msg.to_string()
 }
@@ -4239,7 +4261,47 @@ pub(crate) fn submit_job_inner(
     // the worker, judgement engine-side). `config.diff` stays OUT
     // (it needs a plan); `relay.device.compareBaseline` is the
     // read-only baseline-compare instead (D6).
-    if !READ_ONLY_CAPABILITIES.contains(&req.capability.as_str()) {
+    // #86: config.apply is the one mutating Relay capability.
+    // Gates, all fail-closed before any job row: transport flag
+    // relayConfigApply enabled (default off) + kill switch off,
+    // typed-ops payload present, planRef present, single target,
+    // real mode requires canary. Shadow never mutates (worker).
+    if req.capability == "config.apply" {
+        crate::transport::gate(engine, "relayConfigApply")
+            .map_err(|m| ApiError::unsupported(format!("UNSUPPORTED_CAPABILITY: {m}")))?;
+        let apply = req.apply.as_ref().ok_or_else(|| ApiError::validation(
+            "config.apply needs apply {mode:shadow|real, canary, ops:[typed ops]}"))?;
+        let mode = apply.get("mode").and_then(|v| v.as_str()).unwrap_or_default();
+        if !matches!(mode, "shadow" | "real") {
+            return Err(ApiError::validation("apply.mode must be shadow|real"));
+        }
+        if mode == "real" && apply.get("canary").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(ApiError::validation(
+                "real config.apply requires canary:true (bounded single-device cohort)"));
+        }
+        let ops = apply.get("ops").and_then(|v| v.as_array())
+            .filter(|o| !o.is_empty() && o.len() <= 20)
+            .ok_or_else(|| ApiError::validation("apply.ops must be 1..20 typed ops"))?;
+        for op in ops {
+            let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or_default();
+            if !matches!(kind, "set_hostname" | "set_interface_description" | "set_ntp_server") {
+                return Err(ApiError::validation(format!(
+                    "unknown typed op '{kind}'; arbitrary CLI is refused")));
+            }
+        }
+        if req.plan_ref.as_deref().unwrap_or_default().is_empty() {
+            return Err(ApiError::validation(
+                "config.apply needs planRef (approved plan/changeset id)"));
+        }
+        if req.target_ci_ids.len() != 1 {
+            return Err(ApiError::validation(
+                "config.apply is single-target only (canary cohort bound)"));
+        }
+    } else if req.apply.is_some() {
+        return Err(ApiError::validation("apply payload is config.apply only"));
+    }
+    if req.capability != "config.apply"
+        && !READ_ONLY_CAPABILITIES.contains(&req.capability.as_str()) {
         let reason = if req.capability == "config.diff" {
             "config.diff is out of scope (it needs a plan); use relay.device.compareBaseline for a read-only baseline comparison instead"
         } else if [
@@ -4418,6 +4480,7 @@ pub(crate) fn submit_job_inner(
             ci,
             &req.capability,
             req.endpoint_id.as_deref(),
+            req.platform_hint.as_deref(),
         )?);
     }
     // 9. Runtime readiness BEFORE creating the row: while the
@@ -4622,6 +4685,7 @@ pub(crate) fn submit_job_inner(
             req.precheck.as_ref(),
             req.parse_debug,
             &dispatch_id,
+            req.apply.as_ref(),
         );
         let job_id_c = job.id.clone();
         let actor_c = actor.clone();
@@ -4884,9 +4948,11 @@ pub(crate) fn submit_for_workflow(
             idempotency_key: p_opt_str(params, "idempotencyKey").map(|s| s.to_string()),
             logical_operation_id: logical_operation_id.map(|s| s.to_string()),
             expires_at: p_opt_str(params, "expiresAt").map(|s| s.to_string()),
-            plan_ref: None,
+            plan_ref: p_opt(params, "planRef"),
             precheck: None,
             parse_debug: false,
+            apply: params.get("apply").cloned(),
+            platform_hint: p_opt(params, "platformHint"),
         },
     )
 }
@@ -5198,9 +5264,11 @@ pub fn rpc_job_submit(engine: &Engine, params: &Value) -> Result<Value, ApiError
             idempotency_key: p_opt(params, "idempotencyKey"),
             logical_operation_id: None,
             expires_at: p_opt(params, "expiresAt"),
-            plan_ref: None,
+            plan_ref: p_opt(params, "planRef"),
             precheck: None,
             parse_debug: false,
+            apply: params.get("apply").cloned(),
+            platform_hint: p_opt(params, "platformHint"),
         },
     )?;
     let job_id = out

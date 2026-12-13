@@ -77,8 +77,8 @@ from molecule_relay.textfsm_parse import (
 # EXPERIMENTAL — Drones emulator only, NOT verified against a physical
 # FortiGate; see EXPERIMENTAL_PLATFORMS below and plan §13).
 CAPABILITIES_BY_PLATFORM: dict[str, set[str]] = {
-    "ios-xe": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run", "verify.run"},
-    "eos": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run", "verify.run"},
+    "ios-xe": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run", "verify.run", "config.apply"},
+    "eos": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run", "verify.run", "config.apply"},
     # FortiOS v0: the same read-only lab set as ios-xe/eos.
     # `config.diff` is in the worker set (as for ios-xe/eos) but the
     # engine's submit gate excludes it from dispatch in Step 17 (it
@@ -548,6 +548,7 @@ class CapabilityContext:
         templates: Optional[list[dict[str, Any]]] = None,
         parameters: Optional[dict[str, Any]] = None,
         parse_debug: bool = False,
+        apply: Optional[dict[str, Any]] = None,
     ) -> None:
         self.ci_id = ci_id
         self.platform = platform
@@ -569,6 +570,7 @@ class CapabilityContext:
         # off so a production precheck/verify run can never carry a
         # debug excerpt.
         self.parse_debug = parse_debug is True
+        self.apply = apply
 
     def cancelled(self) -> bool:
         return bool(self.cancel_check and self.cancel_check())
@@ -649,6 +651,8 @@ def run_capability(capability: str, ctx: CapabilityContext) -> dict[str, Any]:
             if isinstance(connect_ms, int):
                 result["timing"]["connectMs"] = connect_ms
             return result
+    if capability == "config.apply":
+        return _run_apply(ctx, result, started)
     commands = COMMANDS.get(ctx.platform, {}).get(capability)
     if commands is None:
         result["status"] = "not-supported"
@@ -705,6 +709,73 @@ def run_capability(capability: str, ctx: CapabilityContext) -> dict[str, Any]:
     result["status"] = "not-supported"
     result["summary"] = "capability %s is not implemented in Step 16" % capability
     return result
+
+
+def _run_apply(ctx: CapabilityContext, result: dict[str, Any], started: float) -> dict[str, Any]:
+    """#86 config.apply: typed ops only, shadow never mutates.
+
+    Shadow: fetch running, render typed ops, return diff + backup
+    hash, applied=false. Real (canary only, engine-gated flag):
+    backup hash -> run_config(rendered lines) -> re-fetch ->
+    post-check expected lines; mismatch is failed/unknown, never
+    success, never blind rollback.
+    """
+    from molecule_relay.apply_ops import ApplyOpError, expected_lines, render_ops, validate_apply
+
+    def done(status, summary, details, code=None):
+        result["status"] = status
+        result["summary"] = summary
+        result["details"] = details
+        if code:
+            result["failureKind"] = "command-acceptance"
+            result["failureCode"] = code
+        result["timing"]["runMs"] = int((time.monotonic() - started) * 1000)
+        return result
+
+    try:
+        spec = validate_apply(ctx.apply)
+        lines = render_ops(ctx.platform, spec["ops"])
+    except ApplyOpError as exc:
+        return done("failed", f"config.apply refused: {exc}", {"reason": "typed-op-validation"}, "COMMAND_REJECTED")
+    try:
+        before = ctx.driver.run_command("show running-config", ctx.read_timeout)
+        check_output_rejection(before)
+    except BaseException as exc:
+        code, kind, detail = map_driver_error(exc, phase="command")
+        result["failureKind"] = kind
+        return done("failed", f"config.apply backup fetch failed: {detail}",
+                    {"failureDetail": detail}, code)
+    backup_hash = hashlib.sha256(before.encode()).hexdigest()
+    result["configHashes"]["before"] = "sha256:" + backup_hash
+    missing = [l for l in expected_lines(ctx.platform, spec["ops"]) if l not in before]
+    details = {"mode": spec["mode"], "canary": spec["canary"], "ops": spec["ops"],
+               "renderedLines": lines, "backupSha256": backup_hash,
+               "diffLines": missing, "applied": False}
+    if spec["mode"] == "shadow":
+        return done("completed",
+                    f"shadow apply: {len(missing)} line(s) would change; nothing mutated",
+                    details)
+    if ctx.cancelled():
+        return done("failed", "job cancelled before apply; nothing mutated",
+                    {**details, "reason": "cancelled"}, "WORKER_ERROR")
+    try:
+        ctx.driver.run_config(lines, ctx.read_timeout)
+        after = ctx.driver.run_command("show running-config", ctx.read_timeout)
+    except BaseException as exc:
+        code, kind, detail = map_driver_error(exc, phase="command")
+        result["failureKind"] = kind
+        return done("failed",
+                    f"config.apply outcome unknown after dispatch: {detail}; reconcile, never blind retry",
+                    {**details, "outcome": "unknown", "failureDetail": detail}, code)
+    result["configHashes"]["after"] = "sha256:" + hashlib.sha256(after.encode()).hexdigest()
+    still = [l for l in expected_lines(ctx.platform, spec["ops"]) if l not in after]
+    if still:
+        return done("failed",
+                    "post-check failed: expected lines absent after apply; outcome unknown, reconcile",
+                    {**details, "applied": True, "outcome": "unknown", "missingAfter": still},
+                    "POSTCHECK_FAILED")
+    return done("completed", "applied via Relay typed ops; backup hash recorded, post-check passed",
+                {**details, "applied": True, "postcheck": "passed"})
 
 
 def _finish_guarded(finish, ctx, result, outputs, **kwargs):

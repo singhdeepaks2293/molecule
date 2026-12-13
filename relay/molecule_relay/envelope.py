@@ -145,7 +145,7 @@ class EnvelopeValidator:
         # planRef is the pack version id and must be non-null (it pins
         # the pack version the change was approved with — Checks
         # Design §2.1, §6.2; D-V4 for the post phase).
-        if envelope.get("capability") in ("precheck.run", "verify.run"):
+        if envelope.get("capability") in ("precheck.run", "verify.run", "config.apply"):
             if envelope.get("planRef") is None:
                 return False, REASON_PLAN_REQUIRED, {}
             self.seen_nonces.add(nonce)
@@ -236,7 +236,15 @@ def validate_job_message(msg: Any) -> tuple[bool, Optional[str], dict[str, Any]]
         # excerpts for a production run.
         if "parseDebug" in msg and not isinstance(msg.get("parseDebug"), bool):
             return False, "malformed-job", {"missingField": "parseDebug"}
-    elif "parseDebug" in msg:
+    if capability == "config.apply":
+        from molecule_relay.apply_ops import ApplyOpError, validate_apply
+        try:
+            validate_apply(msg.get("apply"))
+        except ApplyOpError as exc:
+            return False, "malformed-job", {"missingField": "apply", "detail": str(exc)}
+    elif "apply" in msg:
+        return False, "malformed-job", {"missingField": "apply"}
+    if capability not in ("precheck.run",) and "parseDebug" in msg:
         # Parse debug exists only on check-run jobs; anywhere else it
         # is a malformed job, never silently ignored.
         return False, "malformed-job", {"missingField": "parseDebug"}
