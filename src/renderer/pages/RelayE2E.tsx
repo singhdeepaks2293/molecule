@@ -1,0 +1,103 @@
+import { useCallback, useEffect, useState } from "react";
+import { Badge, Button, Card, Select, TextField } from "../components/primitives";
+import { getApi, hasPermission, isDesignPreview } from "../lib/api";
+import { useToast } from "../lib/toast";
+import { PERM_RELAY_MANAGE, newIdempotencyKey } from "../lib/step16";
+import type { RelayEndpoint, RelayCredentialRef, RelayPlatformCapability } from "../../shared/ipc";
+
+/** E2E Relay management: endpoint/credential/platform + payload templates.
+ * Secrets are vault refs only — never values. Apply shadow never mutates;
+ * real requires canary + planRef + relayConfigApply flag (engine-enforced). */
+export const RELAY_TEMPLATES = [
+  { id: "collect", label: "Collect (inventory.collect)", capability: "inventory.collect" },
+  { id: "checks", label: "Checks (precheck.run, planRef=pack version)", capability: "precheck.run" },
+  { id: "drift", label: "Drift (config.fetch + compare baseline)", capability: "config.fetch" },
+  { id: "apply-shadow", label: "Apply shadow (no mutate)", capability: "config.apply" },
+  { id: "apply-canary", label: "Apply canary real (1 device)", capability: "config.apply" },
+  { id: "automation", label: "Automation verify (verify.run)", capability: "verify.run" },
+] as const;
+
+export function templatePayload(id: string, f: { planRef: string; hostname: string; platformHint: string }) {
+  const base: Record<string, unknown> = {};
+  if (f.planRef) base.planRef = f.planRef;
+  if (f.platformHint) base.platformHint = f.platformHint;
+  if (id === "apply-shadow" || id === "apply-canary") {
+    base.apply = { mode: id === "apply-shadow" ? "shadow" : "real", canary: id === "apply-canary",
+      ops: [{ op: "set_hostname", hostname: f.hostname || "demo-eos1" }] };
+  }
+  return base;
+}
+
+export function RelayE2E({ onChanged }: { onChanged: () => void }) {
+  const { notify } = useToast();
+  const canManage = isDesignPreview || hasPermission(PERM_RELAY_MANAGE);
+  const [endpoints, setEndpoints] = useState<RelayEndpoint[]>([]);
+  const [caps, setCaps] = useState<RelayPlatformCapability[]>([]);
+  const [creds, setCreds] = useState<RelayCredentialRef[]>([]);
+  const [ciId, setCiId] = useState(""); const [address, setAddress] = useState("");
+  const [port, setPort] = useState("2200"); const [transport, setTransport] = useState("tcp-cli");
+  const [kind, setKind] = useState("management"); const [secretRef, setSecretRef] = useState("");
+  const [username, setUsername] = useState("molecule"); const [platform, setPlatform] = useState("eos");
+  const [template, setTemplate] = useState<string>("collect");
+  const [planRef, setPlanRef] = useState(""); const [hostname, setHostname] = useState("demo-eos1");
+  const [busy, setBusy] = useState(false); const [result, setResult] = useState("");
+
+  const load = useCallback(async () => {
+    const api = getApi();
+    const [e, c] = await Promise.all([api.listRelayEndpoints({}), api.listRelayCapabilities()]);
+    if (e.ok) setEndpoints(e.data);
+    if (c.ok) setCaps(c.data);
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+
+  const run = async (label: string, fn: () => Promise<{ ok: boolean; data?: unknown; error?: { message: string } }>) => {
+    setBusy(true); const r = await fn(); setBusy(false);
+    if (!r.ok) { notify("error", r.error?.message ?? label); setResult(r.error?.message ?? ""); return; }
+    notify("success", label); setResult(JSON.stringify(r.data, null, 2).slice(0, 2000));
+    await load(); onChanged();
+  };
+
+  if (!canManage) return <Card title="E2E device management"><p className="form-note">Needs relay:manage.</p></Card>;
+  return (<>
+    <div style={{ marginTop: 20 }}><Card title="E2E device management (endpoint / credential / platform)">
+      <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+        <TextField id="e2e-ci" label="Target CI id" value={ciId} onChange={(e) => setCiId(e.target.value)} required />
+        <TextField id="e2e-addr" label="Address" hint="e.g. 172.24.23.4" value={address} onChange={(e) => setAddress(e.target.value)} />
+        <TextField id="e2e-port" label="Port" value={port} onChange={(e) => setPort(e.target.value)} />
+        <Select id="e2e-transport" label="Transport" value={transport} options={["tcp-cli", "ssh", "eapi"]} onChange={(e) => setTransport(e.target.value)} />
+        <TextField id="e2e-kind" label="Kind" value={kind} onChange={(e) => setKind(e.target.value)} />
+        <Select id="e2e-platform" label="Platform" value={platform} options={["eos", "ios-xe", "fortios"]} onChange={(e) => setPlatform(e.target.value)} />
+        <TextField id="e2e-secret" label="Vault secret ref (id only)" value={secretRef} onChange={(e) => setSecretRef(e.target.value)} />
+        <TextField id="e2e-user" label="Device username" value={username} onChange={(e) => setUsername(e.target.value)} />
+      </div>
+      <p style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
+        <Button disabled={busy || !ciId || !address} onClick={() => void run("Endpoint created", () => getApi().createRelayEndpoint({ ciId, kind, address, port: Number(port) || 22, transport, isPrimary: true }))}>Create endpoint</Button>
+        <Button disabled={busy || !ciId || !secretRef} onClick={() => void run("Credential bound", () => getApi().setRelayCredential({ ciId, secretRef, username, kind: "password", privilege: "enable" }))}>Bind credential</Button>
+        <Button disabled={busy || !ciId} onClick={() => void run("Platform facts set", () => getApi().setRelayPlatformFacts({ ciId, platform }))}>Set platform</Button>
+        <Button disabled={busy || !ciId} onClick={() => void run("Credentials listed", async () => { const r = await getApi().listRelayCredentials(ciId); if (r.ok) setCreds(r.data); return r; })}>List credentials</Button>
+        <Button disabled={busy} onClick={() => void run("Worker started", () => getApi().startRelayWorker())}>Start worker</Button>
+      </p>
+      <p className="form-note">Endpoints {endpoints.length}: {endpoints.map((e) => `${e.address}:${e.port} ${e.transport} (${e.state})`).join(", ") || "none"}</p>
+      <p className="form-note">Credentials {creds.length} (refs only) · Platform capabilities {caps.length}</p>
+      {endpoints.map((e) => <p key={e.id}><code>{e.id}</code> {e.ciId} <Button disabled={busy} onClick={() => void run("Endpoint retired", () => getApi().retireRelayEndpoint({ endpointId: e.id, reason: "E2E retire" }))}>Retire</Button></p>)}
+    </Card></div>
+    <div style={{ marginTop: 20 }}><Card title="Payload templates (collect / checks / drift / apply / automation)">
+      <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+        <Select id="e2e-template" label="Template" value={template} options={RELAY_TEMPLATES.map((t) => ({ value: t.id, label: t.label }))} onChange={(e) => setTemplate(e.target.value)} />
+        <TextField id="e2e-plan" label="planRef (checks/apply)" value={planRef} onChange={(e) => setPlanRef(e.target.value)} />
+        <TextField id="e2e-hostname" label="Apply hostname op" value={hostname} onChange={(e) => setHostname(e.target.value)} />
+      </div>
+      <p className="form-note">Shadow never mutates. Real canary: single device, planRef required, relayConfigApply flag must be enabled in Transports. Drift template fetches config; compare baseline separately below.</p>
+      <p style={{ display: "flex", gap: 8, marginTop: 12 }}>
+        <Button disabled={busy || !ciId} onClick={() => {
+          const t = RELAY_TEMPLATES.find((x) => x.id === template)!;
+          void run(`${t.label} submitted`, () => getApi().submitRelayJob({ capability: t.capability, targetCiId: ciId,
+            idempotencyKey: newIdempotencyKey(), ...templatePayload(template, { planRef, hostname, platformHint: platform }) } as never));
+        }}>Submit template</Button>
+        <Button disabled={busy || !ciId} onClick={() => void run("Baseline compared", () => getApi().compareRelayBaseline({ ciId }))}>Compare baseline (drift)</Button>
+        <Badge tone="info">{template}</Badge>
+      </p>
+      {result ? <pre style={{ whiteSpace: "pre-wrap", maxHeight: 240, overflow: "auto" }}>{result}</pre> : null}
+    </Card></div>
+  </>);
+}

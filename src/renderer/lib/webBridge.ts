@@ -73,6 +73,7 @@ const METHOD_MAP: Record<
   checkWorkflowStep: "workflow.checkStep",
   // ----- ITSM Step 16: local Relay
   getRelayHealth: "relay.health",
+  startRelayWorker: "relay.worker.start",
   submitRelayJob: "relay.job.submit",
   getRelayJob: "relay.job.get",
   listRelayJobs: "relay.job.list",

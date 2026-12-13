@@ -951,6 +951,7 @@ export interface RendererApi {
   // installed (no engine runs in design preview) and every list
   // is empty — never a fake job, node or evidence row. -----
   getRelayHealth(): Promise<ApiResult<RelayHealth>>;
+  startRelayWorker(): Promise<ApiResult<RelayHealth>>;
   submitRelayJob(req: Omit<Parameters<MoleculeApi["submitRelayJob"]>[0], "sessionId">): Promise<ApiResult<RelayJob>>;
   getRelayJob(jobId: string): Promise<ApiResult<RelayJobDetail>>;
   listRelayJobs(filters?: Omit<Parameters<MoleculeApi["listRelayJobs"]>[0], "sessionId">): Promise<ApiResult<RelayJobListResponse>>;
@@ -3574,6 +3575,12 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
           return ok(res.data);
         },
       ),
+    startRelayWorker: () =>
+      authed<RelayHealth>(null as unknown as RelayHealth, async (s) => {
+        const res = await bridge!.startRelayWorker({ sessionId: s });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
     submitRelayJob: (req) =>
       authed<RelayJob>(null as unknown as RelayJob, async (s) => {
         const res = await bridge!.submitRelayJob({ sessionId: s, ...req });

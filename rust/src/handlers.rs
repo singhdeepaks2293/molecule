@@ -572,6 +572,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "intel.changerisk.gate.list",
     "intel.changerisk.gate.get",
     "relay.health",
+    "relay.worker.start",
     "relay.job.submit",
     "relay.job.get",
     "relay.job.list",
@@ -1169,6 +1170,7 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
         // relay:hostkey_trust / relay:evidence_read per the v18
         // grants); the dispatch arms only route.
         "relay.health" => crate::relay::rpc_health(engine, params),
+        "relay.worker.start" => crate::relay::rpc_worker_start(engine, params),
         "relay.job.submit" => crate::relay::rpc_job_submit(engine, params),
         "relay.job.get" => crate::relay::rpc_job_get(engine, params),
         "relay.job.list" => crate::relay::rpc_job_list(engine, params),

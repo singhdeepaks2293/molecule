@@ -5090,6 +5090,19 @@ fn job_public_json(engine: &Engine, row: &JobRow) -> Value {
 /// reported only when the packaged venv python exists (true); with
 /// a system python there is no venv to report on, so the field is
 /// omitted rather than misreported.
+/// `relay.worker.start` — operator start/restart (relay:manage).
+/// ensure_ready applies watchdog + one-auto-restart discipline;
+/// honest error if runtime missing/down. Returns health.
+pub fn rpc_worker_start(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "relay.worker.start", Some(PERM_RELAY_MANAGE))?;
+    {
+        let mut sup = match engine.relay.lock() { Ok(g)=>g, Err(p)=>p.into_inner() };
+        sup.ensure_ready(engine)?;
+    }
+    let _ = engine.audit(&ctx.username, "relay.worker.start", "local", "success", "relay worker start requested from GUI");
+    rpc_health(engine, params)
+}
+
 pub fn rpc_health(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let _ctx = engine.require_session(params, "relay.health", Some(PERM_RELAY_READ))?;
     let view = {

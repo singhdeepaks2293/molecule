@@ -977,6 +977,8 @@ const api: MoleculeApi = {
   // engine is the sole authority — see src/shared/ipc.ts). -----
   getRelayHealth: (req: { sessionId: string }) =>
     invoke<RelayHealth>("relay.health", { ...req }),
+  startRelayWorker: (req: { sessionId: string }) =>
+    invoke<RelayHealth>("relay.worker.start", { ...req }),
   submitRelayJob: (req: { sessionId: string; capability: string; targetCiId: string; endpointId?: string; groupId?: string; changeId?: string; idempotencyKey?: string }) =>
     invoke<RelayJob>("relay.job.submit", { ...req }),
   getRelayJob: (req: { sessionId: string; jobId: string }) =>
@@ -1023,9 +1025,9 @@ const api: MoleculeApi = {
     invoke<RelayEvidenceChunk>("relay.evidence.getChunk", { ...req }),
   deleteRelayEvidence: (req: { sessionId: string; evidenceId: string }) =>
     invoke<{ id: string; deleted: boolean }>("relay.evidence.delete", { ...req }),
-  createRelayEndpoint: (req: { sessionId: string; host: string; port?: number; platform?: string; groupId?: string }) =>
+  createRelayEndpoint: (req: { sessionId: string; ciId: string; kind: string; address: string; port?: number; transport?: string; isPrimary?: boolean }) =>
     invoke<RelayEndpoint>("relay.endpoint.create", { ...req }),
-  listRelayEndpoints: (req: { sessionId: string; groupId?: string }) =>
+  listRelayEndpoints: (req: { sessionId: string; ciId?: string; kind?: string; state?: string }) =>
     invoke<RelayEndpoint[]>("relay.endpoint.list", { ...req }),
   getRelayEndpoint: (req: { sessionId: string; endpointId: string }) =>
     invoke<RelayEndpoint>("relay.endpoint.get", { ...req }),
@@ -1033,11 +1035,11 @@ const api: MoleculeApi = {
     invoke<RelayEndpoint>("relay.endpoint.update", { ...req }),
   retireRelayEndpoint: (req: { sessionId: string; endpointId: string; reason?: string }) =>
     invoke<RelayEndpoint>("relay.endpoint.retire", { ...req }),
-  setRelayPlatformFacts: (req: { sessionId: string; ciId: string; facts: Record<string, unknown> }) =>
+  setRelayPlatformFacts: (req: { sessionId: string; ciId: string; platform: string; platformVersion?: string; model?: string; serial?: string }) =>
     invoke<RelayPlatformFacts>("relay.device.setPlatformFacts", { ...req }),
   getRelayPlatformFacts: (req: { sessionId: string; ciId: string }) =>
     invoke<RelayPlatformFacts>("relay.device.getPlatformFacts", { ...req }),
-  setRelayCredential: (req: { sessionId: string; ciId: string; credentialRef: string }) =>
+  setRelayCredential: (req: { sessionId: string; ciId: string; secretRef: string; endpointId?: string; username?: string; kind?: string; privilege?: string }) =>
     invoke<RelayCredentialRef>("relay.device.setCredential", { ...req }),
   listRelayCredentials: (req: { sessionId: string; ciId: string }) =>
     invoke<RelayCredentialRef[]>("relay.device.listCredentials", { ...req }),

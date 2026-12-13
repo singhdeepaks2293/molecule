@@ -18,6 +18,7 @@ import { DataTable, type Column } from "../components/Table";
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { formatBytes, formatDateTime } from "../lib/itsm";
+import { RelayE2E } from "./RelayE2E";
 import { ObservabilitySecondary, ObservabilityStaleBanner, ObservabilityWorkspace, useObservabilitySources } from "./ObservabilityWorkspace";
 import {
   EVIDENCE_CHUNK_SIZE,
@@ -213,8 +214,8 @@ const NOT_IN_STEP_16: { name: string; reason: string }[] = [
     reason: "No template renderer exists yet — rendering is Step 17. The render capability is not offered here.",
   },
   {
-    name: "config.apply / config.rollback",
-    reason: "Change execution is not offered by this build. An apply or rollback runs only under a validated delegation and a passed execution gate; the Step 16 UI does not submit write jobs.",
+    name: "config.rollback",
+    reason: "Rollback is not offered; config.apply shadow/canary is in E2E templates above (flag-gated).",
   },
   {
     name: "verify.run",
@@ -224,10 +225,7 @@ const NOT_IN_STEP_16: { name: string; reason: string }[] = [
     name: "Discovery",
     reason: "There is no discovery capability in Step 16. Nodes are registered explicitly (relay.node.register) and endpoints are created explicitly — nothing here scans a network.",
   },
-  {
-    name: "Endpoint, device & platform management",
-    reason: "The relay.endpoint.*, relay.device.* and relay.platform.* methods exist in the API contract for later steps, but this build offers no forms for them — endpoints, platform facts, credentials and capability tables are not managed from this page yet.",
-  },
+
   {
     name: "Host-key rotation & evidence deletion",
     reason: "relay.hostkey.rotate and relay.evidence.delete exist in the API contract but are not offered by this build — trust and list only.",
@@ -680,7 +678,7 @@ export function RelayPage() {
                 {health.jobs.active} active / {health.jobs.total} total
               </dd>
             </dl>
-            <p className="form-note">{runtimeStateExplanation(health.runtime.state)}</p>
+            <p className="form-note">{runtimeStateExplanation(health.runtime.state)}</p><p><Button onClick={async()=>{const r=await getApi().startRelayWorker(); if(r.ok){notify("success","Relay worker started"); await load();} else notify("error",r.error.message);}}>Start worker</Button></p>
             {health.runtime.state === "relay-runtime-not-installed" ? (
               <p className="form-note">
                 No job can run while the runtime is absent. This is an
@@ -696,6 +694,7 @@ export function RelayPage() {
         )}
       </Card>
 
+      <RelayE2E onChanged={() => void load()} />
       <div style={{ marginTop: 20 }}>
         <Card title="Relay groups">
         <ObservabilityStaleBanner staleSince={sources.stale.groups ?? null} />

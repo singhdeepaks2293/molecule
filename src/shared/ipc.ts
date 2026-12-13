@@ -1294,6 +1294,7 @@ export type MoleculeMethod =
   // is the authority; these names are the Step 16 method contract
   // the engine worker implements.
   | "relay.health"
+  | "relay.worker.start"
   | "relay.job.submit"
   | "relay.job.get"
   | "relay.job.list"
@@ -2012,7 +2013,8 @@ export interface MoleculeApi {
   // Param shapes are the Step 16 brief's contract — adapt to the
   // engine's actual shape if it differs; never invent fields. -----
   getRelayHealth(req: { sessionId: string }): Promise<ApiResult<RelayHealth>>;
-  submitRelayJob(req: { sessionId: string; capability: string; targetCiId: string; endpointId?: string; groupId?: string; changeId?: string; idempotencyKey?: string }): Promise<ApiResult<RelayJob>>;
+  startRelayWorker(req: { sessionId: string }): Promise<ApiResult<RelayHealth>>;
+  submitRelayJob(req: { sessionId: string; capability: string; targetCiId: string; endpointId?: string; groupId?: string; changeId?: string; idempotencyKey?: string; planRef?: string; platformHint?: string; apply?: { mode: "shadow"|"real"; canary?: boolean; ops: Array<Record<string, unknown>> } }): Promise<ApiResult<RelayJob>>;
   getRelayJob(req: { sessionId: string; jobId: string }): Promise<ApiResult<RelayJobDetail>>;
   listRelayJobs(req: { sessionId: string; state?: string; capability?: string; limit?: number; offset?: number }): Promise<ApiResult<RelayJobListResponse>>;
   cancelRelayJob(req: { sessionId: string; jobId: string; reason: string }): Promise<ApiResult<RelayJob>>;
@@ -2035,14 +2037,14 @@ export interface MoleculeApi {
   getRelayEvidence(req: { sessionId: string; evidenceId: string }): Promise<ApiResult<RelayEvidence>>;
   getRelayEvidenceChunk(req: { sessionId: string; evidenceId: string; offset: number; length?: number }): Promise<ApiResult<RelayEvidenceChunk>>;
   deleteRelayEvidence(req: { sessionId: string; evidenceId: string }): Promise<ApiResult<{ id: string; deleted: boolean }>>;
-  createRelayEndpoint(req: { sessionId: string; host: string; port?: number; platform?: string; groupId?: string }): Promise<ApiResult<RelayEndpoint>>;
-  listRelayEndpoints(req: { sessionId: string; groupId?: string }): Promise<ApiResult<RelayEndpoint[]>>;
+  createRelayEndpoint(req: { sessionId: string; ciId: string; kind: string; address: string; port?: number; transport?: string; isPrimary?: boolean }): Promise<ApiResult<RelayEndpoint>>;
+  listRelayEndpoints(req: { sessionId: string; ciId?: string; kind?: string; state?: string }): Promise<ApiResult<RelayEndpoint[]>>;
   getRelayEndpoint(req: { sessionId: string; endpointId: string }): Promise<ApiResult<RelayEndpoint>>;
-  updateRelayEndpoint(req: { sessionId: string; endpointId: string; host?: string; port?: number; platform?: string }): Promise<ApiResult<RelayEndpoint>>;
+  updateRelayEndpoint(req: { sessionId: string; endpointId: string; address?: string; port?: number; transport?: string; kind?: string; isPrimary?: boolean; state?: string }): Promise<ApiResult<RelayEndpoint>>;
   retireRelayEndpoint(req: { sessionId: string; endpointId: string; reason?: string }): Promise<ApiResult<RelayEndpoint>>;
-  setRelayPlatformFacts(req: { sessionId: string; ciId: string; facts: Record<string, unknown> }): Promise<ApiResult<RelayPlatformFacts>>;
+  setRelayPlatformFacts(req: { sessionId: string; ciId: string; platform: string; platformVersion?: string; model?: string; serial?: string }): Promise<ApiResult<RelayPlatformFacts>>;
   getRelayPlatformFacts(req: { sessionId: string; ciId: string }): Promise<ApiResult<RelayPlatformFacts>>;
-  setRelayCredential(req: { sessionId: string; ciId: string; credentialRef: string }): Promise<ApiResult<RelayCredentialRef>>;
+  setRelayCredential(req: { sessionId: string; ciId: string; secretRef: string; endpointId?: string; username?: string; kind?: string; privilege?: string }): Promise<ApiResult<RelayCredentialRef>>;
   listRelayCredentials(req: { sessionId: string; ciId: string }): Promise<ApiResult<RelayCredentialRef[]>>;
   revokeRelayCredential(req: { sessionId: string; credentialId: string; reason?: string }): Promise<ApiResult<RelayCredentialRef>>;
   compareRelayBaseline(req: { sessionId: string; ciId: string; baselineId?: string }): Promise<ApiResult<RelayBaselineComparison>>;
@@ -4304,13 +4306,9 @@ export interface RelayEvidenceChunk {
 
 /** One Relay endpoint (device connection record). */
 export interface RelayEndpoint {
-  id: string;
-  host: string;
-  port?: number | null;
-  platform?: string | null;
-  groupId?: string | null;
-  state?: string;
-  createdAt?: string;
+  id: string; ciId: string; kind: string; address: string; host?: string;
+  port?: number | null; transport?: string; isPrimary?: boolean;
+  state?: string; createdAt?: string;
 }
 
 /** Platform facts recorded for a CI. */
@@ -4326,6 +4324,8 @@ export interface RelayPlatformFacts {
 export interface RelayCredentialRef {
   id: string;
   ciId: string;
+  endpointId?: string | null;
+  kind?: string; privilege?: string;
   credentialRef: string;
   state?: string;
   createdAt?: string;
