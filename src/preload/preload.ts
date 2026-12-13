@@ -993,9 +993,9 @@ const api: MoleculeApi = {
     invoke<RelayGroup[]>("relay.group.list", { ...req }),
   getRelayGroup: (req: { sessionId: string; groupId: string }) =>
     invoke<RelayGroup>("relay.group.get", { ...req }),
-  addRelayGroupMember: (req: { sessionId: string; groupId: string; nodeId: string }) =>
+  addRelayGroupMember: (req: { sessionId: string; groupId: string; ciId: string }) =>
     invoke<RelayGroup>("relay.group.addMember", { ...req }),
-  removeRelayGroupMember: (req: { sessionId: string; groupId: string; nodeId: string }) =>
+  removeRelayGroupMember: (req: { sessionId: string; groupId: string; ciId: string }) =>
     invoke<RelayGroup>("relay.group.removeMember", { ...req }),
   suspendRelayGroup: (req: { sessionId: string; groupId: string; reason?: string }) =>
     invoke<RelayGroup>("relay.group.suspend", { ...req }),

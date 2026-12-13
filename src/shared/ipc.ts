@@ -2021,8 +2021,8 @@ export interface MoleculeApi {
   createRelayGroup(req: { sessionId: string; name: string; rolloutStage?: string; labOnly?: boolean }): Promise<ApiResult<RelayGroup>>;
   listRelayGroups(req: { sessionId: string }): Promise<ApiResult<RelayGroup[]>>;
   getRelayGroup(req: { sessionId: string; groupId: string }): Promise<ApiResult<RelayGroup>>;
-  addRelayGroupMember(req: { sessionId: string; groupId: string; nodeId: string }): Promise<ApiResult<RelayGroup>>;
-  removeRelayGroupMember(req: { sessionId: string; groupId: string; nodeId: string }): Promise<ApiResult<RelayGroup>>;
+  addRelayGroupMember(req: { sessionId: string; groupId: string; ciId: string }): Promise<ApiResult<RelayGroup>>;
+  removeRelayGroupMember(req: { sessionId: string; groupId: string; ciId: string }): Promise<ApiResult<RelayGroup>>;
   suspendRelayGroup(req: { sessionId: string; groupId: string; reason?: string }): Promise<ApiResult<RelayGroup>>;
   revokeRelayGroup(req: { sessionId: string; groupId: string; reason?: string }): Promise<ApiResult<RelayGroup>>;
   registerRelayNode(req: { sessionId: string; name: string; endpointId?: string; groupId?: string }): Promise<ApiResult<RelayNode>>;

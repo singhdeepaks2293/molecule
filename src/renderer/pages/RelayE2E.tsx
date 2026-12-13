@@ -3,7 +3,12 @@ import { Badge, Button, Card, Select, TextField } from "../components/primitives
 import { getApi, hasPermission, isDesignPreview } from "../lib/api";
 import { useToast } from "../lib/toast";
 import { PERM_RELAY_MANAGE, newIdempotencyKey } from "../lib/step16";
-import type { RelayEndpoint, RelayCredentialRef, RelayPlatformCapability, ConfigurationItem, SecretRef, CheckPack } from "../../shared/ipc";
+import type { RelayEndpoint, RelayCredentialRef, RelayGroup, RelayPlatformCapability, ConfigurationItem, SecretRef, CheckPack } from "../../shared/ipc";
+
+/** Lab Relay group auto-created/assigned by the E2E GUI. Jobs fail
+ * closed (NO_RELAY_GROUP) until the CI is a member of an active
+ * lab-only group; the worker envelope group is also "rg-lab". */
+export const E2E_RELAY_GROUP = "rg-lab";
 
 /** E2E Relay management: endpoint/credential/platform + payload templates.
  * Secrets are vault refs only — never values. Apply shadow never mutates;
@@ -43,18 +48,45 @@ export function RelayE2E({ onChanged }: { onChanged: () => void }) {
   const [busy, setBusy] = useState(false); const [result, setResult] = useState("");
   const [cis, setCis] = useState<ConfigurationItem[]>([]); const [secrets, setSecrets] = useState<SecretRef[]>([]);
   const [packs, setPacks] = useState<CheckPack[]>([]); const [packId, setPackId] = useState("");
+  const [groups, setGroups] = useState<RelayGroup[]>([]);
 
   const load = useCallback(async () => {
     const api = getApi();
-    const [e, c, ci, sec, pk] = await Promise.all([api.listRelayEndpoints({}), api.listRelayCapabilities(),
-      api.listCis({}), api.listSecrets(), api.listCheckPacks({})]);
+    const [e, c, ci, sec, pk, gr] = await Promise.all([api.listRelayEndpoints({}), api.listRelayCapabilities(),
+      api.listCis({}), api.listSecrets(), api.listCheckPacks({}), api.listRelayGroups()]);
     if (e.ok) setEndpoints(e.data);
     if (c.ok) setCaps(c.data);
-    if (ci.ok) { setCis(ci.data); setCiId((v) => v || ci.data.find((x) => x.name === "switch1")?.id || ci.data[0]?.id || ""); }
+    if (gr.ok) setGroups(gr.data);
+    let selectedCi = ciId;
+    if (ci.ok) { setCis(ci.data); selectedCi = ciId || ci.data.find((x) => x.name === "switch1")?.id || ci.data[0]?.id || ""; if (!ciId && selectedCi) setCiId(selectedCi); }
     if (sec.ok) { setSecrets(sec.data); setSecretRef((v) => v || sec.data.find((x) => x.name === "switch1-device-credential")?.id || ""); }
     if (pk.ok) { setPacks(pk.data); setPackId((v) => v || pk.data.find((x) => x.platform === "eos")?.id || pk.data[0]?.id || ""); }
-  }, []);
+    // Credential refs for the selected CI — refreshed on every load
+    // (incl. after Bind credential) and on CI change, not only via
+    // the List credentials button.
+    if (selectedCi) { const cr = await api.listRelayCredentials(selectedCi); if (cr.ok) setCreds(cr.data); }
+  }, [ciId]);
   useEffect(() => { void load(); }, [load]);
+
+  /** Ensure the selected CI belongs to the active lab-only rg-lab
+   * group, creating the group if needed. Idempotent; a CI already
+   * in another group surfaces the engine refusal (never moved). */
+  const ensureGroup = async (): Promise<{ ok: boolean; data?: unknown; error?: { message: string } }> => {
+    const api = getApi();
+    const listed = await api.listRelayGroups();
+    if (!listed.ok) return listed;
+    let group = listed.data.find((g) => g.name === E2E_RELAY_GROUP);
+    if (!group) {
+      const created = await api.createRelayGroup({ name: E2E_RELAY_GROUP, rolloutStage: "canary", labOnly: true });
+      if (!created.ok) return created;
+      group = created.data;
+    }
+    if (!group.labOnly || (group.state && group.state !== "active")) {
+      return { ok: false, error: { message: `Relay group ${E2E_RELAY_GROUP} exists but is ${group.state ?? "unknown"}/labOnly=${group.labOnly}; jobs need an active lab-only group — fix it before dispatch` } };
+    }
+    if (group.memberNodeIds?.includes(ciId)) return { ok: true, data: group };
+    return api.addRelayGroupMember({ groupId: group.id, ciId });
+  };
 
   const run = async (label: string, fn: () => Promise<{ ok: boolean; data?: unknown; error?: { message: string } }>) => {
     setBusy(true); const r = await fn(); setBusy(false);
@@ -86,10 +118,12 @@ export function RelayE2E({ onChanged }: { onChanged: () => void }) {
         <Button disabled={busy || !ciId || !secretRef} onClick={() => void run("Credential bound", () => getApi().setRelayCredential({ ciId, secretRef, username, kind: "password", privilege: "enable" }))}>Bind credential</Button>
         <Button disabled={busy || !ciId} onClick={() => void run("Platform facts set", () => getApi().setRelayPlatformFacts({ ciId, platform }))}>Set platform</Button>
         <Button disabled={busy || !ciId} onClick={() => void run("Credentials listed", async () => { const r = await getApi().listRelayCredentials(ciId); if (r.ok) setCreds(r.data); return r; })}>List credentials</Button>
+        <Button disabled={busy || !ciId} onClick={() => void run(`Assigned to ${E2E_RELAY_GROUP}`, ensureGroup)}>Assign to {E2E_RELAY_GROUP}</Button>
         <Button disabled={busy} onClick={() => void run("Worker started", () => getApi().startRelayWorker())}>Start worker</Button>
       </p>
-      <p className="form-note">Endpoints {endpoints.length}: {endpoints.map((e) => `${e.address}:${e.port} ${e.transport} (${e.state})`).join(", ") || "none"}</p>
-      <p className="form-note">Credentials {creds.length} (refs only) · Platform capabilities {caps.length}</p>
+      <p className="form-note">Endpoints {endpoints.length}: {endpoints.map((e) => `${e.address ?? e.host ?? "unknown"}:${e.port} ${e.transport} (${e.state})`).join(", ") || "none"}</p>
+      <p className="form-note">Credentials {creds.length} (refs only){creds.length ? `: ${creds.map((c) => `${c.kind ?? "credential"}/${c.state ?? "?"}`).join(", ")}` : ""} · Platform capabilities {caps.length}</p>
+      <p className="form-note">Relay group: {groups.find((g) => g.memberNodeIds?.includes(ciId))?.name ?? "none — auto-assigned to rg-lab on submit"}</p>
       {endpoints.map((e) => <p key={e.id}><code>{e.id}</code> {e.ciId} <Button disabled={busy} onClick={() => void run("Endpoint retired", () => getApi().retireRelayEndpoint({ endpointId: e.id, reason: "E2E retire" }))}>Retire</Button></p>)}
     </Card></div>
     <div style={{ marginTop: 20 }}><Card title="Payload templates (collect / checks / drift / apply / automation)">
@@ -103,14 +137,19 @@ export function RelayE2E({ onChanged }: { onChanged: () => void }) {
       <p style={{ display: "flex", gap: 8, marginTop: 12 }}>
         <Button disabled={busy || !ciId} onClick={() => {
           const t = RELAY_TEMPLATES.find((x) => x.id === template)!;
-          if (template === "checks" && pack) {
-            void run("Checks submitted", () => getApi().runPrecheck({ packId: pack.id, packVersion: pack.currentVersion, targetCiId: ciId }));
-          } else {
-            void run(`${t.label} submitted`, () => getApi().submitRelayJob({ capability: t.capability, targetCiId: ciId,
-              idempotencyKey: newIdempotencyKey(), ...templatePayload(template, { planRef: effectivePlanRef, hostname, platformHint: platform }) } as never));
-          }
+          // Auto-assign rg-lab first: dispatch fails closed with
+          // NO_RELAY_GROUP for a CI in no group.
+          void run(`${t.label} submitted`, async () => {
+            const g = await ensureGroup();
+            if (!g.ok) return g;
+            if (template === "checks" && pack) {
+              return getApi().runPrecheck({ packId: pack.id, packVersion: pack.currentVersion, targetCiId: ciId });
+            }
+            return getApi().submitRelayJob({ capability: t.capability, targetCiId: ciId,
+              idempotencyKey: newIdempotencyKey(), ...templatePayload(template, { planRef: effectivePlanRef, hostname, platformHint: platform }) } as never);
+          });
         }}>Submit template</Button>
-        <Button disabled={busy || !ciId} onClick={() => void run("Baseline compared", () => getApi().compareRelayBaseline({ ciId }))}>Compare baseline (drift)</Button>
+        <Button disabled={busy || !ciId} onClick={() => void run("Baseline compared", async () => { const g = await ensureGroup(); return g.ok ? getApi().compareRelayBaseline({ ciId }) : g; })}>Compare baseline (drift)</Button>
         <Badge tone="info">{template}</Badge>
       </p>
       {result ? <pre style={{ whiteSpace: "pre-wrap", maxHeight: 240, overflow: "auto" }}>{result}</pre> : null}
