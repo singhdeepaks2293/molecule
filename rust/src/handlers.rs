@@ -743,6 +743,12 @@ pub const KNOWN_METHODS: &[&str] = &[
     "discovery.run.create","discovery.run.list","discovery.run.get",
     "discovery.draft.list","discovery.draft.get","discovery.draft.promote",
     "discovery.draft.reject",
+    // Queen #83 T9 (15 methods; docs/schema/19-queen.md)
+    "queen.status","queen.killSwitch.set","queen.subscription.create",
+    "queen.subscription.list","queen.subscription.setEnabled",
+    "queen.event.publish","queen.event.list","queen.event.get",
+    "queen.delivery.claim","queen.delivery.ack","queen.delivery.nack",
+    "queen.delivery.list","queen.dlq.list","queen.dlq.requeue","queen.replay",
 ];
 
 pub fn is_known_method(method: &str) -> bool {
@@ -796,6 +802,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
     }
     if method.starts_with("discovery.") {
         return crate::discovery::dispatch(engine, method, params);
+    }
+    if method.starts_with("queen.") {
+        return crate::queen::dispatch(engine, method, params);
     }
     if method.starts_with("git.") {
         return crate::git::dispatch(engine, method, params);

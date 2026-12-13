@@ -43,6 +43,7 @@ mod spine;
 mod update;
 mod vault;
 mod discovery;
+mod queen;
 mod writeback;
 mod workflow;
 

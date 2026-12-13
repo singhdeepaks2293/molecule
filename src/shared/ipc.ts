@@ -1191,6 +1191,21 @@ export type MoleculeMethod =
   | "discovery.draft.get"
   | "discovery.draft.promote"
   | "discovery.draft.reject"
+  | "queen.status"
+  | "queen.killSwitch.set"
+  | "queen.subscription.create"
+  | "queen.subscription.list"
+  | "queen.subscription.setEnabled"
+  | "queen.event.publish"
+  | "queen.event.list"
+  | "queen.event.get"
+  | "queen.delivery.claim"
+  | "queen.delivery.ack"
+  | "queen.delivery.nack"
+  | "queen.delivery.list"
+  | "queen.dlq.list"
+  | "queen.dlq.requeue"
+  | "queen.replay"
   | "git.repo.list"
   | "git.repo.get"
   | "git.repo.create"
@@ -1944,6 +1959,21 @@ export interface MoleculeApi {
   discoveryDraftGet(req: any): Promise<ApiResult<any>>;
   discoveryDraftPromote(req: any): Promise<ApiResult<any>>;
   discoveryDraftReject(req: any): Promise<ApiResult<any>>;
+  queenStatus(req: any): Promise<ApiResult<any>>;
+  queenKillSwitchSet(req: any): Promise<ApiResult<any>>;
+  queenSubscriptionCreate(req: any): Promise<ApiResult<any>>;
+  queenSubscriptionList(req: any): Promise<ApiResult<any>>;
+  queenSubscriptionSetEnabled(req: any): Promise<ApiResult<any>>;
+  queenEventPublish(req: any): Promise<ApiResult<any>>;
+  queenEventList(req: any): Promise<ApiResult<any>>;
+  queenEventGet(req: any): Promise<ApiResult<any>>;
+  queenDeliveryClaim(req: any): Promise<ApiResult<any>>;
+  queenDeliveryAck(req: any): Promise<ApiResult<any>>;
+  queenDeliveryNack(req: any): Promise<ApiResult<any>>;
+  queenDeliveryList(req: any): Promise<ApiResult<any>>;
+  queenDlqList(req: any): Promise<ApiResult<any>>;
+  queenDlqRequeue(req: any): Promise<ApiResult<any>>;
+  queenReplay(req: any): Promise<ApiResult<any>>;
   getQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: { sessionId: string } & QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { sessionId: string; id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;

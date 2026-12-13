@@ -109,6 +109,10 @@ pub const ROUTES:&[Route]=&[
  Route{method:"GET",template:"/api/v1/discovery/runs",scope:Some("discovery:read"),auth:true},
  Route{method:"GET",template:"/api/v1/discovery/drafts",scope:Some("discovery:read"),auth:true},
  Route{method:"GET",template:"/api/v1/discovery/status",scope:Some("discovery:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/queen/events",scope:Some("queen:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/queen/deliveries",scope:Some("queen:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/queen/dlq",scope:Some("queen:read"),auth:true},
+ Route{method:"GET",template:"/api/v1/queen/status",scope:Some("queen:read"),auth:true},
 ];
 pub const NEVER:&[&str]=&["vault","update","attestation","gate","adoption","recovery","operator","users","roles","sessions","tokens","maintenance","rpc","sql","filesystem","backup","restore","posture","secret","audit","events/manage","metrics"];
 pub const OPENAPI:&str=include_str!("../../docs/schema/openapi.yaml");
@@ -292,6 +296,9 @@ pub fn dispatch(e:&Engine,method:&str,p:&Value)->Result<Value,ApiError>{
  }
  if route.template.starts_with("/api/v1/discovery/"){
    return Ok(discovery_http(e,route,verified.as_ref().unwrap(),&actor,&rid));
+ }
+ if route.template.starts_with("/api/v1/queen/"){
+   return Ok(queen_http(e,route,verified.as_ref().unwrap(),&actor,&rid));
  }
  if route.template.starts_with("/api/v1/spine/"){
    return Ok(spine_http(e,route,path_id.as_deref(),p,verified.as_ref().unwrap(),&actor,&rid));
@@ -601,6 +608,30 @@ fn discovery_http(e:&Engine,route:&Route,v:&crate::tokens::VerifiedToken,actor:&
  match crate::discovery::dispatch_as(e,method,&params,ctx){
   Ok(out)=>{
     let _=e.audit(actor,"api.discovery.request",route.template,"success",&format!("requestId={rid}"));
+    resp(200,scrub(out),rid)
+  }
+  Err(err)=>{
+    let m=err.message.clone();
+    if m.contains("not found"){err_resp(404,"NOT_FOUND",&m,rid)}
+    else{err_resp(422,"VALIDATION_FAILED",&m,rid)}
+  }
+ }
+}
+
+/// #83 T9 queen REST: read-only events/deliveries/dlq/status
+/// (queen:read). Publish/claim/ack/replay/kill-switch stay session-only.
+fn queen_http(e:&Engine,route:&Route,v:&crate::tokens::VerifiedToken,actor:&str,rid:&str)->Value{
+ let (method,params)=if route.template.ends_with("/status"){
+   ("queen.status",json!({}))
+ } else if route.template.ends_with("/events") {
+   ("queen.event.list",json!({"limit":200}))
+ } else if route.template.ends_with("/dlq") {
+   ("queen.dlq.list",json!({"limit":200}))
+ } else { ("queen.delivery.list",json!({"limit":200})) };
+ let ctx=crate::engine::SessionCtx{id:v.id.clone(),username:v.owner.clone(),roles:vec![],permissions:v.scopes.clone(),mfa_verified:false};
+ match crate::queen::dispatch_as(e,method,&params,ctx){
+  Ok(out)=>{
+    let _=e.audit(actor,"api.queen.request",route.template,"success",&format!("requestId={rid}"));
     resp(200,scrub(out),rid)
   }
   Err(err)=>{

@@ -888,6 +888,21 @@ export interface RendererApi {
   discoveryDraftGet(req?: any): Promise<ApiResult<any>>;
   discoveryDraftPromote(req?: any): Promise<ApiResult<any>>;
   discoveryDraftReject(req?: any): Promise<ApiResult<any>>;
+  queenStatus(req?: any): Promise<ApiResult<any>>;
+  queenKillSwitchSet(req?: any): Promise<ApiResult<any>>;
+  queenSubscriptionCreate(req?: any): Promise<ApiResult<any>>;
+  queenSubscriptionList(req?: any): Promise<ApiResult<any>>;
+  queenSubscriptionSetEnabled(req?: any): Promise<ApiResult<any>>;
+  queenEventPublish(req?: any): Promise<ApiResult<any>>;
+  queenEventList(req?: any): Promise<ApiResult<any>>;
+  queenEventGet(req?: any): Promise<ApiResult<any>>;
+  queenDeliveryClaim(req?: any): Promise<ApiResult<any>>;
+  queenDeliveryAck(req?: any): Promise<ApiResult<any>>;
+  queenDeliveryNack(req?: any): Promise<ApiResult<any>>;
+  queenDeliveryList(req?: any): Promise<ApiResult<any>>;
+  queenDlqList(req?: any): Promise<ApiResult<any>>;
+  queenDlqRequeue(req?: any): Promise<ApiResult<any>>;
+  queenReplay(req?: any): Promise<ApiResult<any>>;
   createApiToken(req?: any): Promise<ApiResult<any>>;
   listApiTokens(req?: any): Promise<ApiResult<any>>;
   revokeApiToken(req?: any): Promise<ApiResult<any>>;
@@ -3407,6 +3422,21 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     discoveryDraftGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryDraftGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     discoveryDraftPromote: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryDraftPromote({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     discoveryDraftReject: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryDraftReject({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    queenStatus: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).queenStatus({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    queenKillSwitchSet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).queenKillSwitchSet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    queenSubscriptionCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).queenSubscriptionCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    queenSubscriptionList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).queenSubscriptionList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    queenSubscriptionSetEnabled: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).queenSubscriptionSetEnabled({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    queenEventPublish: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).queenEventPublish({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    queenEventList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).queenEventList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    queenEventGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).queenEventGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    queenDeliveryClaim: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).queenDeliveryClaim({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    queenDeliveryAck: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).queenDeliveryAck({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    queenDeliveryNack: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).queenDeliveryNack({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    queenDeliveryList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).queenDeliveryList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    queenDlqList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).queenDlqList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    queenDlqRequeue: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).queenDlqRequeue({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    queenReplay: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).queenReplay({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     createApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).createApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     listApiTokens: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).listApiTokens({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     revokeApiToken: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).revokeApiToken({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

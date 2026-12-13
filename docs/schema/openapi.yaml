@@ -1347,6 +1347,46 @@ paths:
         '403': {description: Scope denied or API disabled}
         '422': {description: Validation failed}
         '429': {description: Rate limited}
+  /api/v1/queen/events:
+    get:
+      summary: List queen outbox events by sequence (queen:read)
+      x-required-scope: 'queen:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/queen/deliveries:
+    get:
+      summary: List queen deliveries pending/claimed/acked/dead (queen:read)
+      x-required-scope: 'queen:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/queen/dlq:
+    get:
+      summary: List queen dead-letter deliveries (queen:read)
+      x-required-scope: 'queen:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/queen/status:
+    get:
+      summary: Queen status: kill switch, counts, replay window (queen:read)
+      x-required-scope: 'queen:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
 components:
   securitySchemes:
     bearerAuth:

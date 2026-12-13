@@ -28,6 +28,7 @@ const TABS = [
   { id: "automation", label: "Automation" },
   { id: "writeback", label: "Writeback" },
   { id: "discovery", label: "Discovery" },
+  { id: "queen", label: "Queen" },
 ];
 const SCOPES = ["global", "country", "site", "role", "device"];
 const SELECTOR_FIELDS: { key: string; label: string; hint: string }[] = [
@@ -80,6 +81,8 @@ export function ConfigPage() {
   const canWritebackAdmin = hasPermission("writeback:admin");
   const canDiscoveryWrite = hasPermission("discovery:write");
   const canDiscoveryAdmin = hasPermission("discovery:admin");
+  const canQueenWrite = hasPermission("queen:write");
+  const canQueenAdmin = hasPermission("queen:admin");
   const [tab, setTab] = useState("varSets");
   const [varSets, setVarSets] = useState<Row[]>([]);
   const [renders, setRenders] = useState<Row[]>([]);
@@ -136,6 +139,17 @@ export function ConfigPage() {
     collectors: '[{\"kind\":\"ssh\",\"port\":22,\"hostKeyPins\":{}}]',
     labAddress: "", labFacts: "{}", labFault: "",
   });
+  // Queen (T9, notification-only typed events)
+  const [queenStatus, setQueenStatus] = useState<Row | null>(null);
+  const [queenSubs, setQueenSubs] = useState<Row[]>([]);
+  const [queenEvents, setQueenEvents] = useState<Row[]>([]);
+  const [queenDeliveries, setQueenDeliveries] = useState<Row[]>([]);
+  const [queenDlq, setQueenDlq] = useState<Row[]>([]);
+  const [queenForm, setQueenForm] = useState({
+    subName: "", subTypes: "discovery.run.finished", maxAttempts: "3",
+    eventType: "discovery.run.finished", entityId: "", dedupeKey: "",
+    payload: '{"state":"completed"}', workerId: "gui-worker",
+  });
   const [planForm, setPlanForm] = useState({
     name: "", driver: "ansible-local", repo: "", commit: "", path: "playbook.yml",
     eeImage: "", eeDigest: "", deviceIds: "", adapterId: "", jobTemplateId: "",
@@ -144,7 +158,7 @@ export function ConfigPage() {
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
-    const [vs, rn, dr, ps, pr, ld, as, ap, ar, ws, wf, wb, wp, wo, ds, dsc, drn, dd] = await Promise.all([
+    const [vs, rn, dr, ps, pr, ld, as, ap, ar, ws, wf, wb, wp, wo, ds, dsc, drn, dd, qs, qsub, qev, qdel, qdlq] = await Promise.all([
       call("configVarSetList"),
       call("configRenderList"),
       call("configDriftList"),
@@ -163,6 +177,11 @@ export function ConfigPage() {
       call("discoveryScopeList", { limit: 50 }),
       call("discoveryRunList", { limit: 50 }),
       call("discoveryDraftList", { limit: 50 }),
+      call("queenStatus"),
+      call("queenSubscriptionList", { limit: 50 }),
+      call("queenEventList", { limit: 50 }),
+      call("queenDeliveryList", { limit: 50 }),
+      call("queenDlqList", { limit: 50 }),
     ]);
     if (!vs.ok || !rn.ok || !dr.ok) {
       setError("Could not load config (config:read required).");
@@ -183,6 +202,11 @@ export function ConfigPage() {
       if (dsc.ok) setDiscScopes(items(dsc));
       if (drn.ok) setDiscRuns(items(drn));
       if (dd.ok) setDiscDrafts(items(dd));
+      if (qs.ok) setQueenStatus(qs.data);
+      if (qsub.ok) setQueenSubs(items(qsub));
+      if (qev.ok) setQueenEvents(items(qev));
+      if (qdel.ok) setQueenDeliveries(items(qdel));
+      if (qdlq.ok) setQueenDlq(items(qdlq));
     }
     setLoading(false);
   }, []);
@@ -1074,6 +1098,154 @@ export function ConfigPage() {
                       }}>Seed lab target</Button>
                   </div>
                 </>) : <p><small>discovery:admin required to seed lab targets / sign scopes.</small></p>}
+              </Card>
+            </div>
+          ) : null}
+
+          {tab === "queen" ? (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", gap: 16, alignItems: "start" }}>
+              <div>
+                <Card>
+                  <h2>Queen — notification-only typed events (T9)</h2>
+                  <p><small>In-process event distribution only: Queen carries
+                    <strong> facts, never commands</strong> — no imperative or
+                    secret payloads, no webhooks, no orchestration or approval.
+                    Durable outbox with dedupe, per-subscriber deliveries under
+                    claim leases with fencing tokens, bounded attempts into the
+                    DLQ, and bounded <strong>7-day replay</strong>. Discovery and
+                    writeback events land here automatically.</small></p>
+                  <p>Kill switch: <strong>{queenStatus ? String(queenStatus.killSwitchEngaged) : "unknown"}</strong> ·
+                    events: {queenStatus?.counts?.events ?? "unknown"} ·
+                    pending: {queenStatus?.counts?.pending ?? "unknown"} ·
+                    claimed: {queenStatus?.counts?.claimed ?? "unknown"} ·
+                    acked: {queenStatus?.counts?.acked ?? "unknown"} ·
+                    DLQ: {queenStatus?.counts?.dead ?? "unknown"}</p>
+                  {canQueenAdmin ? (
+                    <Button loading={busy} onClick={() => void act("queenKillSwitchSet",
+                      { engaged: !(queenStatus?.killSwitchEngaged), confirm: true,
+                        reason: "gui toggle" },
+                      queenStatus?.killSwitchEngaged ? "Kill switch cleared" : "Kill switch engaged")}>
+                      {queenStatus?.killSwitchEngaged ? "Clear kill switch" : "Engage kill switch"}
+                    </Button>) : null}
+                </Card>
+                <Card>
+                  <h2>Subscriptions ({queenSubs.length})</h2>
+                  {queenSubs.length === 0
+                    ? <EmptyState title="No subscriptions" description="Create one for explicit registered event types (no wildcard)." />
+                    : <table className="data-table"><thead><tr>
+                        <th>Name</th><th>Event types</th><th>Max attempts</th><th>Enabled</th><th></th>
+                      </tr></thead>
+                      <tbody>{queenSubs.map((r) => (
+                        <tr key={r.id}><td>{r.name}</td>
+                          <td>{(r.eventTypes ?? []).join(", ")}</td>
+                          <td>{r.maxAttempts}</td><td>{String(r.enabled)}</td>
+                          <td>{canQueenWrite ? (<>
+                            <Button loading={busy} onClick={() => void act("queenDeliveryClaim",
+                              { subscriptionId: r.id, workerId: queenForm.workerId, limit: 10 },
+                              "Claimed deliveries (see Deliveries)")}>Claim</Button>{" "}
+                            <Button loading={busy} onClick={() => void act("queenReplay",
+                              { subscriptionId: r.id, fromSequence: 0, limit: 100, confirm: true },
+                              "Replay queued (7d window)")}>Replay 7d</Button>{" "}
+                            <Button loading={busy} onClick={() => void act("queenSubscriptionSetEnabled",
+                              { id: r.id, enabled: !r.enabled },
+                              r.enabled ? "Subscription disabled" : "Subscription enabled")}>
+                              {r.enabled ? "Disable" : "Enable"}</Button>
+                          </>) : null}</td></tr>))}</tbody></table>}
+                </Card>
+                <Card>
+                  <h2>Deliveries ({queenDeliveries.length})</h2>
+                  {queenDeliveries.length === 0
+                    ? <EmptyState title="No deliveries" description="Publish a typed event or wait for discovery/writeback events." />
+                    : <table className="data-table"><thead><tr>
+                        <th>Seq</th><th>Event</th><th>State</th><th>Attempts</th><th>Lease</th><th></th>
+                      </tr></thead>
+                      <tbody>{queenDeliveries.map((r) => (
+                        <tr key={r.id}><td>{r.seq}</td><td>{r.event?.eventType}</td>
+                          <td><Badge tone={tone(r.state)}>{r.state}</Badge></td>
+                          <td>{r.attempts}/{r.maxAttempts}</td>
+                          <td>{show(r.leaseOwner)}</td>
+                          <td>{r.state === "claimed" && canQueenWrite ? (<>
+                            <Button loading={busy} onClick={() => void act("queenDeliveryAck",
+                              { deliveryId: r.id, workerId: r.leaseOwner, fencingToken: r.fencingToken },
+                              "Delivery acked")}>Ack</Button>{" "}
+                            <Button loading={busy} onClick={() => void act("queenDeliveryNack",
+                              { deliveryId: r.id, workerId: r.leaseOwner, fencingToken: r.fencingToken,
+                                error: "gui nack" },
+                              "Delivery nacked")}>Nack</Button>
+                          </>) : null}</td></tr>))}</tbody></table>}
+                </Card>
+                <Card>
+                  <h2>Dead-letter queue ({queenDlq.length})</h2>
+                  {queenDlq.length === 0
+                    ? <EmptyState title="DLQ empty" description="Deliveries that exhaust attempts land here." />
+                    : <table className="data-table"><thead><tr>
+                        <th>Seq</th><th>Event</th><th>Attempts</th><th>Last error</th><th></th>
+                      </tr></thead>
+                      <tbody>{queenDlq.map((r) => (
+                        <tr key={r.id}><td>{r.seq}</td><td>{r.event?.eventType}</td>
+                          <td>{r.attempts}/{r.maxAttempts}</td><td>{show(r.lastError)}</td>
+                          <td>{canQueenAdmin ? (
+                            <Button loading={busy} onClick={() => void act("queenDlqRequeue",
+                              { deliveryId: r.id, confirm: true }, "Requeued from DLQ")}>Requeue</Button>
+                          ) : null}</td></tr>))}</tbody></table>}
+                </Card>
+                <Card>
+                  <h2>Outbox events ({queenEvents.length})</h2>
+                  {queenEvents.length === 0
+                    ? <EmptyState title="No events" description="Typed notifications appear here with monotonic sequence." />
+                    : <table className="data-table"><thead><tr>
+                        <th>Seq</th><th>Type</th><th>Entity</th><th>Producer</th><th>Expires</th>
+                      </tr></thead>
+                      <tbody>{queenEvents.map((r) => (
+                        <tr key={r.id}><td>{r.seq}</td><td>{r.eventType}</td>
+                          <td>{r.entityType}/{show(r.entityId)}</td><td>{r.producer}</td>
+                          <td>{show(r.expiresAt)}</td></tr>))}</tbody></table>}
+                </Card>
+              </div>
+              <Card>
+                <h2>Subscribe / publish</h2>
+                {canQueenWrite ? (<>
+                  <TextField id="queen-sub-name" label="Subscription name" required value={queenForm.subName}
+                    onChange={(e: any) => setQueenForm({ ...queenForm, subName: e.target.value })} />
+                  <Textarea id="queen-sub-types" label="Event types (registered, comma separated, no wildcard)" rows={2}
+                    value={queenForm.subTypes}
+                    onChange={(e: any) => setQueenForm({ ...queenForm, subTypes: e.target.value })} />
+                  <TextField id="queen-sub-attempts" label="Max attempts (1-5, then DLQ)" value={queenForm.maxAttempts}
+                    onChange={(e: any) => setQueenForm({ ...queenForm, maxAttempts: e.target.value })} />
+                  <div style={{ margin: "8px 0" }}>
+                    <Button variant="primary" loading={busy} disabled={!queenForm.subName.trim()}
+                      onClick={() => void act("queenSubscriptionCreate", {
+                        name: queenForm.subName.trim(),
+                        eventTypes: commaList(queenForm.subTypes),
+                        maxAttempts: Number(queenForm.maxAttempts) || 3,
+                      }, "Subscription created")}>Create subscription</Button>
+                  </div>
+                  <TextField id="queen-ev-type" label="Publish event type (registered)" required value={queenForm.eventType}
+                    onChange={(e: any) => setQueenForm({ ...queenForm, eventType: e.target.value })} />
+                  <TextField id="queen-ev-entity" label="Entity ID" required value={queenForm.entityId}
+                    onChange={(e: any) => setQueenForm({ ...queenForm, entityId: e.target.value })} />
+                  <TextField id="queen-ev-dedupe" label="Dedupe key" required value={queenForm.dedupeKey}
+                    onChange={(e: any) => setQueenForm({ ...queenForm, dedupeKey: e.target.value })} />
+                  <Textarea id="queen-ev-payload" label="Payload (JSON notification only — no commands/secrets)" rows={3}
+                    value={queenForm.payload}
+                    onChange={(e: any) => setQueenForm({ ...queenForm, payload: e.target.value })} />
+                  <TextField id="queen-worker" label="Claim worker ID" value={queenForm.workerId}
+                    onChange={(e: any) => setQueenForm({ ...queenForm, workerId: e.target.value })} />
+                  <div style={{ marginTop: 8 }}>
+                    <Button loading={busy}
+                      disabled={!queenForm.entityId.trim() || !queenForm.dedupeKey.trim()}
+                      onClick={() => {
+                        let payload: any;
+                        try { payload = JSON.parse(queenForm.payload || "{}"); }
+                        catch (e: any) { toast.error(`Invalid JSON: ${e.message}`); return; }
+                        void act("queenEventPublish", {
+                          eventType: queenForm.eventType.trim(), entityType: "manual",
+                          entityId: queenForm.entityId.trim(),
+                          dedupeKey: queenForm.dedupeKey.trim(), payload,
+                        }, "Event published to outbox");
+                      }}>Publish notification</Button>
+                  </div>
+                </>) : <p><small>Read-only: queen:write is required.</small></p>}
               </Card>
             </div>
           ) : null}

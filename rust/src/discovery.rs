@@ -73,7 +73,8 @@ fn emit(e: &Engine, ctx: &SessionCtx, event: &str, id: &str, extra: Value) {
     if let (Some(o), Some(x)) = (payload.as_object_mut(), extra.as_object()) {
         for (k, v) in x { o.insert(k.clone(), v.clone()); }
     }
-    let _ = crate::events::emit_aaa(e, event, "discovery", id, ctx, payload);
+    let _ = crate::events::emit_aaa(e, event, "discovery", id, ctx, payload.clone());
+    crate::queen::publish_internal(e, event, "discovery", id, &payload);
 }
 fn limit(p: &Value) -> Result<i64, ApiError> {
     let n = p.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
