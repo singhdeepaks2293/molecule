@@ -6,12 +6,14 @@
 //! duties promotion into SoT draft, caps + circuit breaker,
 //! unknown stays unknown.
 //!
-//! Honest transport: there is no SSH/SNMP client library in
-//! the engine, so a real target can never yield facts in v1 —
-//! it is probed with a bounded TCP banner read (SSH) and
-//! reported `unknown`/`collector_unavailable`, never fake
-//! facts. A seeded lab target is `lab-simulated` and every
-//! record says simulated:true.
+//! Transport mode (#86 phase 1) is frozen into the signed
+//! scope: `simulated` = T8 lab behaviour (seeded lab targets,
+//! simulated:true; real targets banner-probed, facts unknown);
+//! `shadow`/`real` = real SSH collection behind the transport
+//! enable flag + kill switch (pinned host key, vault-ref auth,
+//! fixed commands — see transport.rs), shadow drafts never
+//! promote. SNMPv3 real collection is unavailable in phase 1
+//! and reports unknown, never fake facts.
 
 use crate::engine::{now_str, Engine, SessionCtx};
 use crate::error::ApiError;
@@ -188,6 +190,12 @@ fn validate_collectors(p: &Value, addrs: &[IpAddr]) -> Result<Value, ApiError> {
                 let pins = c.get("hostKeyPins").and_then(|v| v.as_object())
                     .ok_or_else(|| ApiError::validation(
                         "ssh.hostKeyPins {ip: \"SHA256:...\"} required (OOB pin, never TOFU)"))?;
+                if let Some(u) = c.get("username") {
+                    let u = u.as_str().unwrap_or_default();
+                    if u.trim().is_empty() || u.len() > 128 {
+                        return Err(ApiError::validation("ssh username must be 1..=128 chars"));
+                    }
+                }
                 for ip in addrs {
                     let pin = pins.get(&ip.to_string()).and_then(|v| v.as_str())
                         .ok_or_else(|| ApiError::validation(format!(
@@ -240,13 +248,14 @@ fn scope_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
                 "scopeHash":r.get::<_,String>(8)?,"status":r.get::<_,String>(9)?,
                 "signedBy":r.get::<_,Option<String>>(10)?,"signedAt":r.get::<_,Option<String>>(11)?,
                 "signature":r.get::<_,Option<String>>(12)?,
-                "createdBy":r.get::<_,String>(13)?,"createdAt":r.get::<_,String>(14)?}))
+                "createdBy":r.get::<_,String>(13)?,"createdAt":r.get::<_,String>(14)?,
+                "transportMode":parse(7)?["transportMode"].as_str().unwrap_or("simulated")}))
         }).map_err(|_| ApiError::validation(format!("discovery scope not found: {id}")))
 }
 
 fn scope_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let ctx = require(e, p, "discovery.scope.create", PERM_WRITE)?;
-    reject_unknown(p, &["name", "siteId", "targets", "collectors", "credentialRefs"])?;
+    reject_unknown(p, &["name", "siteId", "targets", "collectors", "credentialRefs", "transportMode"])?;
     crate::secret_scan::scan_json(p, "discovery.scope.create")?;
     let name = req(p, "name")?;
     if name.len() > 120 { return Err(ApiError::validation("name <= 120 chars")); }
@@ -283,11 +292,20 @@ fn scope_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         }
     }
     let addresses: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
+    // Transport mode frozen into the signed scope (#86): explicit
+    // at create, else the global default at create time. Later
+    // global changes never alter this scope/run.
+    let transport_mode = match s(p, "transportMode") {
+        Some(m) if crate::transport::MODES.contains(&m.as_str()) => m,
+        Some(_) => return Err(ApiError::validation(
+            "transportMode must be simulated|shadow|real")),
+        None => crate::transport::settings(e).default_mode,
+    };
     // Frozen scope document: hash binds every execution input.
     let scope = json!({"name": name, "siteId": site_id, "targets": targets,
         "addresses": addresses, "collectors": collectors, "credentialRefs": refs,
         "maxAddresses": MAX_ADDRESSES, "maxAuthAttempts": MAX_AUTH_ATTEMPTS,
-        "factsOnly": true});
+        "factsOnly": true, "transportMode": transport_mode});
     let scope_hash = crate::sot::canonical_hash(&scope);
     let id = uuid::Uuid::new_v4().to_string();
     crate::itsm::in_tx(e, |e| {
@@ -429,14 +447,15 @@ fn validate_facts(f: &Value) -> Result<(), ApiError> {
 // ---------------------------------------------------------------- runs
 fn run_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
     let mut run = e.conn.query_row(
-        "SELECT id,scope_id,scope_hash,status,total,discovered,unknown,failed,breaker_open,simulated,created_by,created_at,finished_at FROM discovery_runs WHERE id=?1",
+        "SELECT id,scope_id,scope_hash,status,total,discovered,unknown,failed,breaker_open,simulated,created_by,created_at,finished_at,transport_mode FROM discovery_runs WHERE id=?1",
         params![id], |r| Ok(json!({"id":r.get::<_,String>(0)?,"scopeId":r.get::<_,String>(1)?,
             "scopeHash":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,
             "total":r.get::<_,i64>(4)?,"discovered":r.get::<_,i64>(5)?,
             "unknown":r.get::<_,i64>(6)?,"failed":r.get::<_,i64>(7)?,
             "breakerOpen":r.get::<_,i64>(8)? != 0,"simulated":r.get::<_,i64>(9)? != 0,
             "createdBy":r.get::<_,String>(10)?,"createdAt":r.get::<_,String>(11)?,
-            "finishedAt":r.get::<_,Option<String>>(12)?})))
+            "finishedAt":r.get::<_,Option<String>>(12)?,
+            "transportMode":r.get::<_,String>(13)?})))
         .map_err(|_| ApiError::validation(format!("discovery run not found: {id}")))?;
     let mut st = e.conn.prepare(
         "SELECT address,state,collector,transport,simulated,auth_attempts,message,draft_id FROM discovery_run_targets WHERE run_id=?1 ORDER BY address")?;
@@ -488,6 +507,85 @@ fn probe_banner(ip: IpAddr) -> String {
     }
 }
 
+/// Shadow/real collection for one target (#86 phase 1). Gate
+/// first (kill switch / enable flag / capability): a gated
+/// target makes NO connection. SSH is the only real client;
+/// SNMPv3-only scopes report unavailable/unknown. Passwords
+/// resolve from the vault under consumer discovery:<scopeId>
+/// (bind via vault.bindings.bind); unresolvable refs are never
+/// guessed and plaintext never leaves memory.
+#[allow(clippy::too_many_arguments)]
+fn real_collect(
+    e: &Engine, ctx: &SessionCtx, scope: &Value, run_id: &str,
+    collectors: &[Value], addr_str: &str, ip: IpAddr, mode: &str,
+) -> (&'static str, &'static str, bool, i64, String, Option<String>) {
+    let ssh = collectors.iter().find(|c| c["kind"].as_str() == Some("ssh"));
+    let Some(ssh) = ssh else {
+        let msg = crate::transport::gate(e, "snmpv3Discovery")
+            .err().unwrap_or_else(|| "SNMPv3 collector unavailable; outcome unknown".into());
+        return ("unknown", "snmpv3-unavailable", false, 0, msg, None);
+    };
+    if let Err(msg) = crate::transport::gate(e, "sshDiscovery") {
+        return ("unknown", "ssh-gated", false, 0, msg, None);
+    }
+    let username = ssh["username"].as_str().unwrap_or_default();
+    if username.trim().is_empty() {
+        return ("unknown", "ssh", false, 0,
+            "ssh collector username missing in frozen scope; facts unknown".into(), None);
+    }
+    let pin = ssh["hostKeyPins"][addr_str].as_str().unwrap_or_default();
+    let scope_id = scope["id"].as_str().unwrap_or_default();
+    let mut passwords: Vec<String> = Vec::new();
+    for r in scope["credentialRefs"].as_array().cloned().unwrap_or_default() {
+        let Some(secret_id) = r.as_str() else { continue };
+        if let Ok(bytes) = crate::vault::resolve(e, &crate::vault::ResolveRequest {
+            principal: "system:discovery",
+            consumer_type: "discovery",
+            consumer_id: scope_id,
+            secret_ref: secret_id,
+            by_name: false,
+            lease_id: None,
+            production_integration: false,
+        }) {
+            if let Ok(pw) = String::from_utf8(bytes.to_vec()) {
+                passwords.push(pw.trim().to_string());
+            }
+        }
+        if passwords.len() >= MAX_AUTH_ATTEMPTS { break; }
+    }
+    if passwords.is_empty() {
+        return ("unknown", "ssh", false, 0,
+            "no vault credential resolved for discovery:<scopeId> binding; facts unknown".into(), None);
+    }
+    let outcome = crate::transport::ssh_collect(
+        SocketAddr::new(ip, 22), pin, username, &passwords);
+    match outcome.facts {
+        Some(facts) => {
+            let draft_id = uuid::Uuid::new_v4().to_string();
+            let facts_hash = crate::sot::canonical_hash(&facts);
+            let inserted = crate::itsm::in_tx(e, |e| {
+                e.conn.execute(
+                    "INSERT INTO discovery_drafts(id,run_id,scope_id,site_id,address,collector,facts_json,facts_hash,simulated,status,expires_at,created_by,created_at,transport_mode) VALUES(?1,?2,?3,?4,?5,'ssh',?6,?7,0,'draft',?8,?9,?10,?11)",
+                    params![draft_id, run_id, scope_id, scope["siteId"].as_str(),
+                            addr_str, facts.to_string(), facts_hash,
+                            expiry_days(DRAFT_TTL_DAYS), ctx.username, now_str(), mode])?;
+                emit(e, ctx, "discovery.draft.created", &draft_id,
+                     json!({"state":"draft","address":addr_str,"simulated":false,
+                            "transportMode":mode}));
+                Ok(())
+            });
+            match inserted {
+                Ok(()) => ("discovered", "ssh", false, outcome.auth_attempts,
+                    format!("{} (mode {mode})", outcome.message), Some(draft_id)),
+                Err(err) => ("unknown", "ssh", false, outcome.auth_attempts,
+                    format!("facts collected but draft persist failed ({}); outcome unknown",
+                            err.message), None),
+            }
+        }
+        None => (outcome.state, "ssh", false, outcome.auth_attempts, outcome.message, None),
+    }
+}
+
 fn run_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let ctx = require(e, p, "discovery.run.create", PERM_WRITE)?;
     reject_unknown(p, &["scopeId"])?;
@@ -514,14 +612,17 @@ fn run_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let collectors = scope["collectors"].as_array().cloned().unwrap_or_default();
     let collector_kinds: Vec<String> = collectors.iter()
         .filter_map(|c| c["kind"].as_str().map(|x| x.to_string())).collect();
+    // Frozen transport mode from the signed scope document.
+    let transport_mode = scope["scope"]["transportMode"].as_str()
+        .unwrap_or("simulated").to_string();
     let run_id = uuid::Uuid::new_v4().to_string();
     crate::itsm::in_tx(e, |e| {
         e.conn.execute(
-            "INSERT INTO discovery_runs(id,scope_id,scope_hash,status,total,created_by,created_at) VALUES(?1,?2,?3,'running',?4,?5,?6)",
+            "INSERT INTO discovery_runs(id,scope_id,scope_hash,status,total,created_by,created_at,transport_mode) VALUES(?1,?2,?3,'running',?4,?5,?6,?7)",
             params![run_id, scope["id"].as_str(), hash, addresses.len() as i64,
-                    ctx.username, now_str()])?;
+                    ctx.username, now_str(), transport_mode])?;
         emit(e, &ctx, "discovery.run.started", &run_id,
-             json!({"state":"running","scopeHash":hash,"total":addresses.len()}));
+             json!({"state":"running","scopeHash":hash,"total":addresses.len(),"transportMode":transport_mode}));
         Ok(())
     })?;
 
@@ -537,6 +638,15 @@ fn run_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
                 ("unknown", "none", false, 0,
                  format!("circuit breaker open after {BREAKER_THRESHOLD} consecutive failures; not attempted, outcome unknown"),
                  None)
+            } else if transport_mode != "simulated" {
+                let out = real_collect(e, &ctx, &scope, &run_id, &collectors,
+                                       addr_str, ip, &transport_mode);
+                match out.0 {
+                    "discovered" => { discovered += 1; consecutive_failures = 0; }
+                    "failed" => { failed += 1; consecutive_failures += 1; }
+                    _ => { unknown += 1; consecutive_failures += 1; }
+                }
+                out
             } else {
                 let lab: Option<(String, Option<String>)> = e.conn.query_row(
                     "SELECT facts_json,fault FROM discovery_lab_targets WHERE address=?1",
@@ -568,7 +678,7 @@ fn run_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
                                 let facts_hash = crate::sot::canonical_hash(&facts);
                                 let _ = crate::itsm::in_tx(e, |e| {
                                     e.conn.execute(
-                                        "INSERT INTO discovery_drafts(id,run_id,scope_id,site_id,address,collector,facts_json,facts_hash,simulated,status,expires_at,created_by,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,'draft',?9,?10,?11)",
+                                        "INSERT INTO discovery_drafts(id,run_id,scope_id,site_id,address,collector,facts_json,facts_hash,simulated,status,expires_at,created_by,created_at,transport_mode) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,1,'draft',?9,?10,?11,'simulated')",
                                         params![draft_id, run_id, scope["id"].as_str(),
                                                 scope["siteId"].as_str(), addr_str,
                                                 collector_kinds.join("+"), facts.to_string(),
@@ -621,7 +731,7 @@ fn run_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
 // ---------------------------------------------------------------- drafts
 fn draft_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
     let mut d = e.conn.query_row(
-        "SELECT id,run_id,scope_id,site_id,address,collector,facts_json,facts_hash,simulated,status,expires_at,promoted_device_id,promoted_by,promoted_at,created_by,created_at FROM discovery_drafts WHERE id=?1",
+        "SELECT id,run_id,scope_id,site_id,address,collector,facts_json,facts_hash,simulated,status,expires_at,promoted_device_id,promoted_by,promoted_at,created_by,created_at,transport_mode FROM discovery_drafts WHERE id=?1",
         params![id], |r| Ok(json!({"id":r.get::<_,String>(0)?,"runId":r.get::<_,String>(1)?,
             "scopeId":r.get::<_,String>(2)?,"siteId":r.get::<_,String>(3)?,
             "address":r.get::<_,String>(4)?,"collector":r.get::<_,String>(5)?,
@@ -631,7 +741,9 @@ fn draft_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
             "promotedDeviceId":r.get::<_,Option<String>>(11)?,
             "promotedBy":r.get::<_,Option<String>>(12)?,
             "promotedAt":r.get::<_,Option<String>>(13)?,
-            "createdBy":r.get::<_,String>(14)?,"createdAt":r.get::<_,String>(15)?})))
+            "createdBy":r.get::<_,String>(14)?,"createdAt":r.get::<_,String>(15)?,
+            "transportMode":r.get::<_,String>(16)?,
+            "shadow":r.get::<_,String>(16)? == "shadow"})))
         .map_err(|_| ApiError::validation(format!("discovery draft not found: {id}")))?;
     if d["status"].as_str() == Some("draft")
         && is_expired(d["expiresAt"].as_str().unwrap_or_default()) {
@@ -670,6 +782,10 @@ fn draft_promote(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     if draft["status"].as_str() != Some("draft") {
         return Err(ApiError::conflict(format!(
             "draft is {}; only unexpired draft facts promote", draft["status"])));
+    }
+    if draft["transportMode"].as_str() == Some("shadow") {
+        return Err(ApiError::denied(
+            "shadow-mode draft facts can never be promoted; re-run in real mode to collect promotable facts"));
     }
     if draft["createdBy"].as_str() == Some(ctx.username.as_str()) {
         return Err(ApiError::denied(
@@ -750,11 +866,16 @@ fn status(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         "factsOnly": true, "draftTtlDays": DRAFT_TTL_DAYS,
         "promotion": "SoD (promoter != run creator) into SoT draft",
         "breakerThreshold": BREAKER_THRESHOLD,
+        "transportMode": "frozen into signed scope (simulated|shadow|real); shadow drafts never promote",
         "transports": [
-            {"name":"lab-simulated","simulated":true,
+            {"name":"lab-simulated","simulated":true,"mode":"simulated",
              "note":"seeded lab target, records say simulated:true"},
-            {"name":"real-probe","simulated":false,
-             "note":"bounded TCP banner probe only; no SSH/SNMP client in engine, facts unknown — never fake facts"},
+            {"name":"real-probe","simulated":false,"mode":"simulated",
+             "note":"simulated mode, non-lab target: bounded TCP banner probe only, facts unknown"},
+            {"name":"ssh","simulated":false,"mode":"shadow|real",
+             "note":"real SSH client behind transport enable flag + kill switch; pinned host key, fixed commands"},
+            {"name":"snmpv3-unavailable","simulated":false,"mode":"shadow|real",
+             "note":"no audited SNMPv3 authPriv client in phase 1; facts unknown — never fake facts"},
         ],
         "outOfScope": ["running-config","pcap","snmpv1","snmpv2c","neighbor-crawl",
             "schedule","dns-names","public-addresses","auto-promotion"],

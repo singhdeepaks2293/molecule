@@ -44,6 +44,7 @@ mod update;
 mod vault;
 mod discovery;
 mod queen;
+mod transport;
 mod writeback;
 mod workflow;
 

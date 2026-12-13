@@ -41,13 +41,12 @@ Discovery tab. REST read-only: `GET /api/v1/discovery/{scopes,runs,drafts,status
 
 ## Honest transport story
 
-The engine has no SSH/SNMP client library, so real targets
-cannot yield facts in v1: SSH targets get a bounded TCP
-banner probe and are reported `unknown`
-(collector unavailable); SNMP-only targets are `unknown`
-without a probe. Seeded lab targets
-(`discovery.labTarget.upsert`, admin) are **`lab-simulated`**
-and every run/target/draft record says `simulated:true`,
-including lab faults `timeout|auth-failed|hostkey-mismatch`.
-Real SSH/SNMP collection is future work behind the same
-signed-scope contract.
+Transport mode is frozen into the signed scope (#86 phase 1,
+`20-transports.md`): `simulated` (default) is the T8 lab
+behaviour — seeded lab targets are **`lab-simulated`**
+(`simulated:true`, faults `timeout|auth-failed|hostkey-mismatch`),
+non-lab targets get a bounded TCP banner probe and report
+`unknown`. `shadow`/`real` use the real SSH client behind the
+transport enable flag + kill switch (pinned host key, vault-ref
+auth, fixed `show version`); shadow drafts never promote.
+SNMPv3 real collection is unavailable in phase 1 (`unknown`).

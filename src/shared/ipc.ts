@@ -1206,6 +1206,9 @@ export type MoleculeMethod =
   | "queen.dlq.list"
   | "queen.dlq.requeue"
   | "queen.replay"
+  | "transport.status"
+  | "transport.settings.set"
+  | "transport.changes.list"
   | "git.repo.list"
   | "git.repo.get"
   | "git.repo.create"
@@ -1974,6 +1977,9 @@ export interface MoleculeApi {
   queenDlqList(req: any): Promise<ApiResult<any>>;
   queenDlqRequeue(req: any): Promise<ApiResult<any>>;
   queenReplay(req: any): Promise<ApiResult<any>>;
+  transportStatus(req: any): Promise<ApiResult<any>>;
+  transportSettingsSet(req: any): Promise<ApiResult<any>>;
+  transportChangesList(req: any): Promise<ApiResult<any>>;
   getQapp(req: { sessionId: string; id: string }): Promise<ApiResult<QappDefinitionDetail>>;
   createQapp(req: { sessionId: string } & QappVersionInput & { slug: string; name: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;
   updateQapp(req: { sessionId: string; id: string } & Partial<QappVersionInput> & { name?: string; description?: string }): Promise<ApiResult<QappDefinitionDetail>>;

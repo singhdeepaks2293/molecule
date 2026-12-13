@@ -29,6 +29,7 @@ const TABS = [
   { id: "writeback", label: "Writeback" },
   { id: "discovery", label: "Discovery" },
   { id: "queen", label: "Queen" },
+  { id: "transports", label: "Transports" },
 ];
 const SCOPES = ["global", "country", "site", "role", "device"];
 const SELECTOR_FIELDS: { key: string; label: string; hint: string }[] = [
@@ -83,6 +84,7 @@ export function ConfigPage() {
   const canDiscoveryAdmin = hasPermission("discovery:admin");
   const canQueenWrite = hasPermission("queen:write");
   const canQueenAdmin = hasPermission("queen:admin");
+  const canTransportAdmin = hasPermission("transport:admin");
   const [tab, setTab] = useState("varSets");
   const [varSets, setVarSets] = useState<Row[]>([]);
   const [renders, setRenders] = useState<Row[]>([]);
@@ -136,8 +138,8 @@ export function ConfigPage() {
   const [discDrafts, setDiscDrafts] = useState<Row[]>([]);
   const [discForm, setDiscForm] = useState({
     name: "", siteId: "", targets: "", credentialRefs: "",
-    collectors: '[{\"kind\":\"ssh\",\"port\":22,\"hostKeyPins\":{}}]',
-    labAddress: "", labFacts: "{}", labFault: "",
+    collectors: '[{\"kind\":\"ssh\",\"port\":22,\"username\":\"\",\"hostKeyPins\":{}}]',
+    transportMode: "", labAddress: "", labFacts: "{}", labFault: "",
   });
   // Queen (T9, notification-only typed events)
   const [queenStatus, setQueenStatus] = useState<Row | null>(null);
@@ -150,6 +152,9 @@ export function ConfigPage() {
     eventType: "discovery.run.finished", entityId: "", dedupeKey: "",
     payload: '{"state":"completed"}', workerId: "gui-worker",
   });
+  // Transports (#86 phase 1, frozen mode + enable flags + kill switch)
+  const [transportStatus, setTransportStatus] = useState<Row | null>(null);
+  const [transportChanges, setTransportChanges] = useState<Row[]>([]);
   const [planForm, setPlanForm] = useState({
     name: "", driver: "ansible-local", repo: "", commit: "", path: "playbook.yml",
     eeImage: "", eeDigest: "", deviceIds: "", adapterId: "", jobTemplateId: "",
@@ -158,7 +163,7 @@ export function ConfigPage() {
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
-    const [vs, rn, dr, ps, pr, ld, as, ap, ar, ws, wf, wb, wp, wo, ds, dsc, drn, dd, qs, qsub, qev, qdel, qdlq] = await Promise.all([
+    const [vs, rn, dr, ps, pr, ld, as, ap, ar, ws, wf, wb, wp, wo, ds, dsc, drn, dd, qs, qsub, qev, qdel, qdlq, ts, tch] = await Promise.all([
       call("configVarSetList"),
       call("configRenderList"),
       call("configDriftList"),
@@ -182,6 +187,8 @@ export function ConfigPage() {
       call("queenEventList", { limit: 50 }),
       call("queenDeliveryList", { limit: 50 }),
       call("queenDlqList", { limit: 50 }),
+      call("transportStatus"),
+      call("transportChangesList", { limit: 50 }),
     ]);
     if (!vs.ok || !rn.ok || !dr.ok) {
       setError("Could not load config (config:read required).");
@@ -207,6 +214,8 @@ export function ConfigPage() {
       if (qev.ok) setQueenEvents(items(qev));
       if (qdel.ok) setQueenDeliveries(items(qdel));
       if (qdlq.ok) setQueenDlq(items(qdlq));
+      if (ts.ok) setTransportStatus(ts.data);
+      if (tch.ok) setTransportChanges(items(tch));
     }
     setLoading(false);
   }, []);
@@ -984,9 +993,11 @@ export function ConfigPage() {
                     (max 2 auth attempts), typed facts only — no running-config,
                     pcap, neighbor crawl or schedule. Drafts expire in 7 days and
                     promote (promoter ≠ run creator) into SoT <strong>draft</strong>.
-                    No SSH/SNMP client in the engine yet: real targets report
-                    <strong> unknown</strong>, seeded lab targets are
-                    <strong> lab-simulated</strong> and say so.</small></p>
+                    Transport mode is frozen into the scope: simulated = lab
+                    targets (<strong>lab-simulated</strong>), shadow/real = real SSH
+                    behind the Transports enable flag + kill switch (shadow drafts
+                    never promote); SNMPv3 real is unavailable in phase 1 and
+                    reports <strong>unknown</strong>.</small></p>
                   <p>Cap: {discStatus ? discStatus.maxAddresses : "unknown"} addresses ·
                     breaker: {discStatus ? discStatus.breakerThreshold : "unknown"} consecutive failures ·
                     draft TTL: {discStatus ? `${discStatus.draftTtlDays}d` : "unknown"}</p>
@@ -996,10 +1007,10 @@ export function ConfigPage() {
                   {discScopes.length === 0
                     ? <EmptyState title="No discovery scopes" description="Create a scope, then a different admin signs/freezes it." />
                     : <table className="data-table"><thead><tr>
-                        <th>Name</th><th>Addresses</th><th>Status</th><th>Hash</th><th>Created by</th><th></th>
+                        <th>Name</th><th>Addresses</th><th>Mode (frozen)</th><th>Status</th><th>Hash</th><th>Created by</th><th></th>
                       </tr></thead>
                       <tbody>{discScopes.map((r) => (
-                        <tr key={r.id}><td>{r.name}</td><td>{(r.addresses ?? []).length}</td>
+                        <tr key={r.id}><td>{r.name}</td><td>{(r.addresses ?? []).length}</td><td>{show(r.transportMode)}</td>
                           <td><Badge tone={tone(r.status)}>{r.status}</Badge></td>
                           <td><code>{shortHash(r.scopeHash)}</code></td><td>{r.createdBy}</td>
                           <td>
@@ -1017,10 +1028,10 @@ export function ConfigPage() {
                   {discRuns.length === 0
                     ? <EmptyState title="No discovery runs" description="Runs execute only signed scopes; unknown stays unknown." />
                     : <table className="data-table"><thead><tr>
-                        <th>Status</th><th>Discovered</th><th>Unknown</th><th>Failed</th><th>Breaker</th><th>Simulated</th>
+                        <th>Status</th><th>Mode</th><th>Discovered</th><th>Unknown</th><th>Failed</th><th>Breaker</th><th>Simulated</th>
                       </tr></thead>
                       <tbody>{discRuns.map((r) => (
-                        <tr key={r.id}><td><Badge tone={tone(r.status)}>{r.status}</Badge></td>
+                        <tr key={r.id}><td><Badge tone={tone(r.status)}>{r.status}</Badge></td><td>{show(r.transportMode)}</td>
                           <td>{r.discovered}/{r.total}</td><td>{r.unknown}</td><td>{r.failed}</td>
                           <td>{String(r.breakerOpen)}</td><td>{String(r.simulated)}</td></tr>))}</tbody></table>}
                 </Card>
@@ -1029,10 +1040,10 @@ export function ConfigPage() {
                   {discDrafts.length === 0
                     ? <EmptyState title="No draft facts" description="Discovered facts land here for SoD promotion into SoT draft." />
                     : <table className="data-table"><thead><tr>
-                        <th>Address</th><th>Hostname</th><th>Status</th><th>Expires</th><th>Simulated</th><th></th>
+                        <th>Address</th><th>Hostname</th><th>Mode</th><th>Status</th><th>Expires</th><th>Simulated</th><th></th>
                       </tr></thead>
                       <tbody>{discDrafts.map((r) => (
-                        <tr key={r.id}><td>{r.address}</td><td>{show(r.facts?.hostname)}</td>
+                        <tr key={r.id}><td>{r.address}</td><td>{show(r.facts?.hostname)}</td><td>{show(r.transportMode)}</td>
                           <td><Badge tone={tone(r.status)}>{r.status}</Badge></td>
                           <td>{show(r.expiresAt)}</td><td>{String(r.simulated)}</td>
                           <td>{r.status === "draft" && canDiscoveryWrite ? (<>
@@ -1056,6 +1067,14 @@ export function ConfigPage() {
                   <Textarea id="disc-collectors" label="Collectors (JSON: ssh hostKeyPins / snmpv3 authPriv)" rows={4}
                     value={discForm.collectors}
                     onChange={(e: any) => setDiscForm({ ...discForm, collectors: e.target.value })} />
+                  <Select id="disc-mode" label="Transport mode (frozen into signed scope)"
+                    value={discForm.transportMode}
+                    onChange={(e: any) => setDiscForm({ ...discForm, transportMode: e.target.value })}>
+                    <option value="">global default</option>
+                    <option value="simulated">simulated (lab)</option>
+                    <option value="shadow">shadow (real read-only, drafts never promote)</option>
+                    <option value="real">real (real read-only, SoD promotion)</option>
+                  </Select>
                   <TextField id="disc-refs" label="Vault credential refs (secret IDs, comma separated, ≤2)" required
                     value={discForm.credentialRefs}
                     onChange={(e: any) => setDiscForm({ ...discForm, credentialRefs: e.target.value })} />
@@ -1066,11 +1085,14 @@ export function ConfigPage() {
                         let collectors: any;
                         try { collectors = JSON.parse(discForm.collectors || "[]"); }
                         catch (e: any) { toast.error(`Invalid JSON: ${e.message}`); return; }
-                        void act("discoveryScopeCreate", {
+                        const req: Row = {
                           name: discForm.name.trim(), siteId: discForm.siteId.trim(),
                           targets: commaList(discForm.targets), collectors,
                           credentialRefs: commaList(discForm.credentialRefs),
-                        }, "Scope created (draft — needs admin sign)");
+                        };
+                        if (discForm.transportMode) req.transportMode = discForm.transportMode;
+                        void act("discoveryScopeCreate", req,
+                          "Scope created (draft — needs admin sign)");
                       }}>Create scope</Button>
                   </div>
                 </>) : <p><small>Read-only: discovery:write is required.</small></p>}
@@ -1246,6 +1268,73 @@ export function ConfigPage() {
                       }}>Publish notification</Button>
                   </div>
                 </>) : <p><small>Read-only: queen:write is required.</small></p>}
+              </Card>
+            </div>
+          ) : null}
+
+          {tab === "transports" ? (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", gap: 16, alignItems: "start" }}>
+              <div>
+                <Card>
+                  <h2>Transports — real collection governance (#86 phase 1)</h2>
+                  <p><small>Mode (<strong>simulated / shadow / real</strong>) is
+                    <strong> frozen into each signed discovery scope</strong>; changing
+                    the global default never alters a signed scope or run. Shadow
+                    collects read-only from real devices but its drafts can never
+                    be promoted. Per-transport enable flags <strong>default off</strong>;
+                    a disabled transport or the kill switch makes <strong>no
+                    connection</strong> and reports unknown. No NetBox/EOS mutation
+                    in phase 1.</small></p>
+                  <p>Default mode: <strong>{transportStatus?.settings?.defaultMode ?? "unknown"}</strong> ·
+                    Kill switch: <strong>{transportStatus ? String(transportStatus.settings.killSwitch) : "unknown"}</strong> ·
+                    updated by {show(transportStatus?.settings?.updatedBy)}</p>
+                  {canTransportAdmin ? (<>
+                    {["simulated", "shadow", "real"].map((m) => (
+                      <span key={m}><Button loading={busy}
+                        disabled={transportStatus?.settings?.defaultMode === m}
+                        onClick={() => void act("transportSettingsSet",
+                          { confirm: true, defaultMode: m, reason: "gui default mode" },
+                          `Default mode ${m} (new scopes only)`)}>Default: {m}</Button>{" "}</span>
+                    ))}
+                    <Button loading={busy} onClick={() => void act("transportSettingsSet",
+                      { confirm: true, killSwitch: !(transportStatus?.settings?.killSwitch),
+                        reason: "gui toggle" },
+                      transportStatus?.settings?.killSwitch ? "Kill switch released" : "Kill switch engaged")}>
+                      {transportStatus?.settings?.killSwitch ? "Release kill switch" : "Engage kill switch"}
+                    </Button>
+                  </>) : <p><small>transport:admin required to change settings.</small></p>}
+                </Card>
+                <Card>
+                  <h2>Per-transport flags (default off)</h2>
+                  <table className="data-table"><thead><tr>
+                    <th>Transport</th><th>Enabled</th><th>Available</th><th>Note</th><th></th>
+                  </tr></thead>
+                  <tbody>{(transportStatus?.transports ?? []).map((r: Row) => (
+                    <tr key={r.key}><td>{r.key}</td><td>{String(r.enabled)}</td>
+                      <td>{String(r.available)}</td><td><small>{r.note}</small></td>
+                      <td>{canTransportAdmin && r.available ? (
+                        <Button loading={busy} onClick={() => void act("transportSettingsSet",
+                          { confirm: true, enabled: { [r.key]: !r.enabled }, reason: "gui toggle" },
+                          r.enabled ? `${r.key} disabled` : `${r.key} enabled`)}>
+                          {r.enabled ? "Disable" : "Enable"}</Button>) : null}</td></tr>))}
+                  </tbody></table>
+                  <p><small>SSH fixed commands: {(transportStatus?.sshFixedCommands ?? []).join(", ") || "unknown"} ·
+                    output cap {transportStatus?.sshOutputCapBytes ?? "unknown"} bytes ·
+                    {show(transportStatus?.mutation)}</small></p>
+                </Card>
+              </div>
+              <Card>
+                <h2>Settings changes ({transportChanges.length})</h2>
+                {transportChanges.length === 0
+                  ? <EmptyState title="No changes" description="Admin settings changes are ledgered here." />
+                  : <table className="data-table"><thead><tr>
+                      <th>When</th><th>By</th><th>Mode</th><th>Kill</th><th>Reason</th>
+                    </tr></thead>
+                    <tbody>{transportChanges.map((r) => (
+                      <tr key={r.id}><td>{show(r.changedAt)}</td><td>{r.changedBy}</td>
+                        <td>{show(r.after?.defaultMode)}</td>
+                        <td>{String(r.after?.killSwitch)}</td><td>{show(r.reason)}</td></tr>))}
+                    </tbody></table>}
               </Card>
             </div>
           ) : null}

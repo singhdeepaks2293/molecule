@@ -1387,6 +1387,26 @@ paths:
         '403': {description: Scope denied or API disabled}
         '422': {description: Validation failed}
         '429': {description: Rate limited}
+  /api/v1/transport/status:
+    get:
+      summary: Transport status: frozen modes, enable flags default off, kill switch, capability (transport:read)
+      x-required-scope: 'transport:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
+  /api/v1/transport/changes:
+    get:
+      summary: Transport settings change ledger with before/after (transport:read)
+      x-required-scope: 'transport:read'
+      responses:
+        '200': {description: OK}
+        '401': {description: Invalid token}
+        '403': {description: Scope denied or API disabled}
+        '422': {description: Validation failed}
+        '429': {description: Rate limited}
 components:
   securitySchemes:
     bearerAuth:

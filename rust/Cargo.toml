@@ -62,6 +62,14 @@ ureq = { version = "=3.5.2", features = ["rustls"] }
 ring = "=0.17.14"
 # #83 T4 config render: strict sandboxed Jinja (fuel + recursion caps).
 minijinja = { version = "3.1.0", features = ["serde", "fuel", "loop_controls"] }
+# #86 phase 1 real transports: SSH discovery client. russh 0.66.1
+# (Apache-2.0) with ring crypto (already a direct dep) + rsa host-key
+# support; default aws-lc-rs/flate2 features are NOT enabled. tokio
+# is used only as a current-thread runtime inside the synchronous
+# engine for one bounded SSH collection at a time. Pinned exactly;
+# re-audit licenses (docs/schema/20-transports.md) before floating.
+russh = { version = "=0.66.1", default-features = false, features = ["ring", "rsa"] }
+tokio = { version = "=1.54.1", features = ["rt", "time", "net", "io-util"] }
 
 [profile.release]
 opt-level = 2

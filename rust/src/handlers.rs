@@ -749,6 +749,8 @@ pub const KNOWN_METHODS: &[&str] = &[
     "queen.event.publish","queen.event.list","queen.event.get",
     "queen.delivery.claim","queen.delivery.ack","queen.delivery.nack",
     "queen.delivery.list","queen.dlq.list","queen.dlq.requeue","queen.replay",
+    // Transports #86 phase 1 (3 methods; docs/schema/20-transports.md)
+    "transport.status","transport.settings.set","transport.changes.list",
 ];
 
 pub fn is_known_method(method: &str) -> bool {
@@ -805,6 +807,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
     }
     if method.starts_with("queen.") {
         return crate::queen::dispatch(engine, method, params);
+    }
+    if method.starts_with("transport.") {
+        return crate::transport::dispatch(engine, method, params);
     }
     if method.starts_with("git.") {
         return crate::git::dispatch(engine, method, params);
