@@ -151,6 +151,7 @@ export function ConfigPage() {
   const [discScopes, setDiscScopes] = useState<Row[]>([]);
   const [discRuns, setDiscRuns] = useState<Row[]>([]);
   const [discDrafts, setDiscDrafts] = useState<Row[]>([]);
+  const [discSites, setDiscSites] = useState<Row[]>([]);
   const [discForm, setDiscForm] = useState({
     name: "", siteId: "", targets: "", credentialRefs: "",
     collectors: '[{\"kind\":\"ssh\",\"port\":22,\"username\":\"\",\"hostKeyPins\":{}},{\"kind\":\"snmpv3\",\"port\":161,\"securityLevel\":\"authPriv\",\"authProtocol\":\"sha256\",\"privProtocol\":\"aes128\",\"username\":\"\"}]',
@@ -178,7 +179,7 @@ export function ConfigPage() {
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
-    const [vs, rn, dr, ps, pr, ld, as, ap, ar, ws, wf, wb, wp, wo, ds, dsc, drn, dd, qs, qsub, qev, qdel, qdlq, ts, tch] = await Promise.all([
+    const [vs, rn, dr, ps, pr, ld, as, ap, ar, ws, wf, wb, wp, wo, ds, dsc, drn, dd, qs, qsub, qev, qdel, qdlq, ts, tch, sites] = await Promise.all([
       call("configVarSetList"),
       call("configRenderList"),
       call("configDriftList"),
@@ -204,6 +205,7 @@ export function ConfigPage() {
       call("queenDlqList", { limit: 50 }),
       call("transportStatus"),
       call("transportChangesList", { limit: 50 }),
+      call("sotSiteList", { limit: 200 }),
     ]);
     if (!vs.ok || !rn.ok || !dr.ok) {
       setError("Could not load config (config:read required).");
@@ -231,6 +233,7 @@ export function ConfigPage() {
       if (qdlq.ok) setQueenDlq(items(qdlq));
       if (ts.ok) setTransportStatus(ts.data);
       if (tch.ok) setTransportChanges(items(tch));
+      if (sites.ok) setDiscSites(items(sites));
     }
     setLoading(false);
   }, []);
@@ -1083,8 +1086,13 @@ export function ConfigPage() {
                 {canDiscoveryWrite ? (<>
                   <TextField id="disc-name" label="Scope name" required value={discForm.name}
                     onChange={(e: any) => setDiscForm({ ...discForm, name: e.target.value })} />
-                  <TextField id="disc-site" label="SoT site ID" required value={discForm.siteId}
-                    onChange={(e: any) => setDiscForm({ ...discForm, siteId: e.target.value })} />
+                  <Select id="disc-site" label="SoT site (selected UUID is used)" value={discForm.siteId}
+                    onChange={(e: any) => setDiscForm({ ...discForm, siteId: e.target.value })}>
+                    <option value="">— select site —</option>
+                    {discSites.map((s: Row) => (
+                      <option key={s.id} value={s.id}>{s.name ?? s.slug ?? s.id} ({s.slug ?? s.status ?? ""})</option>))}
+                  </Select>
+                  {discSites.length === 0 ? <p><small>No SoT sites loaded — create/sync a site first (SoT tab); site UUID is required, never typed.</small></p> : null}
                   <Textarea id="disc-targets" label="Targets (literal RFC1918/ULA IPs/CIDRs, comma separated, ≤256)" rows={3}
                     value={discForm.targets}
                     onChange={(e: any) => setDiscForm({ ...discForm, targets: e.target.value })} />
