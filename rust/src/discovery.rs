@@ -216,8 +216,8 @@ fn validate_collectors(p: &Value, addrs: &[IpAddr]) -> Result<Value, ApiError> {
                         "snmpv3 securityLevel must be authPriv (v1/v2c/noAuth refused)"));
                 }
                 let auth = c.get("authProtocol").and_then(|v| v.as_str()).unwrap_or_default();
-                if !matches!(auth, "sha256" | "sha512") {
-                    return Err(ApiError::validation("snmpv3 authProtocol must be sha256|sha512"));
+                if !matches!(auth, "sha1" | "sha256" | "sha512") {
+                    return Err(ApiError::validation("snmpv3 authProtocol must be sha1|sha256|sha512"));
                 }
                 let privp = c.get("privProtocol").and_then(|v| v.as_str()).unwrap_or_default();
                 if !matches!(privp, "aes128" | "aes256") {
@@ -921,7 +921,7 @@ fn status(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             {"name":"ssh","simulated":false,"mode":"shadow|real",
              "note":"real SSH client behind transport enable flag + kill switch; pinned host key, fixed commands"},
             {"name":"snmpv3","simulated":false,"mode":"shadow|real",
-             "note":"real SNMPv3 authPriv client (SHA256/512 + AES128/256) behind snmpv3Discovery flag + kill switch; fixed OIDs only"},
+             "note":"real SNMPv3 authPriv client (SHA1/256/512 + AES128/256) behind snmpv3Discovery flag + kill switch; fixed OIDs only"},
         ],
         "outOfScope": ["running-config","pcap","snmpv1","snmpv2c","neighbor-crawl",
             "schedule","dns-names","public-addresses","auto-promotion"],

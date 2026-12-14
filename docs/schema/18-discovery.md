@@ -19,7 +19,7 @@ Discovery tab. REST read-only: `GET /api/v1/discovery/{scopes,runs,drafts,status
 - **Typed collectors only**: SSH port 22 with an OOB
   `SHA256:` host-key pin for **every** target (never TOFU);
   SNMPv3 port 161, `securityLevel=authPriv` only
-  (sha256|sha512 + aes128|aes256, username required).
+  (sha1|sha256|sha512 + aes128|aes256, username required).
   SNMPv1/v2c, other ports/collectors refused.
 - **Vault refs, auth cap**: `credentialRefs` are 1–2 existing
   vault secret ids; plaintext is refused. Auth attempts per

@@ -36,6 +36,12 @@ aes-gcm = "0.10"
 aes = "=0.8.4"
 rand = "0.10"
 sha2 = "0.11"
+# #86 SNMPv3 SHA-1 auth (RFC 3414 usmHMACSHAAuthProtocol): many
+# devices offer only SHA-1 authPriv. sha1 0.11.0 already in
+# Cargo.lock (digest 0.11, same family as sha2 0.11); promoting
+# the exact version does not change the resolved tree.
+# MIT OR Apache-2.0.
+sha1 = "=0.11.0"
 uuid = { version = "1.18", features = ["v4"] }
 chrono = { version = "0.4", features = ["clock"] }
 thiserror = "2.0"

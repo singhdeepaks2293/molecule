@@ -3,7 +3,8 @@
 //!
 //! Read-only, fixed OID catalogue only (sysDescr/sysObjectID/
 //! sysName/sysUpTime — no walk, no SET, no user-supplied OID).
-//! authPriv only: SHA-256 (HMAC-192) or SHA-512 (HMAC-384) auth,
+//! authPriv only: SHA-1 (RFC 3414 HMAC-96), SHA-256 (HMAC-192)
+//! or SHA-512 (HMAC-384) auth,
 //! AES-128/256-CFB privacy. Engine discovery first (Report PDU),
 //! then one authenticated+encrypted GetRequest; the response
 //! HMAC is verified before decryption and any failure is
@@ -17,6 +18,7 @@
 //! RFC 3826 construction over the AES block function).
 
 use serde_json::{json, Value};
+use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
@@ -31,18 +33,21 @@ const MAX_MSG: usize = 65507;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum AuthProto { Sha256, Sha512 }
+pub enum AuthProto { Sha1, Sha256, Sha512 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PrivProto { Aes128, Aes256 }
 impl AuthProto {
     pub fn parse(s: &str) -> Option<Self> {
-        match s { "sha256" => Some(Self::Sha256), "sha512" => Some(Self::Sha512), _ => None }
+        match s { "sha1" => Some(Self::Sha1), "sha256" => Some(Self::Sha256),
+                  "sha512" => Some(Self::Sha512), _ => None }
     }
-    fn hash_len(&self) -> usize { match self { Self::Sha256 => 32, Self::Sha512 => 64 } }
-    fn mac_len(&self) -> usize { match self { Self::Sha256 => 24, Self::Sha512 => 48 } } // RFC 7860
-    fn block_len(&self) -> usize { match self { Self::Sha256 => 64, Self::Sha512 => 128 } }
+    fn hash_len(&self) -> usize { match self { Self::Sha1 => 20, Self::Sha256 => 32, Self::Sha512 => 64 } }
+    fn mac_len(&self) -> usize { match self { Self::Sha1 => 12, Self::Sha256 => 24, Self::Sha512 => 48 } } // RFC 3414/7860
+    fn block_len(&self) -> usize { match self { Self::Sha1 | Self::Sha256 => 64, Self::Sha512 => 128 } }
     fn hash(&self, parts: &[&[u8]]) -> Vec<u8> {
         match self {
+            Self::Sha1 => { let mut h = Sha1::new();
+                for p in parts { h.update(p); } h.finalize().to_vec() }
             Self::Sha256 => { let mut h = Sha256::new();
                 for p in parts { h.update(p); } h.finalize().to_vec() }
             Self::Sha512 => { let mut h = Sha512::new();
@@ -496,6 +501,17 @@ mod tests {
     }
 
     #[test]
+    fn hmac_sha1_rfc2202_case1_and_parse() {
+        let mac = hmac(AuthProto::Sha1, &[0x0b; 20], b"Hi There");
+        assert_eq!(data_encoding::HEXLOWER.encode(&mac),
+            "b617318655057264e28bc0b6fb378c8ef146be00");
+        assert_eq!(AuthProto::parse("sha1"), Some(AuthProto::Sha1));
+        assert_eq!(AuthProto::Sha1.mac_len(), 12);
+        // AES-256 priv key from SHA-1 (20-byte hash) extends.
+        assert_eq!(priv_key(AuthProto::Sha1, PrivProto::Aes256,
+            b"priv-pass-123", &[1,2,3]).len(), 32);
+    }
+    #[test]
     fn aes_cfb_roundtrip_and_known_vector() {
         // NIST SP 800-38A F.3.13 CFB128-AES128 first block.
         let key = data_encoding::HEXLOWER.decode(
@@ -520,7 +536,11 @@ mod tests {
     /// Report, wrong-secret Report, authPriv GetResponse.
     /// Verifies HMAC, AES-CFB decrypt and typed facts.
     #[test]
-    fn snmpv3_authpriv_collect_fixture() {
+    fn snmpv3_authpriv_collect_fixture() { collect_fixture(AuthProto::Sha256); }
+    #[test]
+    fn snmpv3_sha1_authpriv_collect_fixture() { collect_fixture(AuthProto::Sha1); }
+    fn collect_fixture(auth: AuthProto) {
+        let mac_len = auth.mac_len();
         let eid = vec![0x80, 0x00, 0x1f, 0x88, 0x01, 0x02, 0x03];
         let (boots, time) = (3i64, 12345i64);
         let mut agent = |msg: &[u8]| -> Result<Vec<u8>, String> {
@@ -532,16 +552,16 @@ mod tests {
                 }, &scoped_pdu(&eid, &pdu(0xa3, 1, &[])), false));
             }
             assert_eq!(m.flags, 0x07, "authPriv flags required");
-            let auth_key = localize(AuthProto::Sha256, b"auth-pass-123", &eid);
+            let auth_key = localize(auth, b"auth-pass-123", &eid);
             let mut check = m.raw.clone();
             let needle = enc_octets(&m.usm.auth_params);
             let pos = check.windows(needle.len())
                 .position(|w| w == needle.as_slice()).unwrap();
-            for b in &mut check[pos + needle.len() - 24..pos + needle.len()] { *b = 0; }
-            let ok = ct_eq(&hmac(AuthProto::Sha256, &auth_key, &check)[..24],
+            for b in &mut check[pos + needle.len() - mac_len..pos + needle.len()] { *b = 0; }
+            let ok = ct_eq(&hmac(auth, &auth_key, &check)[..mac_len],
                            &m.usm.auth_params);
             // Agent must also decrypt the request scopedPDU.
-            let pkey = priv_key(AuthProto::Sha256, PrivProto::Aes128,
+            let pkey = priv_key(auth, PrivProto::Aes128,
                                 b"priv-pass-123", &eid);
             let mut riv = [0u8; 16];
             riv[..4].copy_from_slice(&(m.usm.boots as i32).to_be_bytes());
@@ -570,17 +590,17 @@ mod tests {
             let cipher = aes_cfb(&pkey, &iv, &scoped_pdu(&eid, &resp_pdu), true);
             let mut msg = message(2, 0x07, &UsmParams {
                 engine_id: eid.clone(), boots, time, user: "netops".into(),
-                auth_params: vec![0u8; 24], priv_params: salt.to_vec(),
+                auth_params: vec![0u8; mac_len], priv_params: salt.to_vec(),
             }, &cipher, true);
-            let mac = hmac(AuthProto::Sha256, &auth_key, &msg);
-            let ph = enc_octets(&vec![0u8; 24]);
+            let mac = hmac(auth, &auth_key, &msg);
+            let ph = enc_octets(&vec![0u8; mac_len]);
             let pos = msg.windows(ph.len()).position(|w| w == ph.as_slice()).unwrap();
-            msg[pos + ph.len() - 24..pos + ph.len()].copy_from_slice(&mac[..24]);
+            msg[pos + ph.len() - mac_len..pos + ph.len()].copy_from_slice(&mac[..mac_len]);
             Ok(msg)
         };
         let secret = json!({"authPassword": "auth-pass-123",
                             "privPassword": "priv-pass-123"}).to_string();
-        let out = snmp_collect_with("netops", AuthProto::Sha256,
+        let out = snmp_collect_with("netops", auth,
             PrivProto::Aes128, &["wrong-pass-123".into(), secret], &mut agent);
         assert_eq!(out.state, "discovered", "{}", out.message);
         assert_eq!(out.auth_attempts, 2);
