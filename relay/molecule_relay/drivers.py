@@ -527,7 +527,7 @@ def map_driver_error(exc: BaseException, phase: str,
     else goes through the verified netmiko exception table.
     """
     if isinstance(exc, HostKeyMismatch):
-        return ("HOST_KEY_MISMATCH", "connectivity", "host-key-mismatch")
+        return ("HOST_KEY_MISMATCH", "connectivity", str(exc) or "host-key-mismatch")
     if isinstance(exc, HostKeyUnavailable):
         return ("NETMIKO_SSH_FAILED", "connectivity", "host-key-check-unavailable")
     if isinstance(exc, CommandRejected):

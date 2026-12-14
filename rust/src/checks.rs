@@ -3900,6 +3900,7 @@ pub(crate) struct PhaseRunOpts {
     pub(crate) only_checks: Option<HashSet<String>>,
     pub(crate) template_pins: Vec<Value>,
     pub(crate) record_soak_schedule: bool,
+    pub(crate) endpoint_id: Option<String>,
 }
 
 /// Dimension state (D-V14): `not_applicable` is an explicit
@@ -4180,7 +4181,7 @@ pub(crate) fn run_pack_phase_opts(
                 .clone()
                 .unwrap_or_else(|| "precheck.run".to_string()),
             target_ci_ids: cis.clone(),
-            endpoint_id: None,
+            endpoint_id: opts.endpoint_id.clone(),
             group_id: None,
             change_id: None,
             workflow_instance_id: None,
@@ -5247,7 +5248,8 @@ pub fn precheck_run(
     let change_id = p_opt_str(params, "changeId");
     // A precheck run against a change re-runs and updates the
     // change's verdict/run id (§4).
-    let outcome = run_pack_phase(
+    let opts = PhaseRunOpts { endpoint_id: p_opt_str(params, "endpointId").map(|s| s.to_string()), ..Default::default() };
+    let outcome = run_pack_phase_opts(
         engine,
         actor,
         &pack,
@@ -5256,6 +5258,7 @@ pub fn precheck_run(
         &targets,
         &parameters,
         change_id,
+        &opts,
     )?;
     Ok(json!({
         "runId": outcome.run_id,
@@ -7367,6 +7370,7 @@ fn run_soak_parent(
         only_checks: Some(check_names.iter().cloned().collect()),
         template_pins: parent.template_pins.clone(),
         record_soak_schedule: false,
+        endpoint_id: None,
     };
     let outcome = run_pack_phase_opts(
         engine,
@@ -7766,6 +7770,7 @@ pub fn verify_run(engine: &Engine, actor: &SessionCtx, params: &Value) -> Result
             pre_run_id: pre_run_id.clone(),
             auth_context_id: Some(auth_id.clone()),
             record_soak_schedule: true,
+            endpoint_id: p_opt_str(params, "endpointId").map(|s| s.to_string()),
             ..Default::default()
         };
         let outcome = run_pack_phase_opts(

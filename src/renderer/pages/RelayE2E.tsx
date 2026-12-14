@@ -49,7 +49,7 @@ export function RelayE2E({ onChanged }: { onChanged: () => void }) {
   const [busy, setBusy] = useState(false); const [result, setResult] = useState("");
   const [cis, setCis] = useState<ConfigurationItem[]>([]); const [secrets, setSecrets] = useState<SecretRef[]>([]);
   const [packs, setPacks] = useState<CheckPack[]>([]); const [packId, setPackId] = useState("");
-  const [groups, setGroups] = useState<RelayGroup[]>([]);
+  const [groups, setGroups] = useState<RelayGroup[]>([]); const [endpointId, setEndpointId] = useState("");
 
   const load = useCallback(async () => {
     const api = getApi();
@@ -135,6 +135,7 @@ export function RelayE2E({ onChanged }: { onChanged: () => void }) {
     </Card></div>
     <div style={{ marginTop: 20 }}><Card title="Payload templates (collect / checks / drift / apply / automation)">
       <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+        <Select id="e2e-endpoint" label="Endpoint (selected is used)" value={endpointId} options={[{value:"",label:"Primary endpoint (default)"},...endpoints.filter((e)=>e.ciId===ciId&&e.state==="active").map((e)=>({value:e.id,label:`${e.address??e.host}:${e.port} ${e.transport}${e.isPrimary?" (primary)":""}`}))]} onChange={(e)=>setEndpointId(e.target.value)} />
         <Select id="e2e-template" label="Template" value={template} options={RELAY_TEMPLATES.map((t) => ({ value: t.id, label: t.label }))} onChange={(e) => setTemplate(e.target.value)} />
         <Select id="e2e-pack" label="Check pack (by name)" value={packId} options={packs.map((x) => ({ value: x.id, label: `${x.name} (${x.platform} v${x.currentVersion})` }))} onChange={(e) => setPackId(e.target.value)} />
         <TextField id="e2e-plan" label="planRef override (blank = auto)" hint={effectivePlanRef ? `auto: ${effectivePlanRef}` : "auto from pack/CI"} value={planRef} onChange={(e) => setPlanRef(e.target.value)} />
@@ -150,7 +151,7 @@ export function RelayE2E({ onChanged }: { onChanged: () => void }) {
             const g = await ensureGroup();
             if (!g.ok) return g;
             if (template === "checks" && pack) {
-              return getApi().runPrecheck({ packId: pack.id, packVersion: pack.currentVersion, targetCiId: ciId });
+              return getApi().runPrecheck({ packId: pack.id, packVersion: pack.currentVersion, targetCiId: ciId, ...(endpointId?{endpointId}:{}) });
             }
             if (template === "automation") {
               // verify.run needs engine-resolved checks/templates:
@@ -158,9 +159,9 @@ export function RelayE2E({ onChanged }: { onChanged: () => void }) {
               // refuses it (missing checks) as MISSING_TARGET_RESULT.
               // Route via checks.verify.run device-health like checks.
               if (!pack) return { ok: false, error: { message: "No check pack selected for verify.run (seeded EOS pack: eos-device-health)" } };
-              return getApi().runVerify({ packId: pack.id, packVersion: pack.currentVersion, targetCiId: ciId, targetCiIds: [ciId], mode: "device-health", phase: "post" });
+              return getApi().runVerify({ packId: pack.id, packVersion: pack.currentVersion, targetCiId: ciId, targetCiIds: [ciId], mode: "device-health", phase: "post", ...(endpointId?{endpointId}:{}) });
             }
-            return getApi().submitRelayJob({ capability: t.capability, targetCiId: ciId,
+            return getApi().submitRelayJob({ capability: t.capability, targetCiId: ciId, ...(endpointId?{endpointId}:{}),
               idempotencyKey: newIdempotencyKey(), ...templatePayload(template, { planRef: effectivePlanRef, hostname, platformHint: platform }) } as never);
           });
         }}>Submit template</Button>

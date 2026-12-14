@@ -2069,10 +2069,10 @@ export interface MoleculeApi {
   publishCheckPack(req: { sessionId: string; packId: string; version: number }): Promise<ApiResult<CheckPack>>;
   retireCheckPack(req: { sessionId: string; packId: string; version: number; reason?: string }): Promise<ApiResult<CheckPack>>;
   testCheckPack(req: { sessionId: string; packId: string; version: number; targetCiId: string; parameters?: Record<string, unknown> }): Promise<ApiResult<CheckPackTestResult>>;
-  runPrecheck(req: { sessionId: string; packId: string; packVersion: number; targetCiId?: string; targetCiIds?: string[]; parameters?: Record<string, unknown>; changeId?: string }): Promise<ApiResult<CheckRun>>;
+  runPrecheck(req: { sessionId: string; packId: string; packVersion: number; endpointId?: string; targetCiId?: string; targetCiIds?: string[]; parameters?: Record<string, unknown>; changeId?: string }): Promise<ApiResult<CheckRun>>;
   /** #22/#1 verify loop: post/soak phase. `mode` defaults to
    *  device-health in the UI; change-linked requires changeId. */
-  runVerify(req: { sessionId: string; packId: string; packVersion?: number; targetCiId?: string; targetCiIds?: string[]; parameters?: Record<string, unknown>; changeId?: string; preRunId?: string; phase?: "post" | "soak"; mode: CheckVerifyMode }): Promise<ApiResult<CheckRun>>;
+  runVerify(req: { sessionId: string; packId: string; packVersion?: number; endpointId?: string; targetCiId?: string; targetCiIds?: string[]; parameters?: Record<string, unknown>; changeId?: string; preRunId?: string; phase?: "post" | "soak"; mode: CheckVerifyMode }): Promise<ApiResult<CheckRun>>;
   /** Restore pre-change configuration for ALL devices on the change. */
   executeCheckRollback(req: { sessionId: string; changeId: string; runId?: string; targetCiIds?: string[] }): Promise<ApiResult<CheckRollbackResult>>;
   getCheckRun(req: { sessionId: string; runId: string }): Promise<ApiResult<CheckRun>>;
