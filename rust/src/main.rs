@@ -45,6 +45,7 @@ mod vault;
 mod discovery;
 mod queen;
 mod transport;
+mod snmp;
 mod writeback;
 mod workflow;
 

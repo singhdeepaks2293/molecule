@@ -137,3 +137,41 @@ Before enabling real mode on a lab device, capture and log in
 `docs/schema/21-relay-apply-capture-log.md`: symptom/goal, capture
 evidence (decoded summary + saved pcap path), root-cause reasoning,
 fix, verification capture. Shadow first, then one canary device.
+
+## Phase 3 — SNMPv3, NetBox ETag writeback, eAPI wiring (#86)
+
+- **SNMPv3 authPriv** (`rust/src/snmp.rs`): real USM client
+  (RFC 3414/7860 SHA-256 HMAC-192 / SHA-512 HMAC-384 auth,
+  RFC 3826 AES-128/256-CFB privacy; `sha2` + promoted `aes`
+  0.8.4, both already in the tree). Engine discovery (Report),
+  then one authPriv GetRequest for the fixed OID catalogue
+  sysDescr/sysObjectID/sysUpTime/sysName — no walk, no SET,
+  no user OID. Response HMAC verified before decryption;
+  Report/auth failure = failed, timeout/parse = unknown.
+  Vault secret: plain passphrase (auth=priv) or JSON
+  `{"authPassword","privPassword"}`, >=8 chars, <=2 attempts.
+  Discovery: SSH tried first when both collectors present,
+  SNMPv3 fallback; shadow drafts never promotable; **real
+  mode is a canary cohort of at most 8 targets per scope**
+  (shadow may cover the full signed scope). Flag
+  `snmpv3Discovery` default off.
+- **NetBox writeback**: capability available, flag
+  `netboxWriteback` default off + kill switch gate at execute
+  (proposal/dry-run is shadow and sends no write). ETag
+  **proof-or-cut** at probe/proposal: conditional GET must
+  304 AND a stale `If-Match` PATCH (empty custom_fields)
+  must 412 on the exact object path; anything else =
+  unproven, write blocked, no unconditional PATCH /
+  `If-Match:*` workaround. Approved single-object
+  `custom_fields` PATCH + independent read-back unchanged.
+- **EOS eAPI**: Relay driver (HTTPS JSON-RPC runCmds, Basic
+  auth from vault, 1 MiB cap, result-count enforced,
+  401/403 = auth-refused) with endpoint `tlsVerify`
+  (migration v53, default **on**; `false` is an explicit
+  eapi-only lab opt-out recorded on the endpoint and sent
+  in the job envelope). Shadow apply = fetch+diff, real =
+  canary single-device, same gates as tcp-cli/ssh.
+- Live qualification still owed per transport before real
+  mode on production kit: packet capture + log entry in
+  `docs/schema/22-transport-capture-log.md` (shadow first,
+  then one canary), per standing rule.

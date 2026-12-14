@@ -250,7 +250,16 @@ fn binding_revoke(e: &Engine, p: &Value) -> Result<Value, ApiError> {
 // ---------------------------------------------------------------- transport
 /// Current object state: {transport, simulated, status, customFields, etag, etagState}
 fn fetch_object(e: &Engine, adapter_id: &str, external_type: &str, pk: i64)
-    -> Result<Value, ApiError> {
+    -> Result<Value, ApiError> { fetch_object_prove(e, adapter_id, external_type, pk, false) }
+
+/// ETag proof-or-cut (#86): a validator is only "proven" when
+/// BOTH conditional GET honours it (304) AND a stale If-Match
+/// PATCH is refused 412. The stale proof PATCH carries empty
+/// custom_fields, so even a server that ignores If-Match
+/// changes nothing — but then proof fails and writeback is cut
+/// (no unconditional PATCH, no If-Match:*, no workaround).
+fn fetch_object_prove(e: &Engine, adapter_id: &str, external_type: &str, pk: i64,
+                      prove_if_match: bool) -> Result<Value, ApiError> {
     let t = crate::adapters::netbox_transport(e, adapter_id)?;
     if t["real"].as_bool() == Some(true) {
         let path = object_path(external_type, pk)?;
@@ -265,7 +274,17 @@ fn fetch_object(e: &Engine, adapter_id: &str, external_type: &str, pk: i64)
                 if let Ok(probe) = crate::adapters::netbox_get_object(
                         e, adapter_id, &path, Some(tag)) {
                     if probe["status"].as_i64() == Some(304) {
-                        etag_state = "proven";
+                        etag_state = "conditional-get-only";
+                        if prove_if_match {
+                            let stale = crate::adapters::netbox_patch_custom_fields(
+                                e, adapter_id, &path, &json!({}),
+                                "\"molecule-stale-etag-proof\"");
+                            if let Ok(res) = stale {
+                                if res["status"].as_i64() == Some(412) {
+                                    etag_state = "proven";
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -318,12 +337,12 @@ fn probe(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     require(e, p, "writeback.probe", PERM_WRITE)?;
     reject_unknown(p, &["bindingId"])?;
     let b = binding_row(e, &req(p, "bindingId")?)?;
-    let obj = fetch_object(e, b["adapterId"].as_str().unwrap_or_default(),
+    let obj = fetch_object_prove(e, b["adapterId"].as_str().unwrap_or_default(),
         b["externalType"].as_str().unwrap_or_default(),
-        b["externalPk"].as_i64().unwrap_or_default())?;
+        b["externalPk"].as_i64().unwrap_or_default(), true)?;
     Ok(json!({"binding": b, "object": obj,
         "writeAllowed": obj["etagState"] == "proven" && obj["status"] == 200,
-        "note": "ETag/If-Match CAS must be proven (conditional GET 304 on real NetBox); unavailable/unproven blocks writeback — changelog is not CAS"}))
+        "note": "ETag proof-or-cut: conditional GET 304 AND stale If-Match PATCH 412 on the exact NetBox path; unproven blocks writeback — changelog is not CAS"}))
 }
 
 // ---------------------------------------------------------------- proposals
@@ -396,7 +415,7 @@ fn proposal_create_inner(e: &Engine, ctx: &SessionCtx, binding: &Value,
     let adapter_id = binding["adapterId"].as_str().unwrap_or_default();
     let external_type = binding["externalType"].as_str().unwrap_or_default();
     let pk = binding["externalPk"].as_i64().unwrap_or_default();
-    let obj = fetch_object(e, adapter_id, external_type, pk)?;
+    let obj = fetch_object_prove(e, adapter_id, external_type, pk, true)?;
     if obj["status"].as_i64() != Some(200) {
         return Err(ApiError::conflict(format!(
             "NetBox object {external_type} pk={pk} not readable (status {}); proposal refused",
@@ -676,6 +695,12 @@ pub fn execute(e: &Engine, ctx: &SessionCtx, cs: &Value, target: &Value,
                 format!("field {field} no longer registered/enabled; nothing sent")),
         }
     }
+    if !simulated {
+        if let Err(msg) = crate::transport::gate(e, "netboxWriteback") {
+            return fail2("TRANSPORT_GATED",
+                format!("{msg}; NetBox writeback not sent (enable netboxWriteback, default off)"));
+        }
+    }
     if proposal["etagState"].as_str() != Some("proven") {
         proposal_status(e, &proposal_id, "blocked_etag_unproven");
         return fail2("ETAG_UNPROVEN",
@@ -819,7 +844,7 @@ fn status(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         "fieldAllowlist": "registered molecule_* custom fields only",
         "approvalWindowMinutes": 60, "maxFailPercent": 0,
         "etagCasRequired": true,
-        "etagNote": "native ETag/If-Match probe; unavailable/unproven blocks (changelog is not CAS)",
+        "etagNote": "proof-or-cut: conditional GET 304 + stale If-Match PATCH 412; unproven blocks (changelog is not CAS); real execute also requires netboxWriteback flag (default off) + kill switch released",
         "transports": [
             {"name":"netbox-adapter","simulated":false,
              "note":"real GET/PATCH via T3 adapter SSRF policy + vault-ref credential"},

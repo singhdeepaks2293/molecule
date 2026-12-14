@@ -78,3 +78,8 @@ opt-level = 2
 totp-lite = "2.0"
 base32 = "0.5"
 rusqlite = { version = "0.43", features = ["bundled"] }
+
+# #86 SNMPv3 authPriv: AES block function for RFC 3826 CFB128.
+# aes 0.8.4 already in Cargo.lock via aes-gcm 0.10; promoting the
+# exact version does not change the resolved tree. MIT OR Apache-2.0.
+aes = "=0.8.4"

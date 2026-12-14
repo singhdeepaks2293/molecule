@@ -507,83 +507,122 @@ fn probe_banner(ip: IpAddr) -> String {
     }
 }
 
-/// Shadow/real collection for one target (#86 phase 1). Gate
-/// first (kill switch / enable flag / capability): a gated
-/// target makes NO connection. SSH is the only real client;
-/// SNMPv3-only scopes report unavailable/unknown. Passwords
-/// resolve from the vault under consumer discovery:<scopeId>
-/// (bind via vault.bindings.bind); unresolvable refs are never
-/// guessed and plaintext never leaves memory.
+/// Vault secrets for a scope (consumer discovery:<scopeId>,
+/// bind via vault.bindings.bind); unresolvable refs are never
+/// guessed and plaintext never leaves memory. Cap = auth cap.
+fn scope_secrets(e: &Engine, scope: &Value) -> Vec<String> {
+    let scope_id = scope["id"].as_str().unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for r in scope["credentialRefs"].as_array().cloned().unwrap_or_default() {
+        let Some(secret_id) = r.as_str() else { continue };
+        if let Ok(bytes) = crate::vault::resolve(e, &crate::vault::ResolveRequest {
+            principal: "system:discovery", consumer_type: "discovery",
+            consumer_id: scope_id, secret_ref: secret_id, by_name: false,
+            lease_id: None, production_integration: false,
+        }) {
+            if let Ok(pw) = String::from_utf8(bytes.to_vec()) {
+                out.push(pw.trim().to_string());
+            }
+        }
+        if out.len() >= MAX_AUTH_ATTEMPTS { break; }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_draft(e: &Engine, ctx: &SessionCtx, scope: &Value, run_id: &str,
+    addr_str: &str, mode: &str, collector: &'static str,
+    state: &'static str, attempts: i64, message: String, facts: Option<Value>,
+) -> (&'static str, &'static str, bool, i64, String, Option<String>) {
+    let Some(facts) = facts else {
+        return (state, collector, false, attempts, message, None);
+    };
+    let scope_id = scope["id"].as_str().unwrap_or_default();
+    let draft_id = uuid::Uuid::new_v4().to_string();
+    let facts_hash = crate::sot::canonical_hash(&facts);
+    let inserted = crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "INSERT INTO discovery_drafts(id,run_id,scope_id,site_id,address,collector,facts_json,facts_hash,simulated,status,expires_at,created_by,created_at,transport_mode) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,'draft',?9,?10,?11,?12)",
+            params![draft_id, run_id, scope_id, scope["siteId"].as_str(),
+                    addr_str, collector, facts.to_string(), facts_hash,
+                    expiry_days(DRAFT_TTL_DAYS), ctx.username, now_str(), mode])?;
+        emit(e, ctx, "discovery.draft.created", &draft_id,
+             json!({"state":"draft","address":addr_str,"simulated":false,
+                    "transportMode":mode,"collector":collector}));
+        Ok(())
+    });
+    match inserted {
+        Ok(()) => ("discovered", collector, false, attempts,
+            format!("{message} (mode {mode})"), Some(draft_id)),
+        Err(err) => ("unknown", collector, false, attempts,
+            format!("facts collected but draft persist failed ({}); outcome unknown",
+                    err.message), None),
+    }
+}
+
+/// Shadow/real collection for one target (#86). Gate first
+/// (kill switch / enable flag / capability): a gated target
+/// makes NO connection. SSH (pinned host key, fixed command)
+/// and SNMPv3 authPriv (fixed OIDs) are the real clients;
+/// when a scope carries both, SSH is tried and SNMPv3 is the
+/// fallback only if SSH produced no facts. Shadow drafts can
+/// never be promoted; real drafts promote via SoD (canary
+/// cohort cap enforced at run creation).
 #[allow(clippy::too_many_arguments)]
 fn real_collect(
     e: &Engine, ctx: &SessionCtx, scope: &Value, run_id: &str,
     collectors: &[Value], addr_str: &str, ip: IpAddr, mode: &str,
 ) -> (&'static str, &'static str, bool, i64, String, Option<String>) {
+    let secrets = scope_secrets(e, scope);
     let ssh = collectors.iter().find(|c| c["kind"].as_str() == Some("ssh"));
-    let Some(ssh) = ssh else {
-        let msg = crate::transport::gate(e, "snmpv3Discovery")
-            .err().unwrap_or_else(|| "SNMPv3 collector unavailable; outcome unknown".into());
-        return ("unknown", "snmpv3-unavailable", false, 0, msg, None);
-    };
-    if let Err(msg) = crate::transport::gate(e, "sshDiscovery") {
-        return ("unknown", "ssh-gated", false, 0, msg, None);
-    }
-    let username = ssh["username"].as_str().unwrap_or_default();
-    if username.trim().is_empty() {
-        return ("unknown", "ssh", false, 0,
-            "ssh collector username missing in frozen scope; facts unknown".into(), None);
-    }
-    let pin = ssh["hostKeyPins"][addr_str].as_str().unwrap_or_default();
-    let scope_id = scope["id"].as_str().unwrap_or_default();
-    let mut passwords: Vec<String> = Vec::new();
-    for r in scope["credentialRefs"].as_array().cloned().unwrap_or_default() {
-        let Some(secret_id) = r.as_str() else { continue };
-        if let Ok(bytes) = crate::vault::resolve(e, &crate::vault::ResolveRequest {
-            principal: "system:discovery",
-            consumer_type: "discovery",
-            consumer_id: scope_id,
-            secret_ref: secret_id,
-            by_name: false,
-            lease_id: None,
-            production_integration: false,
-        }) {
-            if let Ok(pw) = String::from_utf8(bytes.to_vec()) {
-                passwords.push(pw.trim().to_string());
+    let snmp = collectors.iter().find(|c| c["kind"].as_str() == Some("snmpv3"));
+    let mut ssh_result = None;
+    if let Some(ssh) = ssh {
+        if let Err(msg) = crate::transport::gate(e, "sshDiscovery") {
+            ssh_result = Some(("unknown", "ssh-gated", false, 0, msg, None));
+        } else {
+            let username = ssh["username"].as_str().unwrap_or_default();
+            if username.trim().is_empty() {
+                ssh_result = Some(("unknown", "ssh", false, 0,
+                    "ssh collector username missing in frozen scope; facts unknown".into(), None));
+            } else if secrets.is_empty() {
+                ssh_result = Some(("unknown", "ssh", false, 0,
+                    "no vault credential resolved for discovery:<scopeId> binding; facts unknown".into(), None));
+            } else {
+                let pin = ssh["hostKeyPins"][addr_str].as_str().unwrap_or_default();
+                let outcome = crate::transport::ssh_collect(
+                    SocketAddr::new(ip, 22), pin, username, &secrets);
+                let r = persist_draft(e, ctx, scope, run_id, addr_str, mode, "ssh",
+                    outcome.state, outcome.auth_attempts, outcome.message, outcome.facts);
+                if r.0 == "discovered" || snmp.is_none() { return r; }
+                ssh_result = Some(r);
             }
         }
-        if passwords.len() >= MAX_AUTH_ATTEMPTS { break; }
+        if snmp.is_none() { return ssh_result.unwrap(); }
     }
-    if passwords.is_empty() {
-        return ("unknown", "ssh", false, 0,
+    let Some(snmp) = snmp else {
+        return ssh_result.unwrap_or(("unknown", "none", false, 0,
+            "no ssh/snmpv3 collector in frozen scope; outcome unknown".into(), None));
+    };
+    if let Err(msg) = crate::transport::gate(e, "snmpv3Discovery") {
+        return ("unknown", "snmpv3-gated", false, 0, msg, None);
+    }
+    let (Some(auth), Some(privp)) = (
+        crate::snmp::AuthProto::parse(snmp["authProtocol"].as_str().unwrap_or_default()),
+        crate::snmp::PrivProto::parse(snmp["privProtocol"].as_str().unwrap_or_default()),
+    ) else {
+        return ("unknown", "snmpv3", false, 0,
+            "snmpv3 auth/priv protocol missing in frozen scope; facts unknown".into(), None);
+    };
+    if secrets.is_empty() {
+        return ("unknown", "snmpv3", false, 0,
             "no vault credential resolved for discovery:<scopeId> binding; facts unknown".into(), None);
     }
-    let outcome = crate::transport::ssh_collect(
-        SocketAddr::new(ip, 22), pin, username, &passwords);
-    match outcome.facts {
-        Some(facts) => {
-            let draft_id = uuid::Uuid::new_v4().to_string();
-            let facts_hash = crate::sot::canonical_hash(&facts);
-            let inserted = crate::itsm::in_tx(e, |e| {
-                e.conn.execute(
-                    "INSERT INTO discovery_drafts(id,run_id,scope_id,site_id,address,collector,facts_json,facts_hash,simulated,status,expires_at,created_by,created_at,transport_mode) VALUES(?1,?2,?3,?4,?5,'ssh',?6,?7,0,'draft',?8,?9,?10,?11)",
-                    params![draft_id, run_id, scope_id, scope["siteId"].as_str(),
-                            addr_str, facts.to_string(), facts_hash,
-                            expiry_days(DRAFT_TTL_DAYS), ctx.username, now_str(), mode])?;
-                emit(e, ctx, "discovery.draft.created", &draft_id,
-                     json!({"state":"draft","address":addr_str,"simulated":false,
-                            "transportMode":mode}));
-                Ok(())
-            });
-            match inserted {
-                Ok(()) => ("discovered", "ssh", false, outcome.auth_attempts,
-                    format!("{} (mode {mode})", outcome.message), Some(draft_id)),
-                Err(err) => ("unknown", "ssh", false, outcome.auth_attempts,
-                    format!("facts collected but draft persist failed ({}); outcome unknown",
-                            err.message), None),
-            }
-        }
-        None => (outcome.state, "ssh", false, outcome.auth_attempts, outcome.message, None),
-    }
+    let outcome = crate::snmp::snmp_collect(
+        SocketAddr::new(ip, 161), snmp["username"].as_str().unwrap_or_default(),
+        auth, privp, &secrets);
+    persist_draft(e, ctx, scope, run_id, addr_str, mode, "snmpv3",
+        outcome.state, outcome.auth_attempts, outcome.message, outcome.facts)
 }
 
 fn run_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
@@ -609,6 +648,13 @@ fn run_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     }
     let addresses: Vec<String> = scope["addresses"].as_array().cloned().unwrap_or_default()
         .iter().filter_map(|v| v.as_str().map(|x| x.to_string())).collect();
+    // Canary cohort bound (#86): real-mode discovery is a canary
+    // first — at most 8 targets per signed scope; shadow (read-
+    // only, non-promotable) may cover the full signed scope.
+    if scope["scope"]["transportMode"].as_str() == Some("real") && addresses.len() > 8 {
+        return Err(ApiError::validation(
+            "real-mode discovery canary cohort is at most 8 targets per scope; split the scope or run shadow first"));
+    }
     let collectors = scope["collectors"].as_array().cloned().unwrap_or_default();
     let collector_kinds: Vec<String> = collectors.iter()
         .filter_map(|c| c["kind"].as_str().map(|x| x.to_string())).collect();

@@ -2803,6 +2803,7 @@ struct ResolvedTarget {
     port: i64,
     kind: String,
     transport: String,
+    tls_verify: bool,
     platform: String,
     host_key_algorithm: String,
     host_key_fingerprint: String,
@@ -2899,7 +2900,7 @@ fn resolve_target(
         Some(want) => engine
             .conn
             .query_row(
-                "SELECT id, address, port, kind, transport FROM device_endpoints WHERE id = ?1 AND ci_id = ?2 AND state = 'active'",
+                "SELECT id, address, port, kind, transport, tls_verify FROM device_endpoints WHERE id = ?1 AND ci_id = ?2 AND state = 'active'",
                 params![want, ci_id],
                 |r| {
                     Ok((
@@ -2908,6 +2909,7 @@ fn resolve_target(
                         r.get::<_, i64>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)? != 0,
                     ))
                 },
             )
@@ -2921,7 +2923,7 @@ fn resolve_target(
         None => engine
             .conn
             .query_row(
-                "SELECT id, address, port, kind, transport FROM device_endpoints WHERE ci_id = ?1 AND state = 'active' ORDER BY is_primary DESC, created_at ASC LIMIT 1",
+                "SELECT id, address, port, kind, transport, tls_verify FROM device_endpoints WHERE ci_id = ?1 AND state = 'active' ORDER BY is_primary DESC, created_at ASC LIMIT 1",
                 params![ci_id],
                 |r| {
                     Ok((
@@ -2930,6 +2932,7 @@ fn resolve_target(
                         r.get::<_, i64>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)? != 0,
                     ))
                 },
             )
@@ -2941,7 +2944,7 @@ fn resolve_target(
                 ))
             })?,
     };
-    let (endpoint_id, address, port, kind, transport_raw) = endpoint;
+    let (endpoint_id, address, port, kind, transport_raw, tls_verify) = endpoint;
     let transport = normalize_relay_transport(&transport_raw).ok_or_else(|| {
         ApiError::validation(format!(
             "UNKNOWN_TRANSPORT: endpoint '{endpoint_id}' transport '{transport_raw}' is not ssh|tcp-cli|eapi; refusing to dispatch (no ssh fallback)"
@@ -3083,6 +3086,7 @@ fn resolve_target(
         port,
         kind,
         transport,
+        tls_verify,
         platform,
         host_key_algorithm,
         host_key_fingerprint,
@@ -3176,7 +3180,7 @@ fn build_job_message(
         // them is rejected with missing-field, so the engine sends
         // all of them. `limits` mirrors the envelope timeouts.
         "credential": {"username": target.username, "kind": target.credential_kind, "password": credential_value},
-        "endpoint": {"address": target.address, "port": target.port, "kind": target.kind, "transport": target.transport, "platform": target.platform},
+        "endpoint": {"address": target.address, "port": target.port, "kind": target.kind, "transport": target.transport, "tlsVerify": target.tls_verify, "platform": target.platform},
         "expectedHostKey": {"algorithm": target.host_key_algorithm, "fingerprint": target.host_key_fingerprint},
         "allowedTargets": allowed_targets,
         "limits": {"connectTimeoutS": CONNECT_TIMEOUT_SECS, "perCommandReadTimeoutS": PER_COMMAND_READ_SECS, "maxTargets": MAX_TARGETS_PER_JOB},
@@ -6842,7 +6846,7 @@ fn endpoint_public_json(engine: &Engine, endpoint_id: &str) -> Result<Value, Api
     let row = engine
         .conn
         .query_row(
-            "SELECT id, ci_id, kind, address, port, transport, is_primary, state, created_at FROM device_endpoints WHERE id = ?1",
+            "SELECT id, ci_id, kind, address, port, transport, is_primary, state, created_at, tls_verify FROM device_endpoints WHERE id = ?1",
             params![endpoint_id],
             |r| {
                 Ok((
@@ -6855,13 +6859,14 @@ fn endpoint_public_json(engine: &Engine, endpoint_id: &str) -> Result<Value, Api
                     r.get::<_, i64>(6)?,
                     r.get::<_, String>(7)?,
                     r.get::<_, String>(8)?,
+                    r.get::<_, i64>(9)? != 0,
                 ))
             },
         )
         .optional()
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::validation(format!("Endpoint not found: {endpoint_id}")))?;
-    let (id, ci_id, kind, address, port, transport, is_primary, state, created_at) = row;
+    let (id, ci_id, kind, address, port, transport, is_primary, state, created_at, tls_verify) = row;
     let platform: Option<String> = engine
         .conn
         .query_row(
@@ -6888,6 +6893,7 @@ fn endpoint_public_json(engine: &Engine, endpoint_id: &str) -> Result<Value, Api
         "address": address,
         "port": port,
         "transport": transport,
+        "tlsVerify": tls_verify,
         "isPrimary": is_primary == 1,
         "platform": platform,
         "groupId": group_id,
@@ -6920,6 +6926,11 @@ pub fn rpc_endpoint_create(engine: &Engine, params: &Value) -> Result<Value, Api
         })?,
         None => "ssh".to_string(),
     };
+    let tls_verify = params.get("tlsVerify").and_then(|v| v.as_bool()).unwrap_or(true);
+    if !tls_verify && transport != "eapi" {
+        return Err(ApiError::validation(
+            "tlsVerify:false is an eapi-only lab opt-out; refused for other transports"));
+    }
     let is_primary = params
         .get("isPrimary")
         .and_then(|v| v.as_bool())
@@ -6944,8 +6955,8 @@ pub fn rpc_endpoint_create(engine: &Engine, params: &Value) -> Result<Value, Api
         engine
             .conn
             .execute(
-                "INSERT INTO device_endpoints(id, ci_id, kind, address, port, transport, is_primary, state, created_by, created_at, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?8, ?9)",
-                params![id_o, ci_o, kind_o, addr_o, port, transport, if is_primary { 1 } else { 0 }, ctx_o.username, now],
+                "INSERT INTO device_endpoints(id, ci_id, kind, address, port, transport, tls_verify, is_primary, state, created_by, created_at, updated_by, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?10, ?9, ?10)",
+                params![id_o, ci_o, kind_o, addr_o, port, transport, tls_verify as i64, if is_primary { 1 } else { 0 }, ctx_o.username, now],
             )
             .map_err(ApiError::from)?;
         emit_relay_event(

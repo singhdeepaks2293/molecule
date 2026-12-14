@@ -26,6 +26,7 @@ import os
 import socket
 import ssl
 import time
+import urllib.error
 import urllib.request
 from typing import Any, Optional
 
@@ -433,13 +434,26 @@ class EapiDriver(Driver):
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
         started = time.monotonic()
-        with urllib.request.urlopen(req, timeout=read_timeout, context=ctx) as resp:
-            payload = json.loads(resp.read(1024 * 1024).decode())
+        try:
+            with urllib.request.urlopen(req, timeout=read_timeout, context=ctx) as resp:
+                raw = resp.read(1024 * 1024 + 1)
+        except urllib.error.HTTPError as exc:
+            # 401/403 = credential refused; other HTTP = transport.
+            if exc.code in (401, 403):
+                raise CommandRejected("eapi-auth-refused") from exc
+            raise
+        if len(raw) > 1024 * 1024:
+            raise DriverUnavailable("eapi response exceeded 1 MiB cap")
+        payload = json.loads(raw.decode())
         if self._connect_ms is None:
             self._connect_ms = int((time.monotonic() - started) * 1000)
         if "error" in payload:
             raise CommandRejected("eapi-error")
-        return [str(r.get("output", "")) for r in payload.get("result", [])]
+        result = payload.get("result", [])
+        if len(result) != len(cmds):
+            raise DriverUnavailable(
+                "eapi result count %d != command count %d" % (len(result), len(cmds)))
+        return [str(r.get("output", "")) for r in result]
 
     def run_command(self, command: str, read_timeout: float) -> str:
         return check_output_rejection(self._run_cmds([command], read_timeout)[0])

@@ -111,12 +111,12 @@ pub fn capability(key: &str) -> Option<(bool, &'static str)> {
     match key {
         "sshDiscovery" => Some((true,
             "real SSH client (russh): pinned host key, vault-ref password auth, fixed 'show version' only")),
-        "snmpv3Discovery" => Some((false,
-            "unavailable: no audited SNMPv3 authPriv client in tree; hand-rolled USM crypto refused")),
+        "snmpv3Discovery" => Some((true,
+            "real SNMPv3 authPriv client (USM RFC3414/7860 SHA-256/512, AES-128/256-CFB RFC3826): fixed sysDescr/sysObjectID/sysUpTime/sysName OIDs only, vault-ref passphrases, response HMAC verified")),
         "relayConfigApply" => Some((true,
             "Relay config.apply typed ops only (hostname/interface-description/ntp), shadow before canary, flag default off")),
-        "netboxWriteback" => Some((false,
-            "unavailable in phase 1: no NetBox mutation; T7 lab-simulated path unchanged")),
+        "netboxWriteback" => Some((true,
+            "NetBox conditional writeback: ETag proof-or-cut (304 conditional GET + stale If-Match PATCH must 412) before any approved single-object custom_fields PATCH; flag default off")),
         _ => None,
     }
 }
@@ -186,7 +186,7 @@ fn status(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         json!({"key": k, "enabled": st.enabled(k), "available": available, "note": note})
     }).collect();
     Ok(json!({
-        "phase": 2,
+        "phase": 3,
         "modes": MODES,
         "modeSemantics": {
             "simulated": "lab targets only, records say simulated:true (T8 behaviour)",
@@ -198,7 +198,7 @@ fn status(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         "transports": transports,
         "sshFixedCommands": SSH_FIXED_COMMANDS,
         "sshOutputCapBytes": SSH_OUTPUT_CAP,
-        "mutation": "relay config.apply typed ops only when relayConfigApply enabled (default off), shadow first, real canary single-device; no NetBox write",
+        "mutation": "relay config.apply typed ops only when relayConfigApply enabled (default off), shadow first, real canary single-device; NetBox writeback only when netboxWriteback enabled (default off) + ETag proof + approved changeset",
     }))
 }
 

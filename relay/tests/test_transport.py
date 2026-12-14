@@ -106,3 +106,54 @@ def test_all_jobs_use_tcp_cli(capability, extra):
         assert r.get("failureCode") != "NETMIKO_SSH_FAILED"
     finally:
         srv.close()
+
+
+def test_eapi_jsonrpc_shadow_and_tls_default(monkeypatch):
+    """eAPI: Basic auth from vault credential, TLS verify on by
+    default, result-count enforced, error -> CommandRejected."""
+    import json as _json
+    import ssl as _ssl
+    import urllib.request as _u
+    from molecule_relay.drivers import CommandRejected
+    seen = {}
+
+    class Resp:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self, n=-1):
+            return _json.dumps({"result": [{"output": "hostname switch1\n"}]}).encode()
+
+    def fake_urlopen(req, timeout=None, context=None):
+        seen["url"] = req.full_url
+        seen["auth"] = req.get_header("Authorization")
+        seen["body"] = _json.loads(req.data.decode())
+        seen["verify"] = context.verify_mode
+        seen["check_hostname"] = context.check_hostname
+        return Resp()
+
+    monkeypatch.setattr(_u, "urlopen", fake_urlopen)
+    d = EapiDriver({"address": "10.0.0.1", "port": 443, "platform": "eos",
+                    "transport": "eapi"}, CRED)
+    assert d.run_command("show running-config", 5) == "hostname switch1\n"
+    assert seen["url"] == "https://10.0.0.1:443/command-api"
+    assert seen["body"]["method"] == "runCmds"
+    assert seen["body"]["params"]["cmds"] == ["show running-config"]
+    assert seen["verify"] == _ssl.CERT_REQUIRED and seen["check_hostname"] is True
+    assert seen["auth"].startswith("Basic ")
+
+    # explicit lab opt-out only
+    d2 = EapiDriver({"address": "10.0.0.1", "port": 443, "platform": "eos",
+                     "transport": "eapi", "tlsVerify": False}, CRED)
+    d2.run_command("show version", 5)
+    assert seen["verify"] == _ssl.CERT_NONE
+
+    # JSON-RPC error and result-count mismatch refuse
+    class ErrResp(Resp):
+        def read(self, n=-1):
+            return _json.dumps({"error": {"code": -1}}).encode()
+    monkeypatch.setattr(_u, "urlopen", lambda *a, **k: ErrResp())
+    with pytest.raises(CommandRejected):
+        d.run_command("show version", 5)
+    monkeypatch.setattr(_u, "urlopen", lambda *a, **k: Resp())
+    with pytest.raises(DriverUnavailable):
+        d.run_config(["hostname x"], 5)  # 3 cmds, 1 result
