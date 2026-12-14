@@ -779,6 +779,12 @@ export function Shell({
         run: () => navigate(workspace.path),
       }),
     ),
+    ...(canAccess("config:read") ? [{
+      id: "config-transports", label: "Config — Transports flags", hint: "Config",
+      icon: "edit" as IconName,
+      keywords: "transports flags sshDiscovery snmpv3Discovery relayConfigApply netboxWriteback kill switch",
+      run: () => navigate("/app/config?tab=transports"),
+    }] : []),
     ...NAV_SECTIONS.flatMap((section) =>
       section.items
         .filter(

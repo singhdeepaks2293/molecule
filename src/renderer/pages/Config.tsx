@@ -31,6 +31,12 @@ const TABS = [
   { id: "queen", label: "Queen" },
   { id: "transports", label: "Transports" },
 ];
+const TRANSPORT_FLAGS = [
+  { key: "sshDiscovery", label: "SSH discovery" },
+  { key: "snmpv3Discovery", label: "SNMPv3 discovery" },
+  { key: "relayConfigApply", label: "Relay config apply" },
+  { key: "netboxWriteback", label: "NetBox writeback" },
+];
 const SCOPES = ["global", "country", "site", "role", "device"];
 const SELECTOR_FIELDS: { key: string; label: string; hint: string }[] = [
   { key: "siteIds", label: "Site IDs", hint: "Comma-separated SoT site ids" },
@@ -85,7 +91,15 @@ export function ConfigPage() {
   const canQueenWrite = hasPermission("queen:write");
   const canQueenAdmin = hasPermission("queen:admin");
   const canTransportAdmin = hasPermission("transport:admin");
-  const [tab, setTab] = useState("varSets");
+  const [tab, setTabState] = useState(() => {
+    const q = window.location.hash.split("?")[1] ?? "";
+    const t = new URLSearchParams(q).get("tab") ?? "";
+    return TABS.some((x) => x.id === t) ? t : "varSets";
+  });
+  const setTab = (id: string) => {
+    setTabState(id);
+    window.history.replaceState(null, "", `#/app/config?tab=${id}`);
+  };
   const [varSets, setVarSets] = useState<Row[]>([]);
   const [renders, setRenders] = useState<Row[]>([]);
   const [drifts, setDrifts] = useState<Row[]>([]);
@@ -1276,15 +1290,15 @@ export function ConfigPage() {
             <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", gap: 16, alignItems: "start" }}>
               <div>
                 <Card>
-                  <h2>Transports — real collection governance (#86 phase 1)</h2>
+                  <h2>Transports — real collection governance (#86)</h2>
                   <p><small>Mode (<strong>simulated / shadow / real</strong>) is
                     <strong> frozen into each signed discovery scope</strong>; changing
                     the global default never alters a signed scope or run. Shadow
                     collects read-only from real devices but its drafts can never
                     be promoted. Per-transport enable flags <strong>default off</strong>;
                     a disabled transport or the kill switch makes <strong>no
-                    connection</strong> and reports unknown. No NetBox/EOS mutation
-                    in phase 1.</small></p>
+                    connection</strong> and reports unknown. Relay apply and NetBox
+                    writeback are separate flags below, each default off.</small></p>
                   <p>Default mode: <strong>{transportStatus?.settings?.defaultMode ?? "unknown"}</strong> ·
                     Kill switch: <strong>{transportStatus ? String(transportStatus.settings.killSwitch) : "unknown"}</strong> ·
                     updated by {show(transportStatus?.settings?.updatedBy)}</p>
@@ -1309,14 +1323,17 @@ export function ConfigPage() {
                   <table className="data-table"><thead><tr>
                     <th>Transport</th><th>Enabled</th><th>Available</th><th>Note</th><th></th>
                   </tr></thead>
-                  <tbody>{(transportStatus?.transports ?? []).map((r: Row) => (
-                    <tr key={r.key}><td>{r.key}</td><td>{String(r.enabled)}</td>
+                  <tbody>{TRANSPORT_FLAGS.map((f) => {
+                    const r: Row = (transportStatus?.transports ?? []).find((x: Row) => x.key === f.key)
+                      ?? { key: f.key, enabled: "unknown", available: "unknown", note: "status unavailable — unknown, not disabled" };
+                    return (
+                    <tr key={r.key}><td>{f.label}<br /><small>{r.key}</small></td><td>{String(r.enabled)}</td>
                       <td>{String(r.available)}</td><td><small>{r.note}</small></td>
                       <td>{canTransportAdmin && r.available ? (
                         <Button loading={busy} onClick={() => void act("transportSettingsSet",
                           { confirm: true, enabled: { [r.key]: !r.enabled }, reason: "gui toggle" },
                           r.enabled ? `${r.key} disabled` : `${r.key} enabled`)}>
-                          {r.enabled ? "Disable" : "Enable"}</Button>) : null}</td></tr>))}
+                          {r.enabled ? "Disable" : "Enable"}</Button>) : null}</td></tr>); })}
                   </tbody></table>
                   <p><small>SSH fixed commands: {(transportStatus?.sshFixedCommands ?? []).join(", ") || "unknown"} ·
                     output cap {transportStatus?.sshOutputCapBytes ?? "unknown"} bytes ·
