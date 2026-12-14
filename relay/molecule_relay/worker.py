@@ -231,12 +231,23 @@ class Worker:
         result["details"] = notes
         return result
 
-    def _failed(self, job_id: str, started_at: str, kind: str, code: str, summary: str) -> dict[str, Any]:
+    def _failed(self, job_id: str, started_at: str, kind: str, code: str, summary: str,
+                ci_id: Optional[str] = None) -> dict[str, Any]:
         result = self._new_result(job_id, started_at)
         result["status"] = "failed"
         result["failureKind"] = kind
         result["failureCode"] = code
         result["summary"] = summary
+        if ci_id:
+            # Attribute to the target: a failed result with no
+            # capabilityResults entry is reported by the engine as
+            # MISSING_TARGET_RESULT, losing the real cause (e.g. a
+            # malformed config.apply op refused pre-contact).
+            result["capabilityResults"] = [{
+                "ciId": ci_id, "status": "failed", "failureKind": kind,
+                "failureCode": code, "summary": summary,
+                "evidenceRefs": [], "facts": None,
+            }]
         return result
 
     def _scan_result(self, result: dict[str, Any], secrets: Optional[list[str]] = None) -> dict[str, Any]:
@@ -277,7 +288,11 @@ class Worker:
         # 0. Job-message fields (missing field -> protocol-response).
         ok, reason, details = validate_job_message(msg)
         if not ok:
-            result = self._failed(job_id, started_at, "protocol-response", "WORKER_ERROR", "job rejected: %s" % reason)
+            target = envelope.get("target") if isinstance(envelope, dict) else None
+            ci_hint = target.get("ciId") if isinstance(target, dict) else None
+            result = self._failed(job_id, started_at, "protocol-response", "WORKER_ERROR",
+                                  "job rejected: %s" % reason,
+                                  ci_id=ci_hint if isinstance(ci_hint, str) and ci_hint else None)
             result["details"] = details
             return self._finish_result(result)
         endpoint = msg["endpoint"]
@@ -402,6 +417,9 @@ class Worker:
                 result["failureKind"] = "protocol-response"
                 result["failureCode"] = "WORKER_ERROR"
                 result["summary"] = "job wall-clock limit (%ds) exceeded" % self.wall_clock_seconds
+                result["capabilityResults"] = [{"ciId": ci_id, "status": "failed",
+                    "failureKind": result["failureKind"], "failureCode": result["failureCode"],
+                    "summary": result["summary"], "evidenceRefs": [], "facts": None}]
                 return self._complete_result(result, evidence, started_at)
             self._emit_progress(job_id, "running", capability)
             ctx = CapabilityContext(
@@ -443,6 +461,9 @@ class Worker:
             result["failureKind"] = kind
             result["failureCode"] = code
             result["summary"] = "worker error: %s" % detail
+            result["capabilityResults"] = [{"ciId": ci_id, "status": "failed",
+                "failureKind": kind, "failureCode": code,
+                "summary": result["summary"], "evidenceRefs": [], "facts": None}]
             return self._complete_result(result, evidence, started_at)
         finally:
             try:

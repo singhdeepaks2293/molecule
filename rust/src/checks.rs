@@ -8404,6 +8404,16 @@ mod tests {
     }
 
     #[test]
+    fn seeded_eos_pack_exists_and_validates() {
+        let engine = fresh_engine();
+        let pack = load_pack(&engine, "pack_eos-device-health").expect("load").expect("eos pack seeded v52");
+        assert_eq!(pack.platform, "eos");
+        let version = load_pack_version(&engine, &pack.id, 1).expect("load").expect("v1");
+        assert_eq!(version.status, "published");
+        assert!(validate_pack_version(&engine, "eos", &version.parameters, &version.pre, &version.post).is_ok());
+    }
+
+    #[test]
     fn seeded_fortios_pack_validates() {
         // The gates are exercised, not bypassed: validate_pack_version
         // passes on the seeded pack (templates resolve for fortios,

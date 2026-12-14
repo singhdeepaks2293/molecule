@@ -4301,9 +4301,22 @@ pub(crate) fn submit_job_inner(
             .ok_or_else(|| ApiError::validation("apply.ops must be 1..20 typed ops"))?;
         for op in ops {
             let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or_default();
-            if !matches!(kind, "set_hostname" | "set_interface_description" | "set_ntp_server") {
+            // Mirror worker apply_ops grammar exactly (field names
+            // included: set_hostname takes `name`, not `hostname`).
+            // A mismatch previously passed here, was refused by the
+            // worker pre-contact, and surfaced as
+            // MISSING_TARGET_RESULT instead of a named validation error.
+            let fields: Vec<&str> = op.as_object().map(|o| o.keys().map(|k| k.as_str()).collect()).unwrap_or_default();
+            let want: &[&str] = match kind {
+                "set_hostname" => &["op", "name"],
+                "set_interface_description" => &["op", "interface", "description"],
+                "set_ntp_server" => &["op", "address"],
+                _ => return Err(ApiError::validation(format!(
+                    "unknown typed op '{kind}'; arbitrary CLI is refused"))),
+            };
+            if fields.len() != want.len() || !want.iter().all(|w| fields.contains(w)) {
                 return Err(ApiError::validation(format!(
-                    "unknown typed op '{kind}'; arbitrary CLI is refused")));
+                    "typed op '{kind}' needs exactly fields {want:?} (got {fields:?})")));
             }
         }
         if req.plan_ref.as_deref().unwrap_or_default().is_empty() {

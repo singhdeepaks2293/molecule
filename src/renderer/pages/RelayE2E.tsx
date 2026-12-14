@@ -28,7 +28,7 @@ export function templatePayload(id: string, f: { planRef: string; hostname: stri
   if (f.platformHint) base.platformHint = f.platformHint;
   if (id === "apply-shadow" || id === "apply-canary") {
     base.apply = { mode: id === "apply-shadow" ? "shadow" : "real", canary: id === "apply-canary",
-      ops: [{ op: "set_hostname", hostname: f.hostname || "demo-eos1" }] };
+      ops: [{ op: "set_hostname", name: f.hostname || "demo-eos1" }] };
   }
   return base;
 }
@@ -144,6 +144,14 @@ export function RelayE2E({ onChanged }: { onChanged: () => void }) {
             if (!g.ok) return g;
             if (template === "checks" && pack) {
               return getApi().runPrecheck({ packId: pack.id, packVersion: pack.currentVersion, targetCiId: ciId });
+            }
+            if (template === "automation") {
+              // verify.run needs engine-resolved checks/templates:
+              // raw relay.job.submit carries neither and the worker
+              // refuses it (missing checks) as MISSING_TARGET_RESULT.
+              // Route via checks.verify.run device-health like checks.
+              if (!pack) return { ok: false, error: { message: "No check pack selected for verify.run (seeded EOS pack: eos-device-health)" } };
+              return getApi().runVerify({ packId: pack.id, packVersion: pack.currentVersion, targetCiId: ciId, targetCiIds: [ciId], mode: "device-health", phase: "post" });
             }
             return getApi().submitRelayJob({ capability: t.capability, targetCiId: ciId,
               idempotencyKey: newIdempotencyKey(), ...templatePayload(template, { planRef: effectivePlanRef, hostname, platformHint: platform }) } as never);

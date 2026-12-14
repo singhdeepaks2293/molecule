@@ -83,3 +83,23 @@ def test_tcp_cli_driver_collect_and_apply():
     d.close(); srv.close()
     assert r["status"] == "completed", r
     assert "hostname demo-eos1" in state["cfg"]
+
+def test_malformed_apply_result_carries_target_not_missing():
+    """GUI once sent set_hostname{hostname} (worker wants {name}):
+    refused pre-contact, and the failed result must carry the target
+    so the engine does not report MISSING_TARGET_RESULT."""
+    from helpers import FakeDriverFactory, make_envelope, make_job, make_worker
+    factory = FakeDriverFactory({"show running-config": "hostname old\n"})
+    worker, _stdin, _stdout, _stderr = make_worker(factory)
+    job = make_job(
+        envelope=make_envelope(capability="config.apply", planRef="e2e-1",
+                               target={"ciId": "CI-100", "managementEndpointRef": "ep_1"}),
+        apply={"mode": "shadow", "canary": False,
+               "ops": [{"op": "set_hostname", "hostname": "demo-eos1"}]},
+    )
+    result = worker.handle_job(job)
+    assert result["status"] == "failed"
+    assert result["capabilityResults"], result
+    assert result["capabilityResults"][0]["ciId"] == "CI-100"
+    assert result["capabilityResults"][0]["failureCode"] == "WORKER_ERROR"
+    assert factory.built == []  # refused before device contact
