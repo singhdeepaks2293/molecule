@@ -105,21 +105,21 @@ fn transport_phase1_e2e() {
     let avail = |k: &str| st["transports"].as_array().unwrap().iter()
         .find(|t| t["key"] == k).unwrap()["available"].clone();
     assert_eq!(avail("sshDiscovery"), true);
-    assert_eq!(avail("snmpv3Discovery"), false);
-    assert_eq!(avail("relayConfigApply"), false);
-    assert_eq!(avail("netboxWriteback"), false);
+    assert_eq!(avail("snmpv3Discovery"), true);
+    assert_eq!(avail("relayConfigApply"), true);
+    assert_eq!(avail("netboxWriteback"), true);
 
     // Settings are admin + confirm; unavailable transports refuse enable.
     e.err("transport.settings.set", json!({"sessionId":operator,"confirm":true,
         "enabled":{"sshDiscovery":true}}));
     e.err("transport.settings.set", json!({"sessionId":admin,
         "enabled":{"sshDiscovery":true}}));
-    e.err("transport.settings.set", json!({"sessionId":admin,"confirm":true,
-        "enabled":{"snmpv3Discovery":true}}));
-    e.err("transport.settings.set", json!({"sessionId":admin,"confirm":true,
-        "enabled":{"relayConfigApply":true}}));
-    e.err("transport.settings.set", json!({"sessionId":admin,"confirm":true,
-        "enabled":{"netboxWriteback":true}}));
+    e.ok("transport.settings.set", json!({"sessionId":admin,"confirm":true,
+        "enabled":{"snmpv3Discovery":true,"relayConfigApply":true,
+                   "netboxWriteback":true}}));
+    e.ok("transport.settings.set", json!({"sessionId":admin,"confirm":true,
+        "enabled":{"snmpv3Discovery":false,"relayConfigApply":false,
+                   "netboxWriteback":false}}));
     e.err("transport.settings.set", json!({"sessionId":admin,"confirm":true,
         "defaultMode":"yolo"}));
 
@@ -158,16 +158,19 @@ fn transport_phase1_e2e() {
     assert!(run["targets"][0]["message"].as_str().unwrap().contains("kill switch"), "{run}");
     assert_eq!(run["discovered"], 0);
 
-    // Kill switch released, flag on, but no vault binding for
-    // discovery:<scopeId>: credential unavailable, unknown.
+    // Kill switch released, flag on: scope_create auto-bound the
+    // vault ref to discovery:<scopeId>, so credential resolves
+    // and a real connection is attempted (unreachable target =
+    // unknown, never vault-credential/no-packets).
     e.ok("transport.settings.set", json!({"sessionId":admin,"confirm":true,
         "killSwitch":false}));
     let run = e.ok("discovery.run.create", json!({"sessionId":operator,"scopeId":scope["id"]}));
     assert_eq!(run["unknown"], 1, "{run}");
-    assert!(run["targets"][0]["message"].as_str().unwrap().contains("vault credential"),
+    assert!(!run["targets"][0]["message"].as_str().unwrap().contains("vault credential"),
         "{run}");
 
-    // SNMPv3-only real scope: honest unavailable, never facts.
+    // SNMPv3-only real scope, flag on: real authPriv attempt to
+    // unreachable target = unknown/timeout, never facts.
     let snmp_scope = e.ok("discovery.scope.create", json!({"sessionId":operator,
         "name":"snmp real","siteId":site_id,"targets":["10.0.0.5"],
         "transportMode":"real",
@@ -177,10 +180,13 @@ fn transport_phase1_e2e() {
     assert_eq!(snmp_scope["transportMode"], "real");
     e.ok("discovery.scope.sign", json!({"sessionId":admin,"id":snmp_scope["id"],
         "scopeHash":snmp_scope["scopeHash"],"confirm":true}));
+    e.ok("transport.settings.set", json!({"sessionId":admin,"confirm":true,
+        "enabled":{"snmpv3Discovery":true}}));
     let run = e.ok("discovery.run.create", json!({"sessionId":operator,"scopeId":snmp_scope["id"]}));
     assert_eq!(run["transportMode"], "real");
     assert_eq!(run["unknown"], 1, "{run}");
-    assert!(run["targets"][0]["message"].as_str().unwrap().contains("unavailable"), "{run}");
+    assert!(!run["targets"][0]["message"].as_str().unwrap().contains("vault credential"), "{run}");
+    assert!(!run["targets"][0]["message"].as_str().unwrap().contains("disabled"), "{run}");
 
     // Bad mode refused at scope create.
     e.err("discovery.scope.create", json!({"sessionId":operator,"name":"x",

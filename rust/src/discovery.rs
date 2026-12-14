@@ -253,6 +253,26 @@ fn scope_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
         }).map_err(|_| ApiError::validation(format!("discovery scope not found: {id}")))
 }
 
+/// Bind each credentialRef to consumer discovery:<scopeId> so
+/// vault resolve (binding enforcement on) can release it at run
+/// time. Without this, scope_secrets resolves nothing and a
+/// flag-enabled shadow/real run sends NO packets, reporting
+/// unknown/vault-credential — the flag gate was never the
+/// blocker. Idempotent; mirrors adapters::bind_vault.
+fn bind_scope_secrets(e: &Engine, actor: &str, scope_id: &str, refs: &[String])
+    -> Result<(), ApiError> {
+    crate::vault::check_migration_fence(&e.conn)?;
+    for secret_id in refs {
+        let bound: i64 = e.conn.query_row(
+            "SELECT COUNT(*) FROM secret_bindings WHERE secret_id=?1 AND consumer_type='discovery' AND consumer_id=?2",
+            params![secret_id, scope_id], |r| r.get(0))?;
+        if bound == 0 {
+            crate::vault::bind(e, actor, secret_id, "discovery", scope_id)?;
+        }
+    }
+    Ok(())
+}
+
 fn scope_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let ctx = require(e, p, "discovery.scope.create", PERM_WRITE)?;
     reject_unknown(p, &["name", "siteId", "targets", "collectors", "credentialRefs", "transportMode"])?;
@@ -308,6 +328,9 @@ fn scope_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         "factsOnly": true, "transportMode": transport_mode});
     let scope_hash = crate::sot::canonical_hash(&scope);
     let id = uuid::Uuid::new_v4().to_string();
+    // Bind vault refs first (adapter pattern): if binding is
+    // refused, no scope row is left behind.
+    bind_scope_secrets(e, &ctx.username, &id, &refs)?;
     crate::itsm::in_tx(e, |e| {
         e.conn.execute(
             "INSERT INTO discovery_scopes(id,name,site_id,targets_json,addresses_json,collectors_json,credential_refs_json,scope_json,scope_hash,status,created_by,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'draft',?10,?11)",
@@ -364,6 +387,11 @@ fn scope_sign(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let signature = crate::crypto::sha256_hex(
         &format!("discovery-scope-v1:{hash}:{}:{signed_at}", ctx.username));
     let id = scope["id"].as_str().unwrap_or_default().to_string();
+    // Scopes created before auto-binding: signer (SoD approver
+    // of the exact frozen refs) binds them at sign time.
+    let refs: Vec<String> = scope["credentialRefs"].as_array().cloned().unwrap_or_default()
+        .iter().filter_map(|v| v.as_str().map(|x| x.to_string())).collect();
+    bind_scope_secrets(e, &ctx.username, &id, &refs)?;
     crate::itsm::in_tx(e, |e| {
         e.conn.execute(
             "UPDATE discovery_scopes SET status='signed',signed_by=?2,signed_at=?3,signature=?4 WHERE id=?1 AND status='draft'",
