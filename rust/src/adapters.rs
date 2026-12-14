@@ -451,9 +451,16 @@ pub fn netbox_transport(e: &Engine, adapter_id: &str) -> Result<Value, ApiError>
     if cfg.ty != "netbox" {
         return Err(ApiError::validation("writeback v1 is NetBox only"));
     }
-    let real = cfg.enabled && cfg.auth_scheme != "none" && cfg.vault_ref.is_some();
+    let vault_ok = cfg.vault_ref.as_deref().map(|v| !v.trim().is_empty()).unwrap_or(false);
+    let real = cfg.enabled && cfg.auth_scheme != "none" && vault_ok;
+    let reason = if real { "enabled NetBox adapter with vault credential" }
+        else if !cfg.enabled { "adapter disabled" }
+        else if cfg.auth_scheme == "none" { "authScheme none: no credential for writeback" }
+        else { "no vaultRef credential configured" };
     Ok(json!({"adapterId": cfg.id, "slug": cfg.slug, "enabled": cfg.enabled,
-              "real": real, "transport": if real { "netbox-adapter" } else { "lab-simulated" }}))
+              "authScheme": cfg.auth_scheme, "vaultRefConfigured": vault_ok,
+              "real": real, "reason": reason,
+              "transport": if real { "netbox-adapter" } else { "lab-simulated" }}))
 }
 /// GET one NetBox object; returns {status, body, etag}.
 pub fn netbox_get_object(e: &Engine, adapter_id: &str, path: &str,

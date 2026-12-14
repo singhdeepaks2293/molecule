@@ -140,6 +140,7 @@ export function ConfigPage() {
   const [wbBindings, setWbBindings] = useState<Row[]>([]);
   const [wbProposals, setWbProposals] = useState<Row[]>([]);
   const [wbOutbox, setWbOutbox] = useState<Row[]>([]);
+  const [wbProbe, setWbProbe] = useState<Row | null>(null);
   const [wbForm, setWbForm] = useState({
     adapterId: "", fieldName: "molecule_owner", valueType: "string",
     deviceId: "", externalPk: "", bindingId: "", changes: "{}",
@@ -152,7 +153,7 @@ export function ConfigPage() {
   const [discDrafts, setDiscDrafts] = useState<Row[]>([]);
   const [discForm, setDiscForm] = useState({
     name: "", siteId: "", targets: "", credentialRefs: "",
-    collectors: '[{\"kind\":\"ssh\",\"port\":22,\"username\":\"\",\"hostKeyPins\":{}}]',
+    collectors: '[{\"kind\":\"ssh\",\"port\":22,\"username\":\"\",\"hostKeyPins\":{}},{\"kind\":\"snmpv3\",\"port\":161,\"securityLevel\":\"authPriv\",\"authProtocol\":\"sha256\",\"privProtocol\":\"aes128\",\"username\":\"\"}]',
     transportMode: "", labAddress: "", labFacts: "{}", labFault: "",
   });
   // Queen (T9, notification-only typed events)
@@ -857,6 +858,14 @@ export function ConfigPage() {
                   <p>ETag CAS required:{" "}
                     <Badge tone="warning">{wbStatus ? String(wbStatus.etagCasRequired) : "unknown"}</Badge>{" "}
                     approval window: {wbStatus ? `${wbStatus.approvalWindowMinutes}m` : "unknown"}</p>
+                  {(wbStatus?.adapters ?? []).map((a: any) => (
+                    <p key={a.adapterId}><small>NetBox adapter <code>{a.slug}</code>:{" "}
+                      {a.real ? "real (netbox-adapter)" : `lab-simulated — ${a.reason}`}
+                      {" "}(enabled={String(a.enabled)}, auth={a.authScheme},
+                      vaultRef={String(a.vaultRefConfigured)})</small></p>))}
+                  {wbProbe ? <p><small>Probe: transport={wbProbe.object?.transport}{" "}
+                    status={wbProbe.object?.status} etagState={wbProbe.object?.etagState}{" "}
+                    writeAllowed={String(wbProbe.writeAllowed)} — {wbProbe.note}</small></p> : null}
                 </Card>
                 <Card>
                   <h2>Registered fields ({wbFields.length})</h2>
@@ -884,8 +893,8 @@ export function ConfigPage() {
                           <td>{r.externalType} pk={r.externalPk}</td>
                           <td><Badge tone={tone(r.state)}>{r.state}</Badge></td>
                           <td>{r.confirmedBy}</td>
-                          <td><Button loading={busy} onClick={() => void act("writebackProbe",
-                            { bindingId: r.id }, "Probe complete (see toast/engine)")}>Probe ETag</Button></td>
+                          <td><Button loading={busy} onClick={async () => { const res: any = await act("writebackProbe",
+                            { bindingId: r.id }, "Probe complete"); if (res?.data) setWbProbe(res.data); }}>Probe ETag</Button></td>
                         </tr>))}</tbody></table>}
                 </Card>
                 <Card>

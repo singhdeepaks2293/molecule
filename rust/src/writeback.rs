@@ -838,12 +838,20 @@ pub fn execute(e: &Engine, ctx: &SessionCtx, cs: &Value, target: &Value,
 fn status(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     require(e, p, "writeback.status", PERM_READ)?;
     reject_unknown(p, &[])?;
+    let mut adapters = Vec::new();
+    if let Ok(mut st) = e.conn.prepare("SELECT id FROM adapters WHERE type='netbox' ORDER BY slug") {
+        if let Ok(ids) = st.query_map([], |r| r.get::<_, String>(0)) {
+            for id in ids.flatten() {
+                if let Ok(t) = crate::adapters::netbox_transport(e, &id) { adapters.push(t); }
+            }
+        }
+    }
     Ok(json!({
         "driver": DRIVER, "updateOnly": true, "singleObject": true,
         "objectTypes": OBJECT_TYPES.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
         "fieldAllowlist": "registered molecule_* custom fields only",
         "approvalWindowMinutes": 60, "maxFailPercent": 0,
-        "etagCasRequired": true,
+        "etagCasRequired": true, "adapters": adapters,
         "etagNote": "proof-or-cut: conditional GET 304 + stale If-Match PATCH 412; unproven blocks (changelog is not CAS); real execute also requires netboxWriteback flag (default off) + kill switch released",
         "transports": [
             {"name":"netbox-adapter","simulated":false,
