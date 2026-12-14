@@ -12,8 +12,8 @@
 //! `shadow`/`real` = real SSH collection behind the transport
 //! enable flag + kill switch (pinned host key, vault-ref auth,
 //! fixed commands — see transport.rs), shadow drafts never
-//! promote. SNMPv3 real collection is unavailable in phase 1
-//! and reports unknown, never fake facts.
+//! promote. SNMPv3 authPriv real collection (snmp.rs) runs
+//! behind snmpv3Discovery flag + kill switch; gated = unknown.
 
 use crate::engine::{now_str, Engine, SessionCtx};
 use crate::error::ApiError;
@@ -498,7 +498,7 @@ fn probe_banner(ip: IpAddr) -> String {
                     let banner = String::from_utf8_lossy(&buf[..n]);
                     let banner: String = banner.chars()
                         .filter(|c| !c.is_control()).take(80).collect();
-                    format!("tcp/22 reachable, banner '{banner}'; no SSH client in engine — facts unknown, collector unavailable")
+                    format!("tcp/22 reachable, banner '{banner}'; simulated mode does not collect — use shadow/real scope, facts unknown")
                 }
                 _ => "tcp/22 reachable, no banner; facts unknown".into(),
             }
@@ -747,7 +747,7 @@ fn run_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
                         let msg = if collector_kinds.iter().any(|k| k == "ssh") {
                             probe_banner(ip)
                         } else {
-                            "no SNMPv3 client in engine; facts unknown, collector unavailable".into()
+                            "simulated mode: SNMPv3 not collected; use shadow/real scope for authPriv collection, facts unknown".into()
                         };
                         ("unknown", "real-probe", false, 0, msg, None)
                     }

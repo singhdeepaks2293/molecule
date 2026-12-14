@@ -65,7 +65,15 @@ pub fn is_valid_secret_ref_name(name: &str) -> bool {
 ///    ("wf-inst-<uuid>"), UUIDs and hex hashes are all-lowercase,
 ///    so they pass; mixed-case bearer-style tokens do not.)
 pub fn value_looks_secret(s: &str) -> bool {
-    if is_public_fingerprint(s) { return false; }
+    if is_public_fingerprint(s.trim()) { return false; }
+    // Fingerprint embedded in prose (audit reason): strip public
+    // fingerprint tokens, scan the remainder.
+    if s.contains("SHA256:") {
+        let stripped: String = s.split_whitespace()
+            .filter(|w| !is_public_fingerprint(w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != ':' && c != '+' && c != '/' && c != '=')))
+            .collect::<Vec<_>>().join(" ");
+        if stripped.len() != s.len() { return value_looks_secret(&stripped); }
+    }
     if s.contains("-----BEGIN ") && s.contains("PRIVATE KEY-----") {
         return true;
     }
@@ -88,7 +96,7 @@ pub fn value_looks_secret(s: &str) -> bool {
 fn is_public_fingerprint(s: &str) -> bool {
     if let Some(rest) = s.strip_prefix("SHA256:") {
         let rest = rest.strip_suffix('=').unwrap_or(rest);
-        return rest.len() == 43 && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/');
+        return (42..=44).contains(&rest.len()) && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/');
     }
     // colon-separated hex (MD5/SHA1/SHA256 fingerprint)
     s.len() >= 47 && s.contains(':') && s.split(':').all(|x| x.len() == 2 && x.chars().all(|c| c.is_ascii_hexdigit()))
@@ -470,6 +478,11 @@ mod tests {
         assert!(!value_looks_secret(fp));
         assert!(scan_json(&json!({"fingerprint": fp}), "payload").is_ok());
         assert!(!value_looks_secret("aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99"));
+        // Live device fingerprint (42-char b64 body) + embedded in audit prose.
+        let live = "SHA256:MTK36nqlpWxfDIiW/vyoLR6JeVdA+5GhXBEf1RqQLM";
+        assert!(!value_looks_secret(live));
+        assert!(scan_json(&json!({"fingerprint": live}), "payload").is_ok());
+        assert!(!value_looks_secret(&format!("host key trusted (fingerprint {live})")));
     }
     #[test]
     fn audit_content_boundary_rejects_and_caps() {

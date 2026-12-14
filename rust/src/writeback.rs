@@ -269,18 +269,22 @@ fn fetch_object_prove(e: &Engine, adapter_id: &str, external_type: &str, pk: i64
         // Probe: a validator is only proven if conditional GET
         // honours it (304). No ETag / no 304 => unproven = block.
         let mut etag_state = "unavailable";
+        let mut conditional_status: Option<i64> = None;
+        let mut stale_patch_status: Option<i64> = None;
         if status == 200 {
             if let Some(tag) = etag.as_str() {
                 if let Ok(probe) = crate::adapters::netbox_get_object(
                         e, adapter_id, &path, Some(tag)) {
-                    if probe["status"].as_i64() == Some(304) {
+                    conditional_status = probe["status"].as_i64();
+                    if conditional_status == Some(304) {
                         etag_state = "conditional-get-only";
                         if prove_if_match {
                             let stale = crate::adapters::netbox_patch_custom_fields(
                                 e, adapter_id, &path, &json!({}),
                                 "\"molecule-stale-etag-proof\"");
                             if let Ok(res) = stale {
-                                if res["status"].as_i64() == Some(412) {
+                                stale_patch_status = res["status"].as_i64();
+                                if stale_patch_status == Some(412) {
                                     etag_state = "proven";
                                 }
                             }
@@ -290,6 +294,9 @@ fn fetch_object_prove(e: &Engine, adapter_id: &str, external_type: &str, pk: i64
             }
         }
         Ok(json!({"transport":"netbox-adapter","simulated":false,"status":status,
+            "path": path, "etagPresent": etag.is_string(),
+            "conditionalGetStatus": conditional_status,
+            "staleIfMatchPatchStatus": stale_patch_status,
             "customFields": got["body"].get("custom_fields").cloned().unwrap_or_else(|| json!({})),
             "etag": etag, "etagState": etag_state}))
     } else {

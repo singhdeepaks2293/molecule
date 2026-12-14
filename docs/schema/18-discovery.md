@@ -49,4 +49,4 @@ non-lab targets get a bounded TCP banner probe and report
 `unknown`. `shadow`/`real` use the real SSH client behind the
 transport enable flag + kill switch (pinned host key, vault-ref
 auth, fixed `show version`); shadow drafts never promote.
-SNMPv3 real collection is unavailable in phase 1 (`unknown`).
+SNMPv3 authPriv real collection runs in shadow/real mode behind the `snmpv3Discovery` flag + kill switch; gated/simulated scopes report `unknown`.

@@ -864,7 +864,7 @@ export function ConfigPage() {
                       {" "}(enabled={String(a.enabled)}, auth={a.authScheme},
                       vaultRef={String(a.vaultRefConfigured)})</small></p>))}
                   {wbProbe ? <p><small>Probe: transport={wbProbe.object?.transport}{" "}
-                    status={wbProbe.object?.status} etagState={wbProbe.object?.etagState}{" "}
+                    status={wbProbe.object?.status} path={wbProbe.object?.path} etagPresent={String(wbProbe.object?.etagPresent)} conditionalGET={String(wbProbe.object?.conditionalGetStatus)} stalePATCH={String(wbProbe.object?.staleIfMatchPatchStatus)} etagState={wbProbe.object?.etagState}{" "}
                     writeAllowed={String(wbProbe.writeAllowed)} — {wbProbe.note}</small></p> : null}
                 </Card>
                 <Card>
@@ -1019,8 +1019,9 @@ export function ConfigPage() {
                     Transport mode is frozen into the scope: simulated = lab
                     targets (<strong>lab-simulated</strong>), shadow/real = real SSH
                     behind the Transports enable flag + kill switch (shadow drafts
-                    never promote); SNMPv3 real is unavailable in phase 1 and
-                    reports <strong>unknown</strong>.</small></p>
+                    never promote); SNMPv3 authPriv real collection runs
+                    behind the snmpv3Discovery flag + kill switch, gated
+                    scopes report <strong>unknown</strong>.</small></p>
                   <p>Cap: {discStatus ? discStatus.maxAddresses : "unknown"} addresses ·
                     breaker: {discStatus ? discStatus.breakerThreshold : "unknown"} consecutive failures ·
                     draft TTL: {discStatus ? `${discStatus.draftTtlDays}d` : "unknown"}</p>

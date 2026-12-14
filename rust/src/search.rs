@@ -486,6 +486,7 @@ fn redact_high_entropy_tokens(input: &str) -> String {
         let core = word.trim_end_matches(|c: char| c.is_whitespace());
         let trail: String = word[core.len()..].to_string();
         let stripped = core.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
+        if stripped.starts_with("SHA256:") { out.push_str(word); continue; }
         if stripped.len() >= 20 {
             let mut classes = 0u8;
             if stripped.chars().any(|c| c.is_ascii_uppercase()) {
