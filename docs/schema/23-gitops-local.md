@@ -1,4 +1,4 @@
-# 23 — GitOps local E2E (#82, schema v54)
+# 23 — GitOps local E2E (#82, schema v54; running-config-in-Git v55)
 
 The all-local GitOps loop: **Intent → Observe → Plan → Execute →
 Verify/Recover** using only inbuilt components — built-in Git
@@ -57,12 +57,49 @@ in `lastError` + journal).
   fail/unknown land in `recovery_required` with a journal entry.
   **Never blind rollback** — a human reconciles via
   `spine.run.reconcile` and, if needed, `checks.rollback`.
-- **Local drivers only:** `noop | config-push | ansible-local`.
+- **Local drivers only:** `noop | config-push | ansible-local |
+  relay-apply`. `relay-apply` is the real-device driver: one
+  Relay `config.apply` job per target (typed ops only
+  `set_hostname|set_interface_description|set_ntp_server`,
+  `shadow|real`, real requires `canary:true`, `planRef` =
+  changeset, `relayConfigApply` flag + kill switch gated,
+  max-fail 0, executor needs `relay:submit`). Target payload:
+  `{ciId?, endpointId?, apply:{mode,canary,ops}}` — `ciId`
+  defaults to the unique CMDB CI with the device's name
+  (absent/ambiguous fails closed). `config-push` remains
+  lab-simulated and never touches a device.
   Intent drivers `awx-remote` / `netbox-writeback` are refused
   in local mode with a clear error; use the spine directly with
   the optional external adapter if you really want them.
   (config-push/ansible-local keep their existing honest
   lab-simulated transport status — see 15/16.)
+- **Running config in Git:** intent `runningConfig` (bool or
+  `{enabled,path}`; path must contain `{device}`, default
+  `devices/{device}/running-config.txt`) keeps device running
+  config in the **same built-in Git repo**. Default ON for
+  `relay-apply`, opt-in otherwise, explicit `enabled:false`
+  honoured and recorded. Execute fetches a **pre-change**
+  snapshot first via Relay `config.fetch` (constrained
+  executor, vault credential lease; core never opens a device
+  session) and commits it (one commit, all targets; unchanged
+  = no empty commit). **Pre-snapshot failure fails closed: the
+  device change does not run**, pipeline `recovery_required`,
+  verification `unknown`. After run + assurance, a
+  **post-change** snapshot is fetched/committed the same way;
+  its failure also lands in `recovery_required` (change may
+  have applied, Git may not hold current config — never
+  `completed`, never blind rollback). Credential-bearing lines
+  are redacted before commit (Relay evidence is already
+  redacted at store time; GitOps redacts again and
+  secret-scans; still-secret content is refused, nothing
+  committed), so the committed file is the running config with
+  secret values replaced by `<redacted>` — the original
+  config's SHA-256 (hash only) is recorded per device.
+  Snapshot branch is the pipeline ref when it is a branch,
+  else `main`. Result lands in pipeline `runningConfig`
+  (`pre`/`post`: state `committed|unchanged|unknown`, commit,
+  branch, files, per-device path/hashes/redacted-line count)
+  and in `verification.runningConfig`.
 
 ## Intent JSON schema (v1)
 
@@ -78,7 +115,9 @@ in `lastError` + journal).
   "secretRefs": ["device/enable"],
   "templateRef": "optional opaque ref frozen into the manifest",
   "maxFailPercent": 0,
-  "assurance": {"slug": "device-up"}
+  "assurance": {"slug": "device-up"},
+  "runningConfig": {"enabled": true,
+                    "path": "devices/{device}/running-config.txt"}
 }
 ```
 
@@ -87,7 +126,18 @@ Unknown fields are refused. `title` required (≤200 chars);
 `{device, wave, payload}` objects; `vars` an object;
 `secretRefs` reference **names only** (values are secret-scanned
 and refused); `maxFailPercent` 0..=100; `assurance` optional
-check slug run as the post-execute verification.
+check slug run as the post-execute verification;
+`runningConfig` as above. Real-device example:
+
+```json
+{"schemaVersion":1,"title":"Set NTP on switch1",
+ "driver":"relay-apply","maxFailPercent":0,
+ "targets":[{"device":"switch1","payload":{
+   "endpointId":"<ssh endpoint id>",
+   "apply":{"mode":"real","canary":true,
+     "ops":[{"op":"set_ntp_server","address":"10.0.0.10"}]}}}],
+ "runningConfig":{"enabled":true}}
+```
 
 ## RPCs (6) and permissions
 
@@ -107,7 +157,7 @@ by the ITSM module itself.
 
 Pipeline rows carry `commit`, `intentHash`, `changesetId`,
 `itsmChangeId`, `runId`, `assuranceSlug`, `verification`,
-`lastError`, `version`, timestamps. Every transition is
+`runningConfig`, `lastError`, `version`, timestamps. Every transition is
 journalled in `gitops_events`, audited, and emitted as a
 `gitops.*` event (registered in `event_schemas`, so Queen can
 carry it as a notification — notification only, never an
@@ -123,6 +173,8 @@ instruction).
 - `gitops_events(id, pipeline_id, event, state, payload_json,
   actor, created_at)` — append-only journal.
 - 6 `gitops.*` event schemas. No new permissions (99 unchanged).
+- v55: `gitops_pipelines.running_config_json` (intent
+  `runningConfig` config + pre/post snapshot result).
 
 ## Honest limits
 
@@ -134,6 +186,10 @@ instruction).
   the ITSM change lifecycle after execute (close/verify in ITSM)
   is not auto-advanced — the pipeline records its own
   verification outcome.
-- Live E2E on the server (real repo/SoT/devices) is not yet run;
-  covered by `rust/tests/gitops_tests.rs` over real stdio RPC +
-  real git binary.
+- Noop live E2E ran on the server 2026-12-15 (no device
+  touched). The relay-apply + running-config snapshot path is
+  covered by `rust/tests/gitops_tests.rs` (fail-closed pre
+  snapshot, typed-op refusal, snapshot commit
+  changed/unchanged/secret-refused) + unit tests (redaction,
+  path, defaults) over real stdio RPC + real git binary; the
+  live device run (switch1) still needs deploy + GUI Update.

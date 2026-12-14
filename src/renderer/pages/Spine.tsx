@@ -217,7 +217,7 @@ export function SpinePage() {
             ) : <Card><p>Read-only: spine:write is required to create changesets.</p></Card>}
             <Card>
               <h2>GitOps pipelines — local (#82)</h2>
-              <p><small>Intent JSON in the built-in Git repo → spine changeset + local ITSM change → both approvals → execute → verify. Local drivers only (noop/config-push/ansible-local); AWX/ServiceNow/NetBox/Gitea not required.</small></p>
+              <p><small>Intent JSON in the built-in Git repo → spine changeset + local ITSM change → both approvals → execute → verify. Local drivers only (noop/config-push/ansible-local/relay-apply real device via Relay typed ops); AWX/ServiceNow/NetBox/Gitea not required. relay-apply keeps pre/post running config in Git (devices/&lt;device&gt;/running-config.txt).</small></p>
               {pipelines.length === 0
                 ? <p>No pipelines yet.</p>
                 : <table className="data-table"><thead><tr><th>Name</th><th>Status</th><th>Commit</th><th /></tr></thead>
@@ -227,7 +227,8 @@ export function SpinePage() {
                         {pl.lastError ? <><br /><small>{pl.lastError}</small></> : null}</td>
                       <td><Badge tone={tone(pl.effectiveStatus ?? pl.status)}>{pl.effectiveStatus ?? pl.status}</Badge>
                         {pl.itsmChange ? <><br /><small>{pl.itsmChange.number} · {pl.itsmChange.approvalState}</small></> : null}</td>
-                      <td>{pl.commit ? <code>{pl.commit.slice(0, 8)}…</code> : "—"}</td>
+                      <td>{pl.commit ? <code>{pl.commit.slice(0, 8)}…</code> : "—"}
+                        {pl.runningConfig?.enabled ? <><br /><small>running-config: pre {pl.runningConfig.pre?.state ?? "pending"}{pl.runningConfig.pre?.commit ? ` ${pl.runningConfig.pre.commit.slice(0, 8)}…` : ""} · post {pl.runningConfig.post?.state ?? "pending"}{pl.runningConfig.post?.commit ? ` ${pl.runningConfig.post.commit.slice(0, 8)}…` : ""}<br />{pl.runningConfig.path}</small></> : null}</td>
                       <td>{canWrite ? <>
                         <Button loading={busy} onClick={() => gitopsAct("gitopsReconcile", { id: pl.id }, "Reconciled: awaiting approval")}>Reconcile</Button>{" "}
                         <Button loading={busy} onClick={() => gitopsAct("gitopsExecute", { id: pl.id }, "Executed")}>Execute</Button>

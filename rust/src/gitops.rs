@@ -23,8 +23,11 @@ use crate::error::ApiError;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 
-/// Drivers that run entirely on inbuilt components.
-pub const LOCAL_DRIVERS: &[&str] = &["noop", "config-push", "ansible-local"];
+/// Drivers that run entirely on inbuilt components. `relay-apply`
+/// is the real-device driver (Relay config.apply typed ops);
+/// `config-push`/`ansible-local` keep their honest lab-simulated
+/// transport status.
+pub const LOCAL_DRIVERS: &[&str] = &["noop", "config-push", "ansible-local", "relay-apply"];
 /// Spine drivers that need an external system; refused in local
 /// GitOps mode with a clear error (use the spine directly with
 /// the optional adapter configured if you really want them).
@@ -71,7 +74,7 @@ fn journal(e: &Engine, pipeline_id: &str, event: &str, state: &str,
     Ok(())
 }
 
-const COLS: &str = "id,name,repo_id,repo_slug,path,ref_name,commit_sha,intent_hash,changeset_id,itsm_change_id,run_id,assurance_slug,status,verification_json,last_error,created_by,created_at,updated_at,last_reconciled_at,version";
+const COLS: &str = "id,name,repo_id,repo_slug,path,ref_name,commit_sha,intent_hash,changeset_id,itsm_change_id,run_id,assurance_slug,status,verification_json,last_error,created_by,created_at,updated_at,last_reconciled_at,version,running_config_json";
 fn row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,
         "repoId":r.get::<_,String>(2)?,"repo":r.get::<_,String>(3)?,
@@ -83,7 +86,8 @@ fn row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "verification":r.get::<_,Option<String>>(13)?.and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null),
         "lastError":r.get::<_,Option<String>>(14)?,"createdBy":r.get::<_,String>(15)?,
         "createdAt":r.get::<_,String>(16)?,"updatedAt":r.get::<_,String>(17)?,
-        "lastReconciledAt":r.get::<_,Option<String>>(18)?,"version":r.get::<_,i64>(19)?}))
+        "lastReconciledAt":r.get::<_,Option<String>>(18)?,"version":r.get::<_,i64>(19)?,
+        "runningConfig":r.get::<_,Option<String>>(20)?.and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null)}))
 }
 fn pipeline_row(e: &Engine, id_or_name: &str) -> Result<Value, ApiError> {
     e.conn.query_row(
@@ -217,6 +221,9 @@ struct Intent {
     template_ref: Option<String>,
     max_fail: i64,
     assurance_slug: Option<String>,
+    /// Intent `runningConfig` config (enabled/path), resolved
+    /// with defaults; stored on the pipeline at reconcile.
+    running_config: Value,
 }
 fn resolve_device(e: &Engine, name: &str) -> Result<(String, String), ApiError> {
     // "device" or "site-slug/device" (names are unique per site).
@@ -241,7 +248,8 @@ fn parse_intent(e: &Engine, raw: &Value) -> Result<Intent, ApiError> {
     let obj = raw.as_object()
         .ok_or_else(|| ApiError::validation("intent must be a JSON object"))?;
     const ALLOWED: &[&str] = &["schemaVersion", "title", "description", "driver",
-        "targets", "vars", "secretRefs", "templateRef", "maxFailPercent", "assurance"];
+        "targets", "vars", "secretRefs", "templateRef", "maxFailPercent", "assurance",
+        "runningConfig"];
     for k in obj.keys() {
         if !ALLOWED.contains(&k.as_str()) {
             return Err(ApiError::validation(format!("intent unknown field: {k}")));
@@ -274,11 +282,11 @@ fn parse_intent(e: &Engine, raw: &Value) -> Result<Intent, ApiError> {
     if EXTERNAL_DRIVERS.contains(&driver.as_str()) {
         return Err(ApiError::validation(format!(
             "driver '{driver}' requires an external system and is refused in local GitOps mode; \
-             local drivers are noop|config-push|ansible-local (external adapters stay optional via the spine directly)")));
+             local drivers are noop|config-push|ansible-local|relay-apply (external adapters stay optional via the spine directly)")));
     }
     if !LOCAL_DRIVERS.contains(&driver.as_str()) {
         return Err(ApiError::validation(format!(
-            "intent driver '{driver}' unknown; local drivers are noop|config-push|ansible-local")));
+            "intent driver '{driver}' unknown; local drivers are noop|config-push|ansible-local|relay-apply")));
     }
     let max_fail = raw.get("maxFailPercent").and_then(|v| v.as_i64()).unwrap_or(0);
     if !(0..=100).contains(&max_fail) {
@@ -316,11 +324,252 @@ fn parse_intent(e: &Engine, raw: &Value) -> Result<Intent, ApiError> {
         _ => return Err(ApiError::validation(
             "intent assurance must be a check slug or {slug}")),
     };
+    // runningConfig: keep device running config in the same Git
+    // repo. Default ON for relay-apply (real device change must
+    // leave pre/post config in Git), opt-in for other drivers,
+    // explicit enabled:false always honoured + recorded.
+    let running_config = parse_running_config(raw.get("runningConfig"), &driver)?;
     Ok(Intent {
         title, description: s(raw, "description"), driver, targets, vars,
         secret_refs: raw.get("secretRefs").cloned().unwrap_or_else(|| json!([])),
         template_ref: s(raw, "templateRef"), max_fail, assurance_slug,
+        running_config,
     })
+}
+
+pub const DEFAULT_RUNNING_CONFIG_PATH: &str = "devices/{device}/running-config.txt";
+
+fn parse_running_config(raw: Option<&Value>, driver: &str) -> Result<Value, ApiError> {
+    let default_enabled = driver == "relay-apply";
+    let (enabled, path) = match raw {
+        None | Some(Value::Null) => (default_enabled, DEFAULT_RUNNING_CONFIG_PATH.to_string()),
+        Some(Value::Bool(b)) => (*b, DEFAULT_RUNNING_CONFIG_PATH.to_string()),
+        Some(Value::Object(obj)) => {
+            for k in obj.keys() {
+                if !matches!(k.as_str(), "enabled" | "path") {
+                    return Err(ApiError::validation(format!(
+                        "intent runningConfig unknown field: {k} (enabled|path)")));
+                }
+            }
+            let enabled = match obj.get("enabled") {
+                None => default_enabled,
+                Some(Value::Bool(b)) => *b,
+                _ => return Err(ApiError::validation(
+                    "intent runningConfig.enabled must be a boolean")),
+            };
+            let path = match obj.get("path") {
+                None => DEFAULT_RUNNING_CONFIG_PATH.to_string(),
+                Some(Value::String(p)) => p.clone(),
+                _ => return Err(ApiError::validation(
+                    "intent runningConfig.path must be a string")),
+            };
+            (enabled, path)
+        }
+        _ => return Err(ApiError::validation(
+            "intent runningConfig must be a boolean or {enabled,path}")),
+    };
+    if !path.contains("{device}") {
+        return Err(ApiError::validation(
+            "intent runningConfig.path must contain {device} (one file per target)"));
+    }
+    // Validate the substituted shape with a placeholder device.
+    if !crate::git::valid_path(&path.replace("{device}", "device1")) {
+        return Err(ApiError::validation(
+            "intent runningConfig.path invalid (repo-relative path with {device})"));
+    }
+    Ok(json!({"enabled": enabled, "path": path}))
+}
+
+fn snapshot_path(template: &str, device_name: &str) -> Result<String, ApiError> {
+    if device_name.is_empty()
+        || !device_name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        return Err(ApiError::validation(format!(
+            "device name '{device_name}' cannot be used in a running-config path")));
+    }
+    let path = template.replace("{device}", device_name);
+    if !crate::git::valid_path(&path) {
+        return Err(ApiError::validation(format!("running-config path invalid: {path}")));
+    }
+    Ok(path)
+}
+
+/// Redact credential-bearing config lines before Git commit.
+/// Relay evidence is already redacted at store time; this is
+/// defense in depth for lines like `username x secret sha512 …`,
+/// `snmp-server user … auth sha … priv aes …`, community strings.
+/// The keyword and everything before it stay (structure visible);
+/// the value becomes `<redacted>`. Returns (text, lines_redacted).
+fn redact_config(text: &str) -> (String, usize) {
+    const MARKERS: &[&str] = &[
+        " password ", " passwd ", " secret ", " community ",
+        " auth sha", " auth md5", " priv aes", " priv des",
+        " key-string ", " private-key", " pre-shared-key ",
+        " enable secret", " snmp-server community",
+    ];
+    let mut redacted = 0usize;
+    let out: Vec<String> = text.lines().map(|line| {
+        let lower = format!(" {} ", line.to_ascii_lowercase());
+        for m in MARKERS {
+            if let Some(pos) = lower.find(m) {
+                // pos is in the padded string; line index = pos
+                // (padding adds 1, marker starts with a space).
+                let cut = (pos + m.len() - 1).min(line.len());
+                redacted += 1;
+                return format!("{} <redacted>", line[..cut].trim_end());
+            }
+        }
+        line.to_string()
+    }).collect();
+    let mut joined = out.join("\n");
+    if !joined.is_empty() { joined.push('\n'); }
+    (joined, redacted)
+}
+
+/// Fetch one target's running config via Relay `config.fetch`
+/// (constrained executor, vault credential lease; core never
+/// opens a device session) and return the redacted text + hash
+/// of the ORIGINAL fetched config (hash only, from Relay details
+/// when present). Any failure is an Err with an honest reason —
+/// the caller marks the snapshot unknown, never saved.
+fn fetch_running_config(e: &Engine, ctx: &SessionCtx, device_name: &str,
+                        payload: &Value, changeset_id: &str)
+    -> Result<(String, usize, Option<String>, String), ApiError> {
+    let ci_id = crate::relay::resolve_ci_id(e, device_name, payload)?;
+    let req = crate::relay::SubmitRequest {
+        capability: "config.fetch".to_string(),
+        target_ci_ids: vec![ci_id.clone()],
+        endpoint_id: payload.get("endpointId").and_then(|v| v.as_str()).map(|x| x.to_string()),
+        group_id: None,
+        change_id: None,
+        workflow_instance_id: None,
+        step_ref: Some("gitops-running-config".to_string()),
+        idempotency_key: None,
+        logical_operation_id: None,
+        expires_at: None,
+        plan_ref: Some(changeset_id.to_string()),
+        precheck: None,
+        parse_debug: false,
+        apply: None,
+        platform_hint: None,
+    };
+    let job = crate::relay::submit_job_inner(e, ctx, req)?;
+    if let Some(code) = job["failureCode"].as_str().filter(|c| !c.is_empty()) {
+        let summary = job["results"].as_array().and_then(|a| a.first())
+            .and_then(|t| t["summary"].as_str()).unwrap_or("no summary").to_string();
+        return Err(ApiError::unknown(format!(
+            "config.fetch for {device_name} failed ({code}): {summary}")));
+    }
+    let result = job["results"].as_array().and_then(|a| a.first()).cloned()
+        .unwrap_or(Value::Null);
+    let original_hash = result["details"]["runningSha256"].as_str().map(|x| x.to_string());
+    let evidence_ids: Vec<String> = job["evidenceIds"].as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(|x| x.to_string())).collect())
+        .unwrap_or_default();
+    // Running config evidence is kind=config (config.fetch);
+    // startup-config shares the kind, so take the artifact whose
+    // text is not the startup one: Relay writes running first.
+    // Prefer an artifact matching the reported runningSha256.
+    let mut chosen: Option<String> = None;
+    for id in &evidence_ids {
+        if let Some((kind, text, _redacted)) = crate::relay::evidence_text(e, id)? {
+            if kind != "config" && kind != "backup" { continue; }
+            if let Some(h) = &original_hash {
+                if crate::crypto::sha256_hex(&text) == *h {
+                    chosen = Some(text);
+                    break;
+                }
+            }
+            if chosen.is_none() { chosen = Some(text); }
+        }
+    }
+    let text = chosen.ok_or_else(|| ApiError::unknown(format!(
+        "config.fetch for {device_name} completed but no running-config evidence artifact was stored")))?;
+    if text.trim().is_empty() {
+        return Err(ApiError::unknown(format!(
+            "config.fetch for {device_name} returned an empty running config")));
+    }
+    let (redacted_text, lines) = redact_config(&text);
+    // Final gate: nothing secret-shaped may enter Git. The
+    // consumer commit scans again (no exemption); refuse here so
+    // the pipeline records refused-secret, not a generic failure.
+    if crate::secret_scan::value_looks_secret(&redacted_text)
+        || redacted_text.lines().any(crate::secret_scan::value_looks_secret) {
+        return Err(ApiError::validation(format!(
+            "running config for {device_name} still looks secret-bearing after redaction; snapshot refused, nothing committed")));
+    }
+    Ok((redacted_text, lines, original_hash,
+        job["jobId"].as_str().unwrap_or_default().to_string()))
+}
+
+/// Commit snapshot files to the pipeline repo branch. No-change
+/// (every file identical to branch head) creates NO commit and
+/// reports state=unchanged with the head sha.
+fn commit_snapshot(e: &Engine, repo_slug: &str, branch: &str,
+                   files: &[(String, String)], message: &str,
+                   pipeline_id: &str)
+    -> Result<Value, ApiError> {
+    let mut unchanged = true;
+    if let Ok((_id, _slug, head)) = crate::git::resolve_ref(e, repo_slug, branch) {
+        for (path, content) in files {
+            match crate::git::read_pinned(e, repo_slug, &head, path) {
+                Ok(existing) if existing["content"].as_str() == Some(content.as_str()) => {}
+                _ => { unchanged = false; break; }
+            }
+        }
+        if unchanged {
+            return Ok(json!({"state":"unchanged","commit":head,"branch":branch,
+                "files": files.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>()}));
+        }
+    }
+    let out = crate::git::consumer_commit_system(e, &crate::git::ConsumerCommit {
+        repo_ident: repo_slug.to_string(),
+        branch: branch.to_string(),
+        message: message.to_string(),
+        files: files.iter().map(|(p, c)| json!({"path":p,"content":c})).collect(),
+        consumer_kind: Some("gitops".to_string()),
+        consumer_id: Some(pipeline_id.to_string()),
+        source_version: None,
+    })?;
+    Ok(json!({"state":"committed","commit":out["commit"],"branch":branch,
+        "files": files.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>()}))
+}
+
+/// One snapshot phase (pre|post): fetch every target, commit all
+/// files in one commit. Err = snapshot unknown (caller decides
+/// fail-closed pre / recovery_required post).
+fn snapshot_phase(e: &Engine, ctx: &SessionCtx, pipe: &Value, phase: &str,
+                  targets: &[Value], itsm_number: &str)
+    -> Result<Value, ApiError> {
+    let cfg = &pipe["runningConfig"];
+    let template = cfg["path"].as_str().unwrap_or(DEFAULT_RUNNING_CONFIG_PATH);
+    let repo_slug = pipe["repo"].as_str().unwrap_or_default();
+    let ref_name = pipe["ref"].as_str().unwrap_or("main");
+    let branch = if ref_name != "HEAD" && crate::git::valid_ref_name(ref_name)
+        && !crate::git::valid_full_sha(ref_name) { ref_name } else { "main" };
+    let cs_id = pipe["changesetId"].as_str().unwrap_or_default();
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut per_device: Vec<Value> = Vec::new();
+    for t in targets {
+        let device_name = t["deviceName"].as_str().unwrap_or_default();
+        let (text, redacted_lines, original_hash, job_id) =
+            fetch_running_config(e, ctx, device_name, &t["payload"], cs_id)?;
+        let path = snapshot_path(template, device_name)?;
+        per_device.push(json!({"device":device_name,"path":path,
+            "relayJobId":job_id,"originalRunningSha256":original_hash,
+            "committedSha256":crate::crypto::sha256_hex(&text),
+            "redactedLines":redacted_lines,"bytes":text.len()}));
+        files.push((path, text));
+    }
+    let message = format!(
+        "gitops({}): {} running-config snapshot pipeline={} changeset={} change={}",
+        pipe["name"].as_str().unwrap_or_default(), phase,
+        pipe["id"].as_str().unwrap_or_default(), cs_id, itsm_number);
+    let mut out = commit_snapshot(e, repo_slug, branch, &files, &message,
+        pipe["id"].as_str().unwrap_or_default())?;
+    out["phase"] = json!(phase);
+    out["devices"] = json!(per_device);
+    out["at"] = json!(now_str());
+    Ok(out)
 }
 
 // ---------------------------------------------------------------- reconcile
@@ -461,6 +710,7 @@ fn reconcile_inner(e: &Engine, p: &Value, ctx: &SessionCtx, pipe: &Value)
             ("commit_sha", json!(commit)), ("intent_hash", json!(intent_hash)),
             ("changeset_id", json!(cs_id)), ("itsm_change_id", json!(itsm_id)),
             ("run_id", Value::Null), ("assurance_slug", json!(intent.assurance_slug)),
+            ("running_config_json", intent.running_config.clone()),
             ("status", json!("awaiting_approval")), ("verification_json", Value::Null),
             ("last_error", Value::Null), ("last_reconciled_at", json!(now_str()))])?;
         journal(e, &pipe_id, "gitops.reconciled", "awaiting_approval",
@@ -507,6 +757,64 @@ fn execute(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             itsm["number"].as_str().unwrap_or(&itsm_id),
             itsm["approvalState"].as_str().unwrap_or("unknown"))));
     }
+    // Running-config-in-Git (#82): pre-change snapshot FIRST.
+    // Fail closed: if the pre snapshot cannot be fetched/committed,
+    // the device change does not run at all.
+    let snapshot_enabled = pipe["runningConfig"]["enabled"].as_bool().unwrap_or(false);
+    let itsm_number = itsm["number"].as_str().unwrap_or(&itsm_id).to_string();
+    let mut snapshot = json!({"enabled": snapshot_enabled,
+        "path": pipe["runningConfig"]["path"]});
+    let targets: Vec<Value> = {
+        let mut st = e.conn.prepare(
+            "SELECT device_name,payload_json FROM spine_targets WHERE changeset_id=?1 ORDER BY wave,seq")?;
+        let rows = st.query_map(params![cs_id], |r| {
+            Ok(json!({"deviceName":r.get::<_,String>(0)?,
+                "payload":serde_json::from_str::<Value>(&r.get::<_,String>(1)?).unwrap_or(Value::Null)}))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if snapshot_enabled {
+        if !ctx.has(crate::relay::PERM_RELAY_SUBMIT) {
+            return Err(ApiError::denied(
+                "gitops.execute with runningConfig enabled requires relay:submit (config.fetch snapshot)"));
+        }
+        match snapshot_phase(e, &ctx, &pipe, "pre", &targets, &itsm_number) {
+            Ok(pre) => {
+                snapshot["pre"] = pre;
+                let mut stored = pipe["runningConfig"].clone();
+                stored["pre"] = snapshot["pre"].clone();
+                crate::itsm::in_tx(e, |e| {
+                    update_pipeline(e, &pipe_id, &[("running_config_json", stored)])?;
+                    journal(e, &pipe_id, "gitops.running_config.pre", "awaiting_approval",
+                            snapshot["pre"].clone(), &ctx.username)
+                })?;
+            }
+            Err(err) => {
+                snapshot["pre"] = json!({"state":"unknown","error":err.message,
+                    "note":"pre-change snapshot failed; device change NOT executed"});
+                let mut stored = pipe["runningConfig"].clone();
+                stored["pre"] = snapshot["pre"].clone();
+                let verification = json!({"state":"unknown","source":"running-config-pre",
+                    "runningConfig":snapshot,
+                    "note":"pre-change running-config snapshot failed; nothing executed, recovery_required"});
+                crate::itsm::in_tx(e, |e| {
+                    update_pipeline(e, &pipe_id, &[
+                        ("status", json!("recovery_required")),
+                        ("verification_json", verification.clone()),
+                        ("running_config_json", stored),
+                        ("last_error", json!(err.message))])?;
+                    journal(e, &pipe_id, "gitops.recovery_required", "recovery_required",
+                            verification, &ctx.username)?;
+                    emit(e, &ctx, "gitops.recovery_required", &pipe_id,
+                         json!({"state":"recovery_required","phase":"running-config-pre"}));
+                    Ok(())
+                })?;
+                let _ = e.audit(&ctx.username, "gitops.execute", &pipe_id, "failure",
+                                "running-config pre snapshot failed; not executed");
+                return Ok(decorate(e, pipeline_row(e, &pipe_id)?));
+            }
+        }
+    }
     // Execute through the spine (leases/fences/journal/driver).
     let run = crate::spine::dispatch_as(e, "spine.run.start", &json!({
         "changesetId": cs_id,
@@ -541,10 +849,33 @@ fn execute(e: &Engine, p: &Value) -> Result<Value, ApiError> {
                 "note":"no assurance check in intent; spine run completed only"}),
          "completed")
     };
+    // Post-change snapshot: fetch + commit the new running
+    // config. Failure here means the change may have applied but
+    // Git does not hold its config: unknown => recovery_required,
+    // never completed, never blind rollback.
+    let (mut verification, mut status) = (verification, status);
+    if snapshot_enabled {
+        match snapshot_phase(e, &ctx, &pipe, "post", &targets, &itsm_number) {
+            Ok(post) => { snapshot["post"] = post; }
+            Err(err) => {
+                snapshot["post"] = json!({"state":"unknown","error":err.message,
+                    "note":"post-change snapshot failed; Git may not hold current device config"});
+                status = "recovery_required";
+            }
+        }
+        verification["runningConfig"] = snapshot.clone();
+    }
+    let mut stored_cfg = pipe["runningConfig"].clone();
+    if snapshot_enabled {
+        stored_cfg["pre"] = snapshot["pre"].clone();
+        stored_cfg["post"] = snapshot["post"].clone();
+    }
     crate::itsm::in_tx(e, |e| {
         update_pipeline(e, &pipe_id, &[
             ("run_id", json!(run_id)), ("status", json!(status)),
-            ("verification_json", verification.clone()), ("last_error", Value::Null)])?;
+            ("verification_json", verification.clone()),
+            ("running_config_json", stored_cfg),
+            ("last_error", Value::Null)])?;
         journal(e, &pipe_id, "gitops.executed", status,
                 json!({"runId":run_id,"runStatus":run_status,
                        "verification":verification}), &ctx.username)?;
@@ -601,5 +932,44 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
         "gitops.execute" => execute(e, p),
         "gitops.status" => status(e, p),
         _ => Err(ApiError::validation("unknown gitops method")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_config_defaults_on_for_relay_apply_only() {
+        assert_eq!(parse_running_config(None, "relay-apply").unwrap()["enabled"], true);
+        assert_eq!(parse_running_config(None, "noop").unwrap()["enabled"], false);
+        assert_eq!(parse_running_config(Some(&json!(false)), "relay-apply").unwrap()["enabled"], false);
+        assert_eq!(parse_running_config(Some(&json!({"enabled":true})), "noop").unwrap()["path"],
+                   DEFAULT_RUNNING_CONFIG_PATH);
+        assert!(parse_running_config(Some(&json!({"path":"devices/running.txt"})), "noop").is_err());
+        assert!(parse_running_config(Some(&json!({"bogus":1})), "noop").is_err());
+        assert!(parse_running_config(Some(&json!({"path":"../{device}.txt"})), "noop").is_err());
+    }
+
+    #[test]
+    fn snapshot_path_substitutes_and_validates() {
+        assert_eq!(snapshot_path(DEFAULT_RUNNING_CONFIG_PATH, "switch1").unwrap(),
+                   "devices/switch1/running-config.txt");
+        assert!(snapshot_path(DEFAULT_RUNNING_CONFIG_PATH, "../etc").is_err());
+        assert!(snapshot_path(DEFAULT_RUNNING_CONFIG_PATH, "a/b").is_err());
+    }
+
+    #[test]
+    fn redact_config_strips_credential_values() {
+        let cfg = "hostname switch1\nusername molecule privilege 15 secret sha512 $6$rounds=5000$abcdefgh$ijklmnopqrstuvwxyz0123456789ABCDEFGHIJ\nsnmp-server user molecule netops v3 auth sha AuthPass123 priv aes PrivPass123\nsnmp-server community PublicString123 ro\ninterface Ethernet1\n description uplink\n";
+        let (out, n) = redact_config(cfg);
+        assert_eq!(n, 3, "{out}");
+        assert!(out.contains("hostname switch1"));
+        assert!(out.contains("description uplink"));
+        for secret in ["$6$rounds", "AuthPass123", "PrivPass123", "PublicString123"] {
+            assert!(!out.contains(secret), "leaked {secret} in {out}");
+        }
+        assert!(!crate::secret_scan::value_looks_secret(&out));
+        assert!(!out.lines().any(crate::secret_scan::value_looks_secret), "{out}");
     }
 }

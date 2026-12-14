@@ -2491,6 +2491,54 @@ fn read_evidence_bytes(engine: &Engine, row: &EvidenceRow) -> Result<Vec<u8>, Ap
     Ok(bytes)
 }
 
+/// Internal (#82 GitOps running-config snapshot): read one evidence
+/// artifact's text + kind for engine-side consumers. Hash-verified
+/// via `read_evidence_bytes`; redacted-at-store artifacts return
+/// their stored (already redacted) text with `redacted=true`.
+/// Callers must still secret-scan before persisting anywhere new.
+pub(crate) fn evidence_text(
+    engine: &Engine,
+    evidence_id: &str,
+) -> Result<Option<(String, String, bool)>, ApiError> {
+    let Some(row) = load_evidence(&engine.conn, evidence_id)? else {
+        return Ok(None);
+    };
+    let bytes = read_evidence_bytes(engine, &row)?;
+    Ok(Some((
+        row.kind.clone(),
+        String::from_utf8_lossy(&bytes).into_owned(),
+        row.redacted,
+    )))
+}
+
+/// Internal (#82): resolve a Relay target CI for a SoT device.
+/// Explicit `payload.ciId` wins; otherwise the CMDB CI whose name
+/// exactly matches the device name, and only when that match is
+/// unique (ambiguous/absent fails closed — never guess a device).
+pub(crate) fn resolve_ci_id(
+    engine: &Engine,
+    device_name: &str,
+    payload: &Value,
+) -> Result<String, ApiError> {
+    if let Some(ci) = payload.get("ciId").and_then(|v| v.as_str())
+        .filter(|x| !x.trim().is_empty()) {
+        return Ok(ci.to_string());
+    }
+    let mut stmt = engine.conn.prepare(
+        "SELECT id FROM itsm_cmdb_cis WHERE name=?1 AND deleted_at IS NULL")?;
+    let rows: Vec<String> = stmt.query_map(params![device_name], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    match rows.len() {
+        1 => Ok(rows.into_iter().next().unwrap()),
+        0 => Err(ApiError::validation(format!(
+            "NO_CI: no CMDB CI named '{device_name}' for Relay dispatch; \
+             set payload.ciId in the intent target"))),
+        _ => Err(ApiError::validation(format!(
+            "AMBIGUOUS_CI: {} CMDB CIs named '{device_name}'; \
+             set payload.ciId in the intent target", rows.len()))),
+    }
+}
+
 /// Orphan sweep (Evidence Design §4 / OPEN-15-R5-2): on startup,
 /// files under the evidence dir with no row, older than 24 h, are
 /// deleted and audited as a count (not per file). Best-effort:
@@ -4060,7 +4108,12 @@ fn evaluate_result(
                 outcome["details"] =
                     sanitize_check_details(details, job.step_ref.as_deref() == Some("test"));
             }
-        } else if job.capability == "config.fetch" || job.capability == "config.backup" {
+        } else if job.capability == "config.fetch" || job.capability == "config.backup"
+            || job.capability == "config.apply" {
+            // config.apply details are typed ops + rendered lines +
+            // backup hash + applied/outcome flags (no raw config,
+            // no secrets); #82 spine relay-apply needs outcome to
+            // tell unknown from failed.
             // Config jobs: the worker's details are hashes, flags,
             // the backup filename and the device's own backup
             // confirmation — no raw config text, no secrets — so

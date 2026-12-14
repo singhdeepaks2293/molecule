@@ -273,3 +273,78 @@ fn gitops_assurance_verification() {
     assert_eq!(done["verification"]["source"], "assurance");
     assert!(done["verification"]["assuranceRunId"].is_string());
 }
+
+#[test]
+fn gitops_relay_apply_running_config_snapshot_fail_closed() {
+    let mut rpc = Rpc::new();
+    let admin = rpc.admin();
+    let op = rpc.user(&admin, "op1", "Network Engineer-Operator");
+    let ap = rpc.user(&admin, "ap1", "Approver");
+    let site = rpc.ok("sot.site.create", json!({"sessionId":op,"slug":"pune-1",
+        "name":"Pune 1","country":"IN"}))["id"].as_str().unwrap().to_string();
+    rpc.ok("sot.device.create", json!({"sessionId":op,"siteId":site,"name":"sw1"}));
+    rpc.ok("git.repo.create", json!({"sessionId":admin,"slug":"intent",
+        "displayName":"Intent"}));
+
+    // relay-apply intent: runningConfig defaults ON.
+    rpc.commit_intent(&admin, "device.json", json!({
+        "schemaVersion":1,"title":"Set NTP on sw1","driver":"relay-apply",
+        "targets":[{"device":"sw1","payload":{"apply":{
+            "mode":"real","canary":true,
+            "ops":[{"op":"set_ntp_server","address":"10.0.0.10"}]}}}],
+        "maxFailPercent":0}));
+    rpc.ok("gitops.pipeline.create", json!({"sessionId":op,"name":"device",
+        "repo":"intent","path":"device.json","ref":"main"}));
+    let rec = rpc.ok("gitops.reconcile", json!({"sessionId":op,"id":"device"}));
+    assert_eq!(rec["status"], "awaiting_approval", "{rec}");
+    assert_eq!(rec["runningConfig"]["enabled"], true, "{rec}");
+    assert_eq!(rec["runningConfig"]["path"], "devices/{device}/running-config.txt");
+    let cs = rpc.ok("spine.changeset.get",
+        json!({"sessionId":op,"id":rec["changesetId"]}));
+    assert_eq!(cs["driver"], "relay-apply");
+    rpc.approve_both(&op, &ap, &rec);
+
+    // No CMDB CI named sw1 => pre-change snapshot cannot fetch.
+    // Fail closed: recovery_required, unknown, device change NOT run.
+    let out = rpc.ok("gitops.execute", json!({"sessionId":admin,"id":"device"}));
+    assert_eq!(out["status"], "recovery_required", "{out}");
+    assert_eq!(out["verification"]["state"], "unknown", "{out}");
+    assert_eq!(out["runningConfig"]["pre"]["state"], "unknown", "{out}");
+    assert!(out["runId"].is_null(), "{out}");
+    let cs = rpc.ok("spine.changeset.get",
+        json!({"sessionId":op,"id":rec["changesetId"]}));
+    assert_eq!(cs["status"], "approved", "change must not have run: {cs}");
+
+    // Invalid typed op refused at reconcile, before any approval.
+    rpc.commit_intent(&admin, "badops.json", json!({
+        "schemaVersion":1,"title":"Arbitrary CLI","driver":"relay-apply",
+        "targets":[{"device":"sw1","payload":{"apply":{
+            "mode":"real","canary":true,
+            "ops":[{"op":"run_cli","command":"reload"}]}}}],
+        "maxFailPercent":0}));
+    rpc.ok("gitops.pipeline.create", json!({"sessionId":op,"name":"badops",
+        "repo":"intent","path":"badops.json","ref":"main"}));
+    let (_, msg) = rpc.err("gitops.reconcile", json!({"sessionId":op,"id":"badops"}));
+    assert!(msg.contains("typed op"), "{msg}");
+
+    // Snapshot commit layer: changed commits, unchanged does not
+    // create an empty commit, secret-shaped content is refused.
+    let cfg = "hostname sw1\ninterface Ethernet1\n description uplink\n";
+    let c1 = rpc.ok("git.consumer.commit", json!({"sessionId":admin,
+        "slug":"intent","branch":"main","message":"snapshot sw1",
+        "files":[{"path":"devices/sw1/running-config.txt","content":cfg}]}));
+    let c2 = rpc.ok("git.consumer.commit", json!({"sessionId":admin,
+        "slug":"intent","branch":"main","message":"snapshot sw1 again",
+        "files":[{"path":"devices/sw1/running-config.txt","content":cfg}]}));
+    assert_eq!(c1["commit"], c2["commit"], "unchanged snapshot must not commit");
+    let c3 = rpc.ok("git.consumer.commit", json!({"sessionId":admin,
+        "slug":"intent","branch":"main","message":"snapshot sw1 changed",
+        "files":[{"path":"devices/sw1/running-config.txt",
+                  "content":"hostname sw1\nntp server 10.0.0.10\n"}]}));
+    assert_ne!(c1["commit"], c3["commit"]);
+    let (_, msg) = rpc.err("git.consumer.commit", json!({"sessionId":admin,
+        "slug":"intent","branch":"main","message":"snapshot secret",
+        "files":[{"path":"devices/sw1/running-config.txt",
+                  "content":"hostname sw1\npassword=SuperSecretValue123\n"}]}));
+    assert!(msg.contains("secret"), "{msg}");
+}

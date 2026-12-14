@@ -46,7 +46,7 @@ pub const PERM_READ: &str = "spine:read";
 pub const PERM_WRITE: &str = "spine:write";
 pub const PERM_APPROVE: &str = "spine:approve";
 pub const PERM_ADMIN: &str = "spine:admin";
-pub const DRIVERS: &[&str] = &["noop", "config-push", "ansible-local", "awx-remote", "netbox-writeback"];
+pub const DRIVERS: &[&str] = &["noop", "config-push", "ansible-local", "awx-remote", "netbox-writeback", "relay-apply"];
 
 fn s(p: &Value, k: &str) -> Option<String> {
     p.get(k).and_then(|v| v.as_str()).map(|x| x.to_string())
@@ -230,7 +230,7 @@ fn create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let driver = s(p, "driver").unwrap_or_else(|| "noop".into());
     if !DRIVERS.contains(&driver.as_str()) {
         return Err(ApiError::validation(format!(
-            "driver {driver} not available (noop|config-push|ansible-local|awx-remote|netbox-writeback)")));
+            "driver {driver} not available (noop|config-push|ansible-local|awx-remote|netbox-writeback|relay-apply)")));
     }
     let max_fail = p.get("maxFailPercent").and_then(|v| v.as_i64()).unwrap_or(0);
     if !(0..=100).contains(&max_fail) {
@@ -281,6 +281,47 @@ fn create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     if driver == "netbox-writeback" {
         let payloads: Vec<Value> = parsed.iter().map(|x| x.4.clone()).collect();
         crate::writeback::validate_create(max_fail, &payloads)?;
+    }
+    if driver == "relay-apply" {
+        // #82 real-device driver: Relay config.apply typed ops.
+        // Create-time shape check only; the Relay engine gate
+        // (flag/kill switch/canary/planRef/typed-op grammar) is
+        // re-validated at dispatch in submit_job_inner.
+        if max_fail != 0 {
+            return Err(ApiError::validation(
+                "relay-apply requires maxFailPercent=0 (first failure/unknown aborts the rest)"));
+        }
+        for (_, _, _, _, payload) in &parsed {
+            let apply = payload.get("apply").ok_or_else(|| ApiError::validation(
+                "relay-apply target payload.apply {mode:shadow|real,canary,ops:[typed ops]} required"))?;
+            let mode = apply.get("mode").and_then(|v| v.as_str()).unwrap_or_default();
+            if !matches!(mode, "shadow" | "real") {
+                return Err(ApiError::validation("relay-apply payload.apply.mode must be shadow|real"));
+            }
+            if mode == "real" && apply.get("canary").and_then(|v| v.as_bool()) != Some(true) {
+                return Err(ApiError::validation(
+                    "relay-apply real mode requires payload.apply.canary=true (bounded single-device cohort per job)"));
+            }
+            let ops = apply.get("ops").and_then(|v| v.as_array())
+                .filter(|o| !o.is_empty() && o.len() <= 20)
+                .ok_or_else(|| ApiError::validation(
+                    "relay-apply payload.apply.ops must be 1..20 typed ops"))?;
+            for op in ops {
+                let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or_default();
+                if !matches!(kind, "set_hostname" | "set_interface_description" | "set_ntp_server") {
+                    return Err(ApiError::validation(format!(
+                        "relay-apply unknown typed op '{kind}'; arbitrary CLI is refused")));
+                }
+            }
+            for k in ["ciId", "endpointId"] {
+                if let Some(v) = payload.get(k) {
+                    if v.as_str().map(|x| x.trim().is_empty()).unwrap_or(true) {
+                        return Err(ApiError::validation(format!(
+                            "relay-apply payload.{k} must be a non-empty string when present")));
+                    }
+                }
+            }
+        }
     }
     // idempotency: same actor+key+request replays, different request 422
     let request_hash = crate::sot::canonical_hash(&json!({
@@ -494,6 +535,85 @@ fn release_lease(e: &Engine, device_id: &str, fence: i64) -> Result<bool, ApiErr
 }
 
 // ---------------------------------------------------------------- run
+/// #82 relay-apply: one target = one Relay `config.apply` job
+/// (single-target canary bound, typed ops only, planRef = this
+/// changeset). Core never opens a device session: the Relay
+/// worker is the constrained executor with the vault credential
+/// lease. Shadow mode never mutates (worker-enforced) and is
+/// reported as shadow, never as applied. Any dispatch refusal is
+/// `failed` (nothing was sent); a job that ran and failed with an
+/// unknown outcome stays `unknown` (lease retained by spine).
+fn relay_apply_execute(e: &Engine, ctx: &SessionCtx, cs: &Value, target: &Value,
+                       run_id: &str)
+    -> (&'static str, Option<&'static str>, String, Value) {
+    let payload = target["payload"].clone();
+    let device_name = target["deviceName"].as_str().unwrap_or_default().to_string();
+    let fail = |code: &'static str, msg: String| {
+        ("failed", Some(code), msg,
+         json!({"driver":"relay-apply","deviceName":device_name,"applied":false}))
+    };
+    if !ctx.has(crate::relay::PERM_RELAY_SUBMIT) {
+        return fail("PERMISSION_DENIED",
+            "relay-apply requires relay:submit in addition to spine:write".into());
+    }
+    let ci_id = match crate::relay::resolve_ci_id(e, &device_name, &payload) {
+        Ok(ci) => ci,
+        Err(err) => return fail("NO_CI", err.message),
+    };
+    let apply = payload.get("apply").cloned().unwrap_or(Value::Null);
+    let mode = apply.get("mode").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let req = crate::relay::SubmitRequest {
+        capability: "config.apply".to_string(),
+        target_ci_ids: vec![ci_id.clone()],
+        endpoint_id: payload.get("endpointId").and_then(|v| v.as_str()).map(|x| x.to_string()),
+        group_id: None,
+        change_id: None,
+        workflow_instance_id: None,
+        step_ref: Some(format!("spine:{run_id}")),
+        idempotency_key: Some(format!("spine-relay-apply:{run_id}:{}", target["id"].as_str().unwrap_or_default())),
+        logical_operation_id: None,
+        expires_at: None,
+        plan_ref: Some(cs["id"].as_str().unwrap_or_default().to_string()),
+        precheck: None,
+        parse_debug: false,
+        apply: Some(apply),
+        platform_hint: None,
+    };
+    match crate::relay::submit_job_inner(e, ctx, req) {
+        Err(err) => fail("RELAY_REFUSED", err.message),
+        Ok(job) => {
+            let result = job["results"].as_array().and_then(|a| a.first()).cloned()
+                .unwrap_or(Value::Null);
+            let evidence = json!({"driver":"relay-apply","deviceName":device_name,
+                "ciId":ci_id,"relayJobId":job["jobId"],"mode":mode,
+                "applied": mode == "real" && job["failureCode"].is_null(),
+                "evidenceIds":job["evidenceIds"],
+                "summary":result["summary"],"details":result["details"]});
+            if let Some(code) = job["failureCode"].as_str().filter(|c| !c.is_empty()) {
+                let unknown = result["details"]["outcome"].as_str() == Some("unknown")
+                    || code == "POSTCHECK_FAILED";
+                if unknown {
+                    ("unknown", Some("OUTCOME_UNKNOWN"),
+                     format!("relay config.apply outcome unknown ({code}); reconcile, never blind retry"),
+                     evidence)
+                } else {
+                    ("failed", Some("RELAY_JOB_FAILED"),
+                     format!("relay config.apply failed ({code}): {}",
+                             result["summary"].as_str().unwrap_or("no summary")),
+                     evidence)
+                }
+            } else if mode == "shadow" {
+                ("succeeded", None,
+                 "relay config.apply shadow: diff computed, nothing mutated".into(), evidence)
+            } else {
+                ("succeeded", None,
+                 format!("relay config.apply real canary applied + post-check passed: {}",
+                         result["summary"].as_str().unwrap_or("completed")), evidence)
+            }
+        }
+    }
+}
+
 fn run_start(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let ctx = require(e, p, "spine.run.start", PERM_WRITE)?;
     reject_unknown(p, &["changesetId", "idempotencyKey", "leaseTtlSeconds"])?;
@@ -611,6 +731,8 @@ fn run_start(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         } else if driver_name == "netbox-writeback" {
             let out = crate::writeback::execute(e, &ctx, &cs, t, &run_id);
             (out.state, out.code, out.message, out.evidence)
+        } else if driver_name == "relay-apply" {
+            relay_apply_execute(e, &ctx, &cs, t, &run_id)
         } else {
             let simulate = t["payload"].get("simulate").and_then(|v| v.as_str()).unwrap_or("ok");
             let (state, code, message) = match simulate {
@@ -912,6 +1034,9 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
                 {"name":"netbox-writeback","available":true,"touchesDevices":false,
                  "simulated":false,"transport":"netbox-adapter|lab-simulated",
                  "description":"#83 T7 governed NetBox update-only single-object molecule_* custom fields; ETag CAS probe blocks unproven, 60m approval, durable outbox + read-back; lab-simulated without vault-ref credential"},
+                {"name":"relay-apply","available":true,"touchesDevices":true,
+                 "simulated":false,"transport":"relay-config-apply",
+                 "description":"#82/#86 real device change via Relay config.apply typed ops only (set_hostname/set_interface_description/set_ntp_server), shadow|real canary, planRef=changeset, relayConfigApply flag + kill switch gated, max-fail 0; payload {ciId?,endpointId?,apply:{mode,canary,ops}}"},
                 {"name":"awx-remote","available":true,"touchesDevices":true,
                  "simulated":false,"transport":"awx-adapter","readOnly":true,
                  "description":"#83 T6 external AWX read-only: job-template launch + poll via adapter connection, unknown on poll ambiguity"},
