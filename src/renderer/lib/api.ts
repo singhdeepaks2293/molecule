@@ -828,6 +828,12 @@ export interface RendererApi {
   spineJournalList(req?: any): Promise<ApiResult<any>>;
   spineReconcile(req?: any): Promise<ApiResult<any>>;
   spineDriverList(req?: any): Promise<ApiResult<any>>;
+  gitopsPipelineCreate(req?: any): Promise<ApiResult<any>>;
+  gitopsPipelineList(req?: any): Promise<ApiResult<any>>;
+  gitopsPipelineGet(req?: any): Promise<ApiResult<any>>;
+  gitopsReconcile(req?: any): Promise<ApiResult<any>>;
+  gitopsExecute(req?: any): Promise<ApiResult<any>>;
+  gitopsStatus(req?: any): Promise<ApiResult<any>>;
   adapterTypeList(req?: any): Promise<ApiResult<any>>;
   adapterList(req?: any): Promise<ApiResult<any>>;
   adapterGet(req?: any): Promise<ApiResult<any>>;
@@ -3367,6 +3373,12 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     spineJournalList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineJournalList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     spineReconcile: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineReconcile({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     spineDriverList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).spineDriverList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    gitopsPipelineCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsPipelineCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    gitopsPipelineList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsPipelineList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    gitopsPipelineGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsPipelineGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    gitopsReconcile: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsReconcile({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    gitopsExecute: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsExecute({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    gitopsStatus: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsStatus({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterTypeList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterTypeList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

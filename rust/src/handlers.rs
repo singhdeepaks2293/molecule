@@ -753,6 +753,9 @@ pub const KNOWN_METHODS: &[&str] = &[
     "queen.delivery.list","queen.dlq.list","queen.dlq.requeue","queen.replay",
     // Transports #86 phase 1 (3 methods; docs/schema/20-transports.md)
     "transport.status","transport.settings.set","transport.changes.list",
+    // GitOps #82 local E2E (6 methods; docs/schema/23-gitops-local.md)
+    "gitops.pipeline.create","gitops.pipeline.list","gitops.pipeline.get",
+    "gitops.reconcile","gitops.execute","gitops.status",
 ];
 
 pub fn is_known_method(method: &str) -> bool {
@@ -788,6 +791,9 @@ pub fn dispatch(engine: &Engine, method: &str, params: &Value) -> Result<Value, 
     }
     if method.starts_with("spine.") {
         return crate::spine::dispatch(engine, method, params);
+    }
+    if method.starts_with("gitops.") {
+        return crate::gitops::dispatch(engine, method, params);
     }
     if method.starts_with("adapter.") {
         return crate::adapters::dispatch(engine, method, params);

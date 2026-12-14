@@ -219,7 +219,12 @@ fn create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let ctx = require(e, p, "spine.changeset.create", PERM_WRITE)?;
     reject_unknown(p, &["title", "description", "driver", "templateRef", "vars",
         "secretRefs", "maxFailPercent", "targets", "idempotencyKey"])?;
-    crate::secret_scan::scan_json(p, "spine.create")?;
+    // secretRefs carries reference NAMES only (validated below);
+    // the scanner would refuse the key name itself, so scan a
+    // copy without it — every other field is still scanned.
+    let mut scan_copy = p.clone();
+    if let Some(obj) = scan_copy.as_object_mut() { obj.remove("secretRefs"); }
+    crate::secret_scan::scan_json(&scan_copy, "spine.create")?;
     let title = req(p, "title")?;
     if title.len() > 200 { return Err(ApiError::validation("title too long")); }
     let driver = s(p, "driver").unwrap_or_else(|| "noop".into());

@@ -41,14 +41,21 @@ export function SpinePage() {
   const [wave, setWave] = useState("1");
   const [simulate, setSimulate] = useState("ok");
   const [maxFail, setMaxFail] = useState("0");
+  const [pipelines, setPipelines] = useState<Row[]>([]);
+  const [pipeName, setPipeName] = useState("");
+  const [pipeRepo, setPipeRepo] = useState("");
+  const [pipePath, setPipePath] = useState("intent.json");
+  const [pipeRef, setPipeRef] = useState("main");
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
-    const [cs, dev, ls] = await Promise.all([
+    const [cs, dev, ls, gp] = await Promise.all([
       call("spineChangesetList", { limit: 100 }),
       call("sotDeviceList", { limit: 200 }),
       call("spineLeaseList"),
+      call("gitopsPipelineList", { limit: 100 }),
     ]);
+    setPipelines(gp.ok ? gp.data.items : []);
     if (!cs.ok) setError("Could not load changesets (spine:read required).");
     else setRows(cs.data.items);
     setDevices(dev.ok ? dev.data.items : []);
@@ -90,6 +97,17 @@ export function SpinePage() {
       idempotencyKey: `gui-${Date.now()}`,
     }, "Changeset draft created");
     setTitle("");
+  };
+
+  const gitopsAct = async (name: string, req: Row, okMsg: string) => {
+    if (busy) return;
+    setBusy(true);
+    const res = await call(name, req);
+    setBusy(false);
+    if (!res.ok) { toast.error(res.error.message || "Engine refused"); await load(); return; }
+    toast.success(okMsg);
+    await load();
+    if (res.data?.changesetId) await open(res.data.changesetId);
   };
 
   const reconcile = async (run: Row, target: Row, verdict: string) => {
@@ -197,6 +215,44 @@ export function SpinePage() {
                 <p><small>Approval needs a different user with spine:approve. Ansible / AWX drivers arrive in later #83 slices; config-push proposals come from Config → Drift.</small></p>
               </Card>
             ) : <Card><p>Read-only: spine:write is required to create changesets.</p></Card>}
+            <Card>
+              <h2>GitOps pipelines — local (#82)</h2>
+              <p><small>Intent JSON in the built-in Git repo → spine changeset + local ITSM change → both approvals → execute → verify. Local drivers only (noop/config-push/ansible-local); AWX/ServiceNow/NetBox/Gitea not required.</small></p>
+              {pipelines.length === 0
+                ? <p>No pipelines yet.</p>
+                : <table className="data-table"><thead><tr><th>Name</th><th>Status</th><th>Commit</th><th /></tr></thead>
+                  <tbody>{pipelines.map((pl) => (
+                    <tr key={pl.id}>
+                      <td>{pl.name}<br /><small>{pl.repo}:{pl.path}@{pl.ref}</small>
+                        {pl.lastError ? <><br /><small>{pl.lastError}</small></> : null}</td>
+                      <td><Badge tone={tone(pl.effectiveStatus ?? pl.status)}>{pl.effectiveStatus ?? pl.status}</Badge>
+                        {pl.itsmChange ? <><br /><small>{pl.itsmChange.number} · {pl.itsmChange.approvalState}</small></> : null}</td>
+                      <td>{pl.commit ? <code>{pl.commit.slice(0, 8)}…</code> : "—"}</td>
+                      <td>{canWrite ? <>
+                        <Button loading={busy} onClick={() => gitopsAct("gitopsReconcile", { id: pl.id }, "Reconciled: awaiting approval")}>Reconcile</Button>{" "}
+                        <Button loading={busy} onClick={() => gitopsAct("gitopsExecute", { id: pl.id }, "Executed")}>Execute</Button>
+                      </> : null}</td>
+                    </tr>))}</tbody></table>}
+              {canWrite ? <>
+                <TextField id="gitops-name" label="Pipeline name" required value={pipeName}
+                  onChange={(e: any) => setPipeName(e.target.value)} />
+                <TextField id="gitops-repo" label="Built-in Git repo (slug)" required value={pipeRepo}
+                  onChange={(e: any) => setPipeRepo(e.target.value)} />
+                <TextField id="gitops-path" label="Intent path" required value={pipePath}
+                  onChange={(e: any) => setPipePath(e.target.value)} />
+                <TextField id="gitops-ref" label="Ref" value={pipeRef}
+                  onChange={(e: any) => setPipeRef(e.target.value)} />
+                <div style={{ marginTop: 12 }}>
+                  <Button variant="primary" loading={busy} onClick={() => {
+                    if (!pipeName.trim() || !pipeRepo.trim() || !pipePath.trim()) { toast.error("Name, repo and path required"); return; }
+                    void gitopsAct("gitopsPipelineCreate",
+                      { name: pipeName.trim(), repo: pipeRepo.trim(), path: pipePath.trim(), ref: pipeRef.trim() || "main" },
+                      "Pipeline created");
+                    setPipeName("");
+                  }}>Create pipeline</Button>
+                </div>
+              </> : null}
+            </Card>
             <Card>
               <h2>Device leases ({leases.length})</h2>
               {leases.length === 0 ? <p>No active leases.</p>

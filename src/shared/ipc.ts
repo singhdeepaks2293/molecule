@@ -1131,6 +1131,12 @@ export type MoleculeMethod =
   | "spine.journal.list"
   | "spine.reconcile"
   | "spine.driver.list"
+  | "gitops.pipeline.create"
+  | "gitops.pipeline.list"
+  | "gitops.pipeline.get"
+  | "gitops.reconcile"
+  | "gitops.execute"
+  | "gitops.status"
   | "adapter.type.list"
   | "adapter.list"
   | "adapter.get"
@@ -1904,6 +1910,12 @@ export interface MoleculeApi {
   spineJournalList(req: any): Promise<ApiResult<any>>;
   spineReconcile(req: any): Promise<ApiResult<any>>;
   spineDriverList(req: any): Promise<ApiResult<any>>;
+  gitopsPipelineCreate(req: any): Promise<ApiResult<any>>;
+  gitopsPipelineList(req: any): Promise<ApiResult<any>>;
+  gitopsPipelineGet(req: any): Promise<ApiResult<any>>;
+  gitopsReconcile(req: any): Promise<ApiResult<any>>;
+  gitopsExecute(req: any): Promise<ApiResult<any>>;
+  gitopsStatus(req: any): Promise<ApiResult<any>>;
   adapterTypeList(req: any): Promise<ApiResult<any>>;
   adapterList(req: any): Promise<ApiResult<any>>;
   adapterGet(req: any): Promise<ApiResult<any>>;

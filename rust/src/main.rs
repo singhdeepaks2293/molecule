@@ -18,6 +18,7 @@ mod engine;
 mod error;
 mod events;
 mod git;
+mod gitops;
 mod handlers;
 mod inventory;
 mod itsm;

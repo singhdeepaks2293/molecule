@@ -1079,6 +1079,32 @@ pub fn read_pinned(e: &Engine, repo_ident: &str, commit: &str, path: &str) -> Re
     Ok(json!({"repo": repo.slug, "commit": sha, "path": path, "content": v["content"], "size": v["size"]}))
 }
 
+/// Internal (no session): resolve a repo ident + ref to
+/// (repo_id, slug, pinned commit sha). Callers (e.g. gitops
+/// reconcile) must enforce their own session/permission first;
+/// the returned sha is then pinned for `read_pinned`.
+pub fn resolve_ref(e: &Engine, repo_ident: &str, refname: &str)
+    -> Result<(String, String, String), ApiError> {
+    let repo = find_repo(e, repo_ident)?;
+    if repo.state == "quarantined" {
+        return Err(ApiError::validation("repository not found"));
+    }
+    let b = broker()?;
+    let sha = resolve_commit(&b, &repo, refname)?;
+    Ok((repo.id, repo.slug, sha))
+}
+
+/// Internal (no session): repo existence/state summary for
+/// callers that pin a repo (gitops pipeline create).
+pub fn repo_summary(e: &Engine, repo_ident: &str) -> Result<Value, ApiError> {
+    let repo = find_repo(e, repo_ident)?;
+    if repo.state == "quarantined" {
+        return Err(ApiError::validation("repository not found"));
+    }
+    Ok(json!({"id": repo.id, "slug": repo.slug,
+              "defaultBranch": repo.default_branch, "state": repo.state}))
+}
+
 const COMMIT_FMT: &str = "%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%cn%x1f%ce%x1f%cI%x1f%s%x1f%b%x1e";
 
 fn parse_commits(out: &[u8]) -> Vec<Value> {
