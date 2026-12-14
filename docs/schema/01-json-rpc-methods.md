@@ -532,6 +532,7 @@ Handler locations are the handler function definition (`file:line`); for inline 
 | `relay.group.suspend` | `relay::rpc_group_suspend` — `rust/src/relay.rs:4524` | `relay:manage` |
 | `relay.health` | `relay::rpc_health` — `rust/src/relay.rs:3839` | `relay:read` |
 | `relay.hostkey.list` | `relay::rpc_hostkey_list` — `rust/src/relay.rs:4981` | `relay:read` |
+| `relay.hostkey.revoke` | `relay::rpc_hostkey_revoke` — `rust/src/relay.rs` | `relay:hostkey_trust` |
 | `relay.hostkey.rotate` | `relay::rpc_hostkey_rotate` — `rust/src/relay.rs:5021` | `relay:hostkey_trust` |
 | `relay.hostkey.trust` | `relay::rpc_hostkey_trust` — `rust/src/relay.rs:4913` | `relay:hostkey_trust` |
 | `relay.job.cancel` | `relay::rpc_job_cancel` — `rust/src/relay.rs:4148` | `relay:submit` |

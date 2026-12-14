@@ -326,7 +326,7 @@ class Worker:
                 capability=capability,
                 endpoint=endpoint,
                 credential=credential,
-                expected_host_key=msg["expectedHostKey"],
+                expected_host_key={**msg["expectedHostKey"], "trusted": msg.get("expectedHostKeys") or [msg["expectedHostKey"]]},
                 limits=limits,
                 ci_id=ci_id,
                 platform=platform,

@@ -93,6 +93,7 @@ const METHOD_MAP: Record<
   trustRelayHostKey: "relay.hostkey.trust",
   listRelayHostKeys: "relay.hostkey.list",
   rotateRelayHostKey: "relay.hostkey.rotate",
+  revokeRelayHostKey: "relay.hostkey.revoke",
   listRelayEvidence: "relay.evidence.list",
   getRelayEvidence: "relay.evidence.get",
   getRelayEvidenceChunk: "relay.evidence.getChunk",

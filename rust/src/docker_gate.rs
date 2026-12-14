@@ -1971,6 +1971,7 @@ pub const WRITE_METHODS: &[&str] = &[
     "relay.node.revoke",
     "relay.hostkey.trust",
     "relay.hostkey.rotate",
+    "relay.hostkey.revoke",
     "relay.evidence.delete",
     "relay.endpoint.create",
     "relay.endpoint.update",

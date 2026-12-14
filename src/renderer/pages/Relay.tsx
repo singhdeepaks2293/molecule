@@ -228,7 +228,7 @@ const NOT_IN_STEP_16: { name: string; reason: string }[] = [
 
   {
     name: "Host-key rotation & evidence deletion",
-    reason: "relay.hostkey.rotate and relay.evidence.delete exist in the API contract but are not offered by this build — trust and list only.",
+    reason: "relay.hostkey.rotate and relay.evidence.delete exist in the API contract but are not offered by this build — trust, list and revoke only.",
   },
   {
     name: "Group & node administration",
@@ -280,6 +280,9 @@ export function RelayPage() {
   const [trustHost, setTrustHost] = useState("");
   const [trustFingerprint, setTrustFingerprint] = useState("");
   const [trustEndpointId, setTrustEndpointId] = useState("");
+  const [trustAlgorithm, setTrustAlgorithm] = useState("ecdsa-sha2-nistp256");
+  const [revokeKey, setRevokeKey] = useState<RelayHostKey | null>(null);
+  const [revokeBusy, setRevokeBusy] = useState(false);
   const [confirmTrust, setConfirmTrust] = useState(false);
   const [trustBusy, setTrustBusy] = useState(false);
 
@@ -504,6 +507,7 @@ export function RelayPage() {
       host: trustHost.trim(),
       fingerprint: trustFingerprint.trim(),
       ...(trustEndpointId.trim() ? { endpointId: trustEndpointId.trim() } : {}),
+      algorithm: trustAlgorithm,
     });
     setTrustBusy(false);
     setConfirmTrust(false);
@@ -516,6 +520,17 @@ export function RelayPage() {
     setTrustHost("");
     setTrustFingerprint("");
     setTrustEndpointId("");
+    await load();
+  };
+
+  const revokeHostKey = async () => {
+    if (!revokeKey) return;
+    setRevokeBusy(true);
+    const res = await getApi().revokeRelayHostKey({ hostKeyId: revokeKey.id });
+    setRevokeBusy(false);
+    setRevokeKey(null);
+    if (!res.ok) { notify("error", res.error.message); return; }
+    notify("success", `Host key revoked for ${res.data.host} — it no longer matches at dispatch.`);
     await load();
   };
 
@@ -896,6 +911,12 @@ export function RelayPage() {
                 emptyTitle="No trusted host keys"
                 emptyDescription="The engine returned no trusted host keys. Trusting a key requires typing its fingerprint exactly — a host key is never auto-accepted."
               />
+              {hostKeys.map((k) => (
+                <p key={k.id} className="form-note">
+                  <code>{k.host}</code> {k.algorithm ?? ""} <code>{k.fingerprint}</code>{" "}
+                  <Button disabled={!canTrustHostKey} onClick={() => setRevokeKey(k)}>Revoke</Button>
+                </p>
+              ))}
               <p style={{ marginTop: 12 }}>
                 <Button
                   disabled={!canTrustHostKey}
@@ -906,7 +927,7 @@ export function RelayPage() {
                 </Button>{" "}
                 <Button
                   disabled
-                  title="Host-key rotation (relay.hostkey.rotate) is not offered by this build — trust and list only."
+                  title="Host-key rotation (relay.hostkey.rotate) is not offered by this build — trust, list and revoke only."
                 >
                   Rotate host key
                 </Button>
@@ -914,7 +935,7 @@ export function RelayPage() {
               <p className="form-note">
                 Rotation is not offered in Step 16:{" "}
                 <code>relay.hostkey.rotate</code> exists in the API
-                contract but this build offers trust and list only.
+                contract but this build offers trust, list and revoke only. A job accepts a presented key matching ANY trusted entry for its endpoint.
               </p>
             </>
           )}
@@ -1192,6 +1213,14 @@ export function RelayPage() {
             autoComplete="off"
             required
           />
+          <Select
+            id="relay-trust-algorithm"
+            label="Algorithm"
+            hint="Must equal the presented key type (ssh-keygen -l shows it, e.g. ECDSA). A wrong algorithm never matches."
+            value={trustAlgorithm}
+            options={["ecdsa-sha2-nistp256", "ssh-ed25519", "ssh-rsa", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"]}
+            onChange={(e) => setTrustAlgorithm(e.target.value)}
+          />
           <TextField
             id="relay-trust-endpoint"
             label="Endpoint ref (optional)"
@@ -1228,6 +1257,15 @@ export function RelayPage() {
         loading={trustBusy}
         onConfirm={() => void trustHostKey()}
         onCancel={() => setConfirmTrust(false)}
+      />
+      <ConfirmDialog
+        open={revokeKey !== null}
+        title="Revoke this host key?"
+        description={<p>Host: <code>{revokeKey?.host}</code><br />Fingerprint: <code>{revokeKey?.fingerprint}</code><br />Revoked keys stop matching immediately; SSH jobs then fail closed until another trusted key matches.</p>}
+        confirmLabel="Revoke host key"
+        loading={revokeBusy}
+        onConfirm={() => void revokeHostKey()}
+        onCancel={() => setRevokeKey(null)}
       />
 
       {evidenceView ? (

@@ -185,6 +185,13 @@ def validate_job_message(msg: Any) -> tuple[bool, Optional[str], dict[str, Any]]
     expected = msg.get("expectedHostKey")
     if not isinstance(expected, dict) or "algorithm" not in expected or "fingerprint" not in expected:
         return False, "missing-field", {"missingField": "expectedHostKey.algorithm/fingerprint"}
+    trusted = msg.get("expectedHostKeys")
+    if trusted is not None and (
+        not isinstance(trusted, list)
+        or not trusted
+        or any(not isinstance(k, dict) or "algorithm" not in k or "fingerprint" not in k for k in trusted)
+    ):
+        return False, "missing-field", {"missingField": "expectedHostKeys[].algorithm/fingerprint"}
     allowed = msg.get("allowedTargets")
     if not isinstance(allowed, list) or not allowed:
         return False, "missing-field", {"missingField": "allowedTargets"}

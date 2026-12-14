@@ -2805,8 +2805,7 @@ struct ResolvedTarget {
     transport: String,
     tls_verify: bool,
     platform: String,
-    host_key_algorithm: String,
-    host_key_fingerprint: String,
+    host_keys: Vec<(String, String)>,
     credential_id: String,
     credential_value: Zeroizing<Vec<u8>>,
     username: String,
@@ -3039,25 +3038,28 @@ fn resolve_target(
     // Trust one with relay.hostkey.trust first.
     // Non-SSH transports have no SSH host key: tcp-cli is a lab
     // console, eapi is TLS. SSH still requires a trusted pin.
-    let host_key: (String, String) = if transport != "ssh" {
-        ("none".to_string(), "none".to_string())
+    // ALL trusted keys for the endpoint travel with the job: a device
+    // may present any one of them (key rotation overlap, multiple
+    // algorithms). The worker accepts a fingerprint match against
+    // ANY trusted entry, never an untrusted one.
+    let host_keys: Vec<(String, String)> = if transport != "ssh" {
+        vec![("none".to_string(), "none".to_string())]
     } else {
-        engine
-        .conn
-        .query_row(
-            "SELECT algorithm, fingerprint FROM relay_host_keys WHERE endpoint_id = ?1 AND state = 'trusted' ORDER BY created_at DESC LIMIT 1",
-            params![endpoint_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )
-        .optional()
-        .map_err(ApiError::from)?
-        .ok_or_else(|| {
-            ApiError::validation(format!(
+        let mut stmt = engine.conn.prepare(
+            "SELECT algorithm, fingerprint FROM relay_host_keys WHERE endpoint_id = ?1 AND state = 'trusted' ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![endpoint_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }).map_err(ApiError::from)?;
+        let mut keys = Vec::new();
+        for r in rows { keys.push(r.map_err(ApiError::from)?); }
+        if keys.is_empty() {
+            return Err(ApiError::validation(format!(
                 "NO_TRUSTED_HOST_KEY: relay target CI '{ci_id}' endpoint '{endpoint_id}' has no trusted host key (trust one with relay.hostkey.trust first); the worker refuses jobs without an expected host key"
-            ))
-        })?
+            )));
+        }
+        keys
     };
-    let (host_key_algorithm, host_key_fingerprint) = host_key;
     // Resolve the credential reference through the secrets path
     // (AES-256-GCM); the plaintext lives in Core memory only, for
     // this dispatch, and is never logged, evented, or stored.
@@ -3088,8 +3090,7 @@ fn resolve_target(
         transport,
         tls_verify,
         platform,
-        host_key_algorithm,
-        host_key_fingerprint,
+        host_keys,
         credential_id,
         credential_value,
         username,
@@ -3181,7 +3182,8 @@ fn build_job_message(
         // all of them. `limits` mirrors the envelope timeouts.
         "credential": {"username": target.username, "kind": target.credential_kind, "password": credential_value},
         "endpoint": {"address": target.address, "port": target.port, "kind": target.kind, "transport": target.transport, "tlsVerify": target.tls_verify, "platform": target.platform},
-        "expectedHostKey": {"algorithm": target.host_key_algorithm, "fingerprint": target.host_key_fingerprint},
+        "expectedHostKey": {"algorithm": target.host_keys[0].0, "fingerprint": target.host_keys[0].1},
+        "expectedHostKeys": target.host_keys.iter().map(|(a, f)| json!({"algorithm": a, "fingerprint": f})).collect::<Vec<_>>(),
         "allowedTargets": allowed_targets,
         "limits": {"connectTimeoutS": CONNECT_TIMEOUT_SECS, "perCommandReadTimeoutS": PER_COMMAND_READ_SECS, "maxTargets": MAX_TARGETS_PER_JOB},
         "evidenceDir": evidence_dir,
@@ -6634,6 +6636,33 @@ pub fn rpc_hostkey_rotate(engine: &Engine, params: &Value) -> Result<Value, ApiE
         Ok(())
     })?;
     load_hostkey(engine, &id)
+}
+
+/// `relay.hostkey.revoke` — Admin only (`relay:hostkey_trust`).
+/// Revokes one trusted key (row kept for audit, state='revoked');
+/// it immediately stops matching at dispatch. Idempotent for an
+/// already-revoked key.
+pub fn rpc_hostkey_revoke(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
+    let ctx = engine.require_session(params, "relay.hostkey.revoke", Some(PERM_RELAY_HOSTKEY_TRUST))?;
+    let id = p_opt(params, "id").or_else(|| p_opt(params, "hostKeyId"))
+        .ok_or_else(|| ApiError::validation("id (host key id) is required"))?;
+    let row: Option<(String, String)> = engine.conn.query_row(
+        "SELECT endpoint_id, state FROM relay_host_keys WHERE id = ?1", params![id],
+        |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(ApiError::from)?;
+    let (endpoint_id, state) = row.ok_or_else(|| ApiError::validation(format!("Host key not found: {id}")))?;
+    if state == "trusted" {
+        let now = now_str(); let id_o = id.clone(); let ep_o = endpoint_id.clone(); let ctx_o = ctx.clone();
+        in_tx(engine, |engine| {
+            engine.conn.execute("UPDATE relay_host_keys SET state = 'revoked', revoked_at = ?1, revoked_by = ?2 WHERE id = ?3 AND state = 'trusted'",
+                params![now, ctx_o.username, id_o]).map_err(ApiError::from)?;
+            audit_row(&engine.conn, &ctx_o.username, "relay.hostkey.revoke", &id_o, "success",
+                &format!("host key revoked for endpoint {ep_o}"))?;
+            Ok(())
+        })?;
+    }
+    let mut out = load_hostkey(engine, &id)?;
+    out["state"] = json!("revoked");
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------

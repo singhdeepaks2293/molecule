@@ -41,6 +41,7 @@ export function RelayE2E({ onChanged }: { onChanged: () => void }) {
   const [creds, setCreds] = useState<RelayCredentialRef[]>([]);
   const [ciId, setCiId] = useState(""); const [address, setAddress] = useState("");
   const [port, setPort] = useState("2200"); const [transport, setTransport] = useState("tcp-cli");
+  const [tlsVerify, setTlsVerify] = useState(true);
   const [kind, setKind] = useState("management"); const [secretRef, setSecretRef] = useState("");
   const [username, setUsername] = useState("molecule"); const [platform, setPlatform] = useState("eos");
   const [template, setTemplate] = useState<string>("collect");
@@ -107,21 +108,27 @@ export function RelayE2E({ onChanged }: { onChanged: () => void }) {
         <Select id="e2e-ci" label="Target CI (by name)" value={ciId} options={cis.map((x) => ({ value: x.id, label: `${x.name} (${x.number}, ${x.lifecycleState})` }))} onChange={(e) => setCiId(e.target.value)} />
         <TextField id="e2e-addr" label="Address" hint="e.g. 172.24.23.4" value={address} onChange={(e) => setAddress(e.target.value)} />
         <TextField id="e2e-port" label="Port" value={port} onChange={(e) => setPort(e.target.value)} />
-        <Select id="e2e-transport" label="Transport" value={transport} options={["tcp-cli", "ssh", "eapi"]} onChange={(e) => setTransport(e.target.value)} />
+        <Select id="e2e-transport" label="Transport" value={transport} options={["tcp-cli", "ssh", "eapi"]} onChange={(e) => { setTransport(e.target.value); if (e.target.value !== "eapi") setTlsVerify(true); }} />
+        {transport === "eapi" ? (
+          <label className="form-note" title="TLS certificate verification for eAPI. Uncheck only for a lab device with a self-signed certificate — the engine refuses tlsVerify:false for other transports.">
+            <input id="e2e-tls-verify" type="checkbox" checked={tlsVerify} onChange={(e) => setTlsVerify(e.target.checked)} />{" "}
+            Verify TLS certificate (eAPI){tlsVerify ? "" : " — OFF: lab self-signed opt-out"}
+          </label>
+        ) : null}
         <TextField id="e2e-kind" label="Kind" value={kind} onChange={(e) => setKind(e.target.value)} />
         <Select id="e2e-platform" label="Platform" value={platform} options={["eos", "ios-xe", "fortios"]} onChange={(e) => setPlatform(e.target.value)} />
         <Select id="e2e-secret" label="Vault secret (by name)" value={secretRef} options={secrets.map((x) => ({ value: x.id, label: `${x.name} (${x.kind})` }))} onChange={(e) => setSecretRef(e.target.value)} />
         <TextField id="e2e-user" label="Device username" value={username} onChange={(e) => setUsername(e.target.value)} />
       </div>
       <p style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
-        <Button disabled={busy || !ciId || !address} onClick={() => void run("Endpoint created", () => getApi().createRelayEndpoint({ ciId, kind, address, port: Number(port) || 22, transport, isPrimary: true }))}>Create endpoint</Button>
+        <Button disabled={busy || !ciId || !address} onClick={() => void run("Endpoint created", () => getApi().createRelayEndpoint({ ciId, kind, address, port: Number(port) || 22, transport, tlsVerify: transport === "eapi" ? tlsVerify : true, isPrimary: true }))}>Create endpoint</Button>
         <Button disabled={busy || !ciId || !secretRef} onClick={() => void run("Credential bound", () => getApi().setRelayCredential({ ciId, secretRef, username, kind: "password", privilege: "enable" }))}>Bind credential</Button>
         <Button disabled={busy || !ciId} onClick={() => void run("Platform facts set", () => getApi().setRelayPlatformFacts({ ciId, platform }))}>Set platform</Button>
         <Button disabled={busy || !ciId} onClick={() => void run("Credentials listed", async () => { const r = await getApi().listRelayCredentials(ciId); if (r.ok) setCreds(r.data); return r; })}>List credentials</Button>
         <Button disabled={busy || !ciId} onClick={() => void run(`Assigned to ${E2E_RELAY_GROUP}`, ensureGroup)}>Assign to {E2E_RELAY_GROUP}</Button>
         <Button disabled={busy} onClick={() => void run("Worker started", () => getApi().startRelayWorker())}>Start worker</Button>
       </p>
-      <p className="form-note">Endpoints {endpoints.length}: {endpoints.map((e) => `${e.address ?? e.host ?? "unknown"}:${e.port} ${e.transport} (${e.state})`).join(", ") || "none"}</p>
+      <p className="form-note">Endpoints {endpoints.length}: {endpoints.map((e) => `${e.address ?? e.host ?? "unknown"}:${e.port} ${e.transport}${e.transport === "eapi" ? ` tlsVerify=${e.tlsVerify === false ? "false (lab opt-out)" : "true"}` : ""} (${e.state})`).join(", ") || "none"}</p>
       <p className="form-note">Credentials {creds.length} (refs only){creds.length ? `: ${creds.map((c) => `${c.kind ?? "credential"}/${c.state ?? "?"}`).join(", ")}` : ""} · Platform capabilities {caps.length}</p>
       <p className="form-note">Relay group: {groups.find((g) => g.memberNodeIds?.includes(ciId))?.name ?? "none — auto-assigned to rg-lab on submit"}</p>
       {endpoints.map((e) => <p key={e.id}><code>{e.id}</code> {e.ciId} <Button disabled={busy} onClick={() => void run("Endpoint retired", () => getApi().retireRelayEndpoint({ endpointId: e.id, reason: "E2E retire" }))}>Retire</Button></p>)}

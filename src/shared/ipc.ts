@@ -1314,6 +1314,7 @@ export type MoleculeMethod =
   | "relay.hostkey.trust"
   | "relay.hostkey.list"
   | "relay.hostkey.rotate"
+  | "relay.hostkey.revoke"
   | "relay.evidence.list"
   | "relay.evidence.get"
   | "relay.evidence.getChunk"
@@ -2030,14 +2031,15 @@ export interface MoleculeApi {
   getRelayNode(req: { sessionId: string; nodeId: string }): Promise<ApiResult<RelayNode>>;
   suspendRelayNode(req: { sessionId: string; nodeId: string; reason?: string }): Promise<ApiResult<RelayNode>>;
   revokeRelayNode(req: { sessionId: string; nodeId: string; reason?: string }): Promise<ApiResult<RelayNode>>;
-  trustRelayHostKey(req: { sessionId: string; host: string; fingerprint: string; endpointId?: string }): Promise<ApiResult<RelayHostKey>>;
+  trustRelayHostKey(req: { sessionId: string; host: string; fingerprint: string; endpointId?: string; algorithm?: string }): Promise<ApiResult<RelayHostKey>>;
   listRelayHostKeys(req: { sessionId: string; host?: string }): Promise<ApiResult<RelayHostKey[]>>;
-  rotateRelayHostKey(req: { sessionId: string; hostKeyId: string; fingerprint: string }): Promise<ApiResult<RelayHostKey>>;
+  rotateRelayHostKey(req: { sessionId: string; hostKeyId: string; fingerprint: string; algorithm?: string }): Promise<ApiResult<RelayHostKey>>;
+  revokeRelayHostKey(req: { sessionId: string; hostKeyId: string }): Promise<ApiResult<RelayHostKey>>;
   listRelayEvidence(req: { sessionId: string; jobId?: string; recordType?: string; recordId?: string; limit?: number; offset?: number }): Promise<ApiResult<RelayEvidenceListResponse>>;
   getRelayEvidence(req: { sessionId: string; evidenceId: string }): Promise<ApiResult<RelayEvidence>>;
   getRelayEvidenceChunk(req: { sessionId: string; evidenceId: string; offset: number; length?: number }): Promise<ApiResult<RelayEvidenceChunk>>;
   deleteRelayEvidence(req: { sessionId: string; evidenceId: string }): Promise<ApiResult<{ id: string; deleted: boolean }>>;
-  createRelayEndpoint(req: { sessionId: string; ciId: string; kind: string; address: string; port?: number; transport?: string; isPrimary?: boolean }): Promise<ApiResult<RelayEndpoint>>;
+  createRelayEndpoint(req: { sessionId: string; ciId: string; kind: string; address: string; port?: number; transport?: string; tlsVerify?: boolean; isPrimary?: boolean }): Promise<ApiResult<RelayEndpoint>>;
   listRelayEndpoints(req: { sessionId: string; ciId?: string; kind?: string; state?: string }): Promise<ApiResult<RelayEndpoint[]>>;
   getRelayEndpoint(req: { sessionId: string; endpointId: string }): Promise<ApiResult<RelayEndpoint>>;
   updateRelayEndpoint(req: { sessionId: string; endpointId: string; address?: string; port?: number; transport?: string; kind?: string; isPrimary?: boolean; state?: string }): Promise<ApiResult<RelayEndpoint>>;
@@ -4267,6 +4269,7 @@ export interface RelayHostKey {
   trustedBy?: string | null;
   trustedAt?: string;
   endpointId?: string | null;
+  state?: string;
 }
 
 /** One evidence record (GIVEN shape for `relay.evidence.get`).
@@ -4307,7 +4310,7 @@ export interface RelayEvidenceChunk {
 /** One Relay endpoint (device connection record). */
 export interface RelayEndpoint {
   id: string; ciId: string; kind: string; address: string; host?: string;
-  port?: number | null; transport?: string; isPrimary?: boolean;
+  port?: number | null; transport?: string; tlsVerify?: boolean; isPrimary?: boolean;
   state?: string; createdAt?: string;
 }
 

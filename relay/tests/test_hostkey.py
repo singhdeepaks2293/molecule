@@ -102,3 +102,25 @@ def test_known_hosts_line_standard_and_nonstandard_port():
     assert line.startswith("10.0.0.10 ssh-ed25519 ")
     line2 = known_hosts_line("10.0.0.10", 2222, key)
     assert line2.startswith("[10.0.0.10]:2222 ssh-ed25519 ")
+
+
+def test_verify_presented_key_any_trusted_match():
+    key = FakeKey(name="ecdsa-sha2-nistp256")
+    verify_presented_key(
+        {"algorithm": "ssh-ed25519", "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+         "trusted": [
+             {"algorithm": "ssh-ed25519", "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+             {"algorithm": "ecdsa-sha2-nistp256", "fingerprint": "SHA256:" + sha256_fingerprint_b64(key)},
+         ]},
+        key,
+    )
+    try:
+        verify_presented_key(
+            {"algorithm": "ssh-ed25519", "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+             "trusted": [{"algorithm": "ssh-ed25519", "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]},
+            key,
+        )
+    except HostKeyMismatch:
+        pass
+    else:
+        raise AssertionError("expected HostKeyMismatch when no trusted entry matches")

@@ -78,17 +78,27 @@ def verify_presented_key(expected: dict[str, Any], key: Any) -> None:
     ``expected`` is the job message's ``expectedHostKey``:
     ``{"algorithm": ..., "fingerprint": ...}``.
     """
-    algorithm = expected.get("algorithm")
-    fingerprint = expected.get("fingerprint")
-    if not isinstance(algorithm, str) or not isinstance(fingerprint, str):
-        raise HostKeyMismatch("expectedHostKey is malformed")
+    # Any trusted match: the job may carry every trusted key for the
+    # endpoint (rotation overlap / multiple algorithms) in
+    # expected["trusted"]; the presented key must match ONE entry
+    # exactly (algorithm + fingerprint). No match = mismatch.
+    candidates = expected.get("trusted")
+    if not isinstance(candidates, list) or not candidates:
+        candidates = [expected]
     presented_algorithm = key.get_name()
-    if presented_algorithm != algorithm:
-        raise HostKeyMismatch(
-            "host key algorithm mismatch: expected %s, presented %s" % (algorithm, presented_algorithm)
-        )
-    if not fingerprint_matches(fingerprint, key):
-        raise HostKeyMismatch("host key fingerprint mismatch for algorithm %s" % algorithm)
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        algorithm = cand.get("algorithm")
+        fingerprint = cand.get("fingerprint")
+        if not isinstance(algorithm, str) or not isinstance(fingerprint, str):
+            continue
+        if presented_algorithm == algorithm and fingerprint_matches(fingerprint, key):
+            return
+    raise HostKeyMismatch(
+        "host key mismatch: presented %s matches no trusted key (%d trusted)"
+        % (presented_algorithm, len(candidates))
+    )
 
 
 def known_hosts_line(address: str, port: int, key: Any) -> str:

@@ -44,7 +44,7 @@ Dispatched in `rust/src/handlers.rs:963–1010`, implemented in
 | Jobs | `relay.job.submit`, `relay.job.get`, `relay.job.list`, `relay.job.cancel` | submit/cancel `relay:submit`; get/list `relay:read` |
 | Groups | `relay.group.create`, `relay.group.list`, `relay.group.get`, `relay.group.addMember`, `relay.group.removeMember`, `relay.group.suspend`, `relay.group.revoke` | create/add/remove/suspend/revoke `relay:manage`; list/get `relay:read` |
 | Nodes | `relay.node.register`, `relay.node.list`, `relay.node.get`, `relay.node.suspend`, `relay.node.revoke` | register/suspend/revoke `relay:manage`; list/get `relay:read` |
-| Host keys | `relay.hostkey.trust`, `relay.hostkey.list`, `relay.hostkey.rotate` | trust/rotate `relay:hostkey_trust`; list `relay:read` |
+| Host keys | `relay.hostkey.trust`, `relay.hostkey.list`, `relay.hostkey.rotate`, `relay.hostkey.revoke` | trust/rotate/revoke `relay:hostkey_trust`; list `relay:read` |
 | Evidence | `relay.evidence.list`, `relay.evidence.get`, `relay.evidence.getChunk`, `relay.evidence.delete` | all `relay:evidence_read` |
 | Endpoints | `relay.endpoint.create`, `relay.endpoint.list`, `relay.endpoint.get`, `relay.endpoint.update`, `relay.endpoint.retire` | create/update/retire `relay:manage`; list/get `relay:read` |
 | Devices | `relay.device.setPlatformFacts`, `relay.device.getPlatformFacts`, `relay.device.setCredential`, `relay.device.listCredentials`, `relay.device.revokeCredential`, `relay.device.rotateCredential`, `relay.device.compareBaseline` | set*/setCredential/revoke/rotate `relay:manage`; get*/list/compare `relay:read` |
@@ -232,6 +232,7 @@ Job-message top level (`JOB_MESSAGE_REQUIRED_FIELDS`: `envelope`,
   "credential": {"username": "<user>", "kind": "<credential kind>", "password": "<cleartext value, pipe-only>"},
   "endpoint": {"address": "<ip/host>", "port": 22, "kind": "<endpoint kind>", "transport": "ssh", "platform": "ios-xe|eos|fortios"},
   "expectedHostKey": {"algorithm": "ssh-ed25519|...", "fingerprint": "<SHA256:<b64> or MD5 colon-hex>"},
+  "expectedHostKeys": [{"algorithm": "...", "fingerprint": "..."}],
   "allowedTargets": ["<ci id>", "..."],
   "limits": {"connectTimeoutS": 15, "perCommandReadTimeoutS": 60, "maxTargets": 20},
   "evidenceDir": "<data-dir>/evidence-buffer/<job-id>",
@@ -753,8 +754,11 @@ enable-failure exception class; no Netmiko-specific SSH exception).
 - Netmiko's default (`AutoAddPolicy`) is never acceptable. The worker
   pre-checks the presented host key **before auth** with a bare paramiko
   `Transport` (`start_client()` — handshake/key-exchange only, no auth):
-  `get_remote_server_key()` must match the job message's
-  `expectedHostKey: {algorithm, fingerprint}`. Algorithm must equal the
+  `get_remote_server_key()` must match ANY entry of the job message's
+  `expectedHostKeys` (all trusted keys for the endpoint;
+  `expectedHostKey` is the newest, kept for compatibility). Each entry
+  is `{algorithm, fingerprint}` and both must match that entry.
+  Algorithm must equal the
   presented key's type (`ssh-rsa`, `ssh-ed25519`,
   `ecdsa-sha2-nistp256`, …). Fingerprint formats accepted: MD5 hex
   colon-separated (`aa:bb:…`, paramiko `get_fingerprint()`), or
@@ -785,6 +789,12 @@ enable-failure exception class; no Netmiko-specific SSH exception).
   required, `algorithm` default `ssh-ed25519`, `id` alias `hostKeyId`;
   revokes the old key and trusts the new one — exact rotation semantics
   not traced in this pass, see Not documented).
+  `relay.hostkey.revoke` (`id` alias `hostKeyId`) revokes one trusted
+  key (row kept, audited; idempotent); revoked keys never match.
+  The trust GUI offers an algorithm selector (default
+  `ecdsa-sha2-nistp256`) and per-key Revoke. eAPI endpoints carry
+  `tlsVerify` (default true; GUI checkbox, lab self-signed opt-out
+  only, engine refuses `false` for non-eAPI transports).
   A submit is refused `NO_TRUSTED_HOST_KEY` when the target endpoint
   has no trusted host key ("trust one with `relay.hostkey.trust` first;
   the worker refuses jobs without an expected host key").

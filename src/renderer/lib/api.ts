@@ -971,6 +971,7 @@ export interface RendererApi {
   trustRelayHostKey(req: Omit<Parameters<MoleculeApi["trustRelayHostKey"]>[0], "sessionId">): Promise<ApiResult<RelayHostKey>>;
   listRelayHostKeys(host?: string): Promise<ApiResult<RelayHostKey[]>>;
   rotateRelayHostKey(req: Omit<Parameters<MoleculeApi["rotateRelayHostKey"]>[0], "sessionId">): Promise<ApiResult<RelayHostKey>>;
+  revokeRelayHostKey(req: Omit<Parameters<MoleculeApi["revokeRelayHostKey"]>[0], "sessionId">): Promise<ApiResult<RelayHostKey>>;
   listRelayEvidence(filters?: Omit<Parameters<MoleculeApi["listRelayEvidence"]>[0], "sessionId">): Promise<ApiResult<RelayEvidenceListResponse>>;
   getRelayEvidence(evidenceId: string): Promise<ApiResult<RelayEvidence>>;
   getRelayEvidenceChunk(req: Omit<Parameters<MoleculeApi["getRelayEvidenceChunk"]>[0], "sessionId">): Promise<ApiResult<RelayEvidenceChunk>>;
@@ -3692,6 +3693,12 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     rotateRelayHostKey: (req) =>
       authed<RelayHostKey>(null as unknown as RelayHostKey, async (s) => {
         const res = await bridge!.rotateRelayHostKey({ sessionId: s, ...req });
+        if (!res.ok) return fail(res.error.code, res.error.message);
+        return ok(res.data);
+      }),
+    revokeRelayHostKey: (req) =>
+      authed<RelayHostKey>(null as unknown as RelayHostKey, async (s) => {
+        const res = await bridge!.revokeRelayHostKey({ sessionId: s, ...req });
         if (!res.ok) return fail(res.error.code, res.error.message);
         return ok(res.data);
       }),

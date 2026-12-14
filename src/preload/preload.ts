@@ -1011,12 +1011,14 @@ const api: MoleculeApi = {
     invoke<RelayNode>("relay.node.suspend", { ...req }),
   revokeRelayNode: (req: { sessionId: string; nodeId: string; reason?: string }) =>
     invoke<RelayNode>("relay.node.revoke", { ...req }),
-  trustRelayHostKey: (req: { sessionId: string; host: string; fingerprint: string; endpointId?: string }) =>
+  trustRelayHostKey: (req: { sessionId: string; host: string; fingerprint: string; endpointId?: string; algorithm?: string }) =>
     invoke<RelayHostKey>("relay.hostkey.trust", { ...req }),
   listRelayHostKeys: (req: { sessionId: string; host?: string }) =>
     invoke<RelayHostKey[]>("relay.hostkey.list", { ...req }),
-  rotateRelayHostKey: (req: { sessionId: string; hostKeyId: string; fingerprint: string }) =>
+  rotateRelayHostKey: (req: { sessionId: string; hostKeyId: string; fingerprint: string; algorithm?: string }) =>
     invoke<RelayHostKey>("relay.hostkey.rotate", { ...req }),
+  revokeRelayHostKey: (req: { sessionId: string; hostKeyId: string }) =>
+    invoke<RelayHostKey>("relay.hostkey.revoke", { ...req }),
   listRelayEvidence: (req: { sessionId: string; jobId?: string; recordType?: string; recordId?: string; limit?: number; offset?: number }) =>
     invoke<RelayEvidenceListResponse>("relay.evidence.list", { ...req }),
   getRelayEvidence: (req: { sessionId: string; evidenceId: string }) =>
@@ -1025,7 +1027,7 @@ const api: MoleculeApi = {
     invoke<RelayEvidenceChunk>("relay.evidence.getChunk", { ...req }),
   deleteRelayEvidence: (req: { sessionId: string; evidenceId: string }) =>
     invoke<{ id: string; deleted: boolean }>("relay.evidence.delete", { ...req }),
-  createRelayEndpoint: (req: { sessionId: string; ciId: string; kind: string; address: string; port?: number; transport?: string; isPrimary?: boolean }) =>
+  createRelayEndpoint: (req: { sessionId: string; ciId: string; kind: string; address: string; port?: number; transport?: string; tlsVerify?: boolean; isPrimary?: boolean }) =>
     invoke<RelayEndpoint>("relay.endpoint.create", { ...req }),
   listRelayEndpoints: (req: { sessionId: string; ciId?: string; kind?: string; state?: string }) =>
     invoke<RelayEndpoint[]>("relay.endpoint.list", { ...req }),
