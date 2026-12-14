@@ -61,7 +61,10 @@ def fingerprint_matches(expected: str, key: Any) -> bool:
         return False
     if expected.upper().startswith("SHA256:"):
         presented = sha256_fingerprint_b64(key)
-        return _constant_time_compare(expected[7:], presented)
+        # ssh-keygen prints no padding; accept a padded copy too.
+        return _constant_time_compare(expected[7:].rstrip("="), presented)
+    if expected.upper().startswith("MD5:"):
+        expected = expected[4:]
     presented_md5 = md5_fingerprint_hex(key)
     return _constant_time_compare(expected.lower(), presented_md5.lower())
 
@@ -96,8 +99,8 @@ def verify_presented_key(expected: dict[str, Any], key: Any) -> None:
         if presented_algorithm == algorithm and fingerprint_matches(fingerprint, key):
             return
     raise HostKeyMismatch(
-        "host key mismatch: presented %s matches no trusted key (%d trusted)"
-        % (presented_algorithm, len(candidates))
+        "host key mismatch: presented %s SHA256:%s matches no trusted key (%d trusted)"
+        % (presented_algorithm, sha256_fingerprint_b64(key), len(candidates))
     )
 
 

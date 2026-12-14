@@ -62,6 +62,19 @@ def test_fingerprint_matches_both_formats():
     assert not fingerprint_matches("00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff", key)
 
 
+def test_sha256_fingerprint_matches_ssh_keygen_vector():
+    # Real ECDSA key; ssh-keygen -lf prints:
+    # 256 SHA256:R2ytczy9SjFZSMxMNNaj12YKsZGrhaRh2nZgy3PiVTg (ECDSA)
+    blob = base64.b64decode(
+        "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBK+cVIIfaBYS+5ekJLvPBm1fd1IaRpXUxkRweL5j9yFTmN+C66BTuuvkomI16U34CJ3FDV1axV0lRL0KsrV8k00="
+    )
+    key = FakeKey(name="ecdsa-sha2-nistp256", blob=blob)
+    assert sha256_fingerprint_b64(key) == "R2ytczy9SjFZSMxMNNaj12YKsZGrhaRh2nZgy3PiVTg"
+    assert fingerprint_matches("SHA256:R2ytczy9SjFZSMxMNNaj12YKsZGrhaRh2nZgy3PiVTg", key)
+    assert fingerprint_matches("SHA256:R2ytczy9SjFZSMxMNNaj12YKsZGrhaRh2nZgy3PiVTg=", key)
+    assert fingerprint_matches("MD5:" + md5_fingerprint_hex(key), key)
+
+
 def test_verify_presented_key_accepts_match():
     key = FakeKey()
     verify_presented_key(
