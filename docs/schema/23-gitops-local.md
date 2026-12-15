@@ -30,8 +30,13 @@ in `lastError` + journal).
   `awaiting_approval`. Nothing executes.
 - **Idempotency:** same pinned commit + same intent hash
   re-reconciled is a no-op (`idempotent:true`, no duplicate
-  changeset/ITSM change). A changed intent (new commit or edited
-  file) creates a **new** changeset + ITSM change; the previous
+  changeset/ITSM change). Commits Molecule itself makes to the
+  watched branch (running-config snapshots, scenario merge)
+  advance the stored `commit_sha`, so re-reconcile after a
+  completed execute stays idempotent instead of double-firing
+  (#95); an external commit still reconciles. A changed intent
+  (new commit or edited file) creates a **new** changeset + ITSM
+  change; the previous
   pair stays as history. If the changeset went `stale` (SoT
   baseline moved), re-reconcile replans + resubmits the **same**
   changeset (spine clears the old approval) back to the gate.

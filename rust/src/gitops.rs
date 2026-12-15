@@ -171,6 +171,26 @@ fn update_pipeline(e: &Engine, id: &str, sets: &[(&str, Value)]) -> Result<(), A
     Ok(())
 }
 
+/// #95: when Molecule itself commits to the branch a pipeline
+/// watches (running-config snapshot, scenario merge), advance the
+/// stored commit_sha to that commit. Otherwise HEAD moves past the
+/// reconciled commit while the intent file is unchanged, and the
+/// next reconcile falls through the commit+hash idempotency check
+/// and creates a duplicate changeset/ITSM change (or, for the VLAN
+/// scenario, errors on the SoT conflict gate). Only the watched
+/// branch counts: a pipeline pinned to a tag/SHA keeps its pinned
+/// commit (snapshots land on main, reconcile still resolves the
+/// pin). HEAD watches the default branch snapshot_phase uses.
+fn advance_commit_sha(e: &Engine, pipe: &Value, branch: &str, commit: &str)
+    -> Result<(), ApiError> {
+    let ref_name = pipe["ref"].as_str().unwrap_or("main");
+    if ref_name == branch || (ref_name == "HEAD" && branch == "main") {
+        update_pipeline(e, pipe["id"].as_str().unwrap_or_default(),
+            &[("commit_sha", json!(commit))])?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- pipeline CRUD
 fn pipeline_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let ctx = require(e, p, "gitops.pipeline.create", crate::spine::PERM_WRITE)?;
@@ -720,6 +740,15 @@ fn snapshot_phase(e: &Engine, ctx: &SessionCtx, pipe: &Value, phase: &str,
         pipe["id"].as_str().unwrap_or_default(), cs_id, itsm_number);
     let mut out = commit_snapshot(e, repo_slug, branch, &files, &message,
         pipe["id"].as_str().unwrap_or_default())?;
+    // #95: a committed snapshot advanced the watched branch;
+    // track it so re-reconcile stays idempotent. Unchanged =
+    // no commit created, HEAD did not move by our hand: leave
+    // commit_sha alone (an external commit must still reconcile).
+    if out["state"].as_str() == Some("committed") {
+        if let Some(commit) = out["commit"].as_str() {
+            advance_commit_sha(e, pipe, branch, commit)?;
+        }
+    }
     out["phase"] = json!(phase);
     out["devices"] = json!(per_device);
     out["at"] = json!(now_str());
@@ -1614,6 +1643,12 @@ fn scenario_complete(e: &Engine, ctx: &SessionCtx, pipe: &Value, sc: &Value,
                     sc["vlanId"], device, sc["prefix"].as_str().unwrap_or_default(),
                     device, merge["commit"].as_str().unwrap_or_default(), itsm_number),
                 now])?;
+        // #95: merge commit advanced main; if that is the watched
+        // branch, track it so re-reconcile stays idempotent
+        // (completed, not a SoT-conflict error).
+        if let Some(commit) = merge["commit"].as_str() {
+            advance_commit_sha(e, pipe, "main", commit)?;
+        }
         Ok(())
     })?;
     let mut out = sc.clone();

@@ -630,3 +630,84 @@ fn gitops_vlan_precheck_fail_no_push() {
     let vlans = rpc.ok("sot.vlan.list", json!({"sessionId":op,"limit":50}));
     assert_eq!(vlans["items"][0]["status"], "draft", "{vlans}");
 }
+
+#[test]
+fn gitops_reconcile_after_snapshot_execute_idempotent() {
+    // #95: pre/post running-config snapshot commits advance the
+    // watched branch; re-reconcile must stay idempotent (same
+    // changeset, no duplicate ITSM change), not double-fire.
+    let mut rpc = Rpc::new();
+    let admin = rpc.admin();
+    let op = rpc.user(&admin, "op1", "Network Engineer-Operator");
+    let ap = rpc.user(&admin, "ap1", "Approver");
+    let _ = vlan_lab(&mut rpc, &admin, &op);
+    rpc.commit_intent(&admin, "device.json", json!({
+        "schemaVersion":1,"title":"Set NTP on switch01","driver":"relay-apply",
+        "targets":[{"device":"switch01","payload":{"apply":{
+            "mode":"real","canary":true,
+            "ops":[{"op":"set_ntp_server","address":"10.0.0.10"}]}}}],
+        "maxFailPercent":0}));
+    rpc.ok("gitops.pipeline.create", json!({"sessionId":op,"name":"device",
+        "repo":"intent","path":"device.json","ref":"main"}));
+    let rec = rpc.ok("gitops.reconcile", json!({"sessionId":op,"id":"device"}));
+    assert_eq!(rec["idempotent"], false, "{rec}");
+    assert_eq!(rec["runningConfig"]["enabled"], true, "{rec}");
+    let cs_id = rec["changesetId"].as_str().unwrap().to_string();
+    let itsm_id = rec["itsmChangeId"].as_str().unwrap().to_string();
+    rpc.approve_both(&op, &ap, &rec);
+    let done = rpc.ok("gitops.execute", json!({"sessionId":admin,"id":"device"}));
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["runningConfig"]["pre"]["state"], "committed", "{done}");
+    assert_eq!(done["runningConfig"]["post"]["state"], "committed", "{done}");
+    // Stored commit tracked the post snapshot commit on main.
+    assert_eq!(done["commit"], done["runningConfig"]["post"]["commit"], "{done}");
+    assert_ne!(done["commit"], rec["commit"], "{done}");
+
+    let again = rpc.ok("gitops.reconcile", json!({"sessionId":op,"id":"device"}));
+    assert_eq!(again["idempotent"], true, "{again}");
+    assert_eq!(again["status"], "completed", "{again}");
+    assert_eq!(again["changesetId"], cs_id, "{again}");
+    assert_eq!(again["itsmChangeId"], itsm_id, "{again}");
+    let all = rpc.ok("spine.changeset.list", json!({"sessionId":op,"limit":50}));
+    assert_eq!(all["items"].as_array().unwrap().len(), 1, "{all}");
+    let changes = rpc.ok("itsm.change.list", json!({"sessionId":op,"limit":50}));
+    assert_eq!(changes["total"], 1, "{changes}");
+}
+
+#[test]
+fn gitops_vlan_reconcile_after_completion_stays_completed() {
+    // #95 scenario variant: snapshot + merge commits advance main;
+    // re-reconcile after completion is idempotent, not a
+    // SoT-conflict error flipping the pipeline to error.
+    let mut rpc = Rpc::new();
+    let admin = rpc.admin();
+    let op = rpc.user(&admin, "op1", "Network Engineer-Operator");
+    let ap = rpc.user(&admin, "ap1", "Approver");
+    let (ci_id, ep_id) = vlan_lab(&mut rpc, &admin, &op);
+    rpc.commit_intent(&admin, "vlan.json", json!({
+        "schemaVersion":1,"title":"Add user VLAN on switch01","kind":"add-user-vlan",
+        "device":"switch01","tag":"ull","vlanRange":[10,20],
+        "scheduledStart":rfc3339(-3600),"scheduledEnd":rfc3339(3600),
+        "ciId":ci_id,"endpointId":ep_id}));
+    rpc.ok("gitops.pipeline.create", json!({"sessionId":op,"name":"vlan",
+        "repo":"intent","path":"vlan.json","ref":"main"}));
+    let rec = rpc.ok("gitops.reconcile", json!({"sessionId":op,"id":"vlan"}));
+    let cs_id = rec["changesetId"].as_str().unwrap().to_string();
+    let itsm_id = rec["itsmChangeId"].as_str().unwrap().to_string();
+    rpc.approve_both(&op, &ap, &rec);
+    let done = rpc.ok("gitops.execute", json!({"sessionId":admin,"id":"vlan"}));
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["pr"]["state"], "merged", "{done}");
+    // Stored commit tracked the merge commit on main.
+    assert_eq!(done["commit"], done["pr"]["mergeCommit"], "{done}");
+
+    let again = rpc.ok("gitops.reconcile", json!({"sessionId":op,"id":"vlan"}));
+    assert_eq!(again["idempotent"], true, "{again}");
+    assert_eq!(again["status"], "completed", "{again}");
+    assert_eq!(again["changesetId"], cs_id, "{again}");
+    assert_eq!(again["itsmChangeId"], itsm_id, "{again}");
+    let all = rpc.ok("spine.changeset.list", json!({"sessionId":op,"limit":50}));
+    assert_eq!(all["items"].as_array().unwrap().len(), 1, "{all}");
+    let changes = rpc.ok("itsm.change.list", json!({"sessionId":op,"limit":50}));
+    assert_eq!(changes["total"], 1, "{changes}");
+}
