@@ -6897,18 +6897,65 @@ ALTER TABLE gitops_pipelines ADD COLUMN running_config_json TEXT;
 /// records + comments over the built-in Git repo. SoT VLAN/prefix
 /// rows (sot_vlans/sot_prefixes, status draft=reserved-inactive ->
 /// active) and local ITSM lifecycle are reused, not duplicated.
+///
+/// The status CHECK gains 'precheck_failed'/'rolled_back', which
+/// SQLite cannot alter in place, so `gitops_pipelines` is rebuilt.
+/// The rebuild must ALSO rebuild its only FK child,
+/// `gitops_events` (pipeline_id REFERENCES gitops_pipelines(id)):
+/// the engine runs with `PRAGMA foreign_keys=ON` (engine startup),
+/// and `DROP TABLE gitops_pipelines` then performs an implicit
+/// DELETE that violates the FK for every existing event row.
+/// That is exactly how the first v56 failed live on 2026-12-15
+/// (candidate rolled back cleanly to schema v55; fresh-DB tests
+/// passed because they had no event rows and FK enforcement off).
+/// `PRAGMA foreign_keys=OFF`/`defer_foreign_keys` cannot be used
+/// here: PRAGMA writes are outside the migration
+/// allowed-operations set, and `foreign_keys` is a no-op inside a
+/// transaction anyway. Instead the child is copied to
+/// `gitops_events_new` referencing `gitops_pipelines_new`,
+/// dropped before the parent, and both renames retarget the FK
+/// reference to the rebuilt `gitops_pipelines` (modern SQLite
+/// rename semantics with FK enforcement on). Rows, indexes and
+/// FK integrity are preserved; see the populated-v55 regression
+/// test `v56_rebuild_preserves_populated_gitops_events_with_fk_on`.
+///
+/// Editing this SQL after the failed live deploy is safe for the
+/// live DB: v56 never applied there (rolled back, schema stayed
+/// 55, no `schema_migrations` record), so no checksum mismatch
+/// arises. A DB that somehow applied the original v56 (only
+/// possible with zero event rows or FK enforcement off) has the
+/// identical resulting schema; the runner accepts that one
+/// superseded checksum for v56 only
+/// ([`MIGRATION_V56_SUPERSEDED_CHECKSUM`]) instead of aborting.
+/// A v57 alone could not fix the live DB: the runner applies
+/// v56 first and would fail before ever reaching v57.
 pub const MIGRATION_V56_SQL: &str = r#"
 ALTER TABLE gitops_pipelines ADD COLUMN scenario_json TEXT;
 CREATE TABLE gitops_pipelines_new(id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE,repo_id TEXT NOT NULL,repo_slug TEXT NOT NULL,path TEXT NOT NULL,ref_name TEXT NOT NULL DEFAULT 'main',commit_sha TEXT,intent_hash TEXT,changeset_id TEXT,itsm_change_id TEXT,run_id TEXT,assurance_slug TEXT,status TEXT NOT NULL DEFAULT 'idle' CHECK(status IN ('idle','awaiting_approval','approved','executing','completed','partial','failed','recovery_required','error','precheck_failed','rolled_back')),verification_json TEXT,last_error TEXT,created_by TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,last_reconciled_at TEXT,version INTEGER NOT NULL DEFAULT 1,running_config_json TEXT,scenario_json TEXT);
 INSERT INTO gitops_pipelines_new SELECT id,name,repo_id,repo_slug,path,ref_name,commit_sha,intent_hash,changeset_id,itsm_change_id,run_id,assurance_slug,status,verification_json,last_error,created_by,created_at,updated_at,last_reconciled_at,version,running_config_json,scenario_json FROM gitops_pipelines;
+CREATE TABLE gitops_events_new(id TEXT PRIMARY KEY,pipeline_id TEXT NOT NULL REFERENCES gitops_pipelines_new(id),event TEXT NOT NULL,state TEXT NOT NULL,payload_json TEXT NOT NULL DEFAULT '{}',actor TEXT NOT NULL,created_at TEXT NOT NULL);
+INSERT INTO gitops_events_new SELECT id,pipeline_id,event,state,payload_json,actor,created_at FROM gitops_events;
+DROP TABLE gitops_events;
 DROP TABLE gitops_pipelines;
 ALTER TABLE gitops_pipelines_new RENAME TO gitops_pipelines;
+ALTER TABLE gitops_events_new RENAME TO gitops_events;
 CREATE INDEX idx_gitops_pipelines_status ON gitops_pipelines(status,created_at);
+CREATE INDEX idx_gitops_events_pipeline ON gitops_events(pipeline_id,created_at);
 CREATE TABLE gitops_prs(id TEXT PRIMARY KEY,number INTEGER NOT NULL UNIQUE,pipeline_id TEXT NOT NULL REFERENCES gitops_pipelines(id),repo_slug TEXT NOT NULL,source_branch TEXT NOT NULL,target_branch TEXT NOT NULL DEFAULT 'main',title TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'open' CHECK(state IN ('open','closed','merged')),head_commit TEXT,merge_commit TEXT,created_by TEXT NOT NULL,created_at TEXT NOT NULL,closed_at TEXT);
 CREATE INDEX idx_gitops_prs_pipeline ON gitops_prs(pipeline_id,created_at);
 CREATE TABLE gitops_pr_comments(id TEXT PRIMARY KEY,pr_id TEXT NOT NULL REFERENCES gitops_prs(id),author TEXT NOT NULL,body TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE INDEX idx_gitops_pr_comments_pr ON gitops_pr_comments(pr_id,created_at);
 "#;
+
+/// SHA-256 of the original v56 SQL (parent-only rebuild), which
+/// failed live on populated `gitops_events` and was replaced by
+/// the child-aware rebuild above before ever applying on the
+/// live DB. Accepted by the runner for v56 only, so a DB that
+/// applied the original (empty events / FK off, identical
+/// resulting schema) is not bricked by the checksum rule. Every
+/// other version keeps the strict mismatch-aborts rule.
+pub const MIGRATION_V56_SUPERSEDED_CHECKSUM: &str =
+    "8760bb3357c7be7f1f39295824558c82fa8023223a4f3e5fb88854c30ec6cfec";
 
 pub static MIGRATIONS: &[Migration] = &[
 
@@ -7480,6 +7527,15 @@ pub fn run_migrations_with(
             .optional()?;
         match recorded {
             Some(old) if old == checksum(m) => continue, // already applied
+            // v56 only: the original parent-only rebuild failed
+            // live on populated gitops_events and was replaced
+            // before applying there; a DB that did apply it has
+            // the identical schema (see MIGRATION_V56_SQL docs).
+            Some(old)
+                if m.version == 56 && old == MIGRATION_V56_SUPERSEDED_CHECKSUM =>
+            {
+                continue
+            }
             Some(old) => {
                 return Err(EngineError::Migration(format!(
                     "migration v{} checksum mismatch (recorded {old}, code has {}): \
@@ -9620,6 +9676,146 @@ mod tests {
         }
         assert!(applied_versions(&conn).unwrap().is_empty());
         assert!(!table_exists(&conn, "nb4_probe").unwrap());
+    }
+
+    #[test]
+    fn v56_rebuild_preserves_populated_gitops_events_with_fk_on() {
+        // Regression for the 2026-12-15 live deploy failure: the
+        // original v56 rebuilt only gitops_pipelines and dropped
+        // it while gitops_events rows referenced it. The engine
+        // opens the DB with PRAGMA foreign_keys=ON (engine.rs),
+        // so DROP TABLE's implicit DELETE violated the FK and
+        // the candidate rolled back to schema v55. Fresh-DB
+        // tests missed it: no event rows, FK enforcement off.
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        let upto55 = &MIGRATIONS[..MIGRATIONS.len() - 1];
+        assert_eq!(upto55.last().map(|m| m.version), Some(55));
+        run_migrations_with(&mut conn, upto55).unwrap();
+
+        // Populated v55 DB, shaped like the live one: pipelines
+        // in several pre-v56 statuses, each with journal events.
+        for (id, name, status) in [
+            ("pipe-completed", "live-test-gitops", "completed"),
+            ("pipe-awaiting", "awaiting-one", "awaiting_approval"),
+            ("pipe-recovery", "recovery-one", "recovery_required"),
+            ("pipe-idle", "idle-one", "idle"),
+        ] {
+            conn.execute(
+                "INSERT INTO gitops_pipelines(id,name,repo_id,repo_slug,path,status,created_by,created_at,updated_at,running_config_json) \
+                 VALUES (?1,?2,'repo-1','live-test','intent.json',?3,'muse-admin','2026-12-15T00:00:00Z','2026-12-15T00:00:00Z','{\"pre\":\"committed\"}')",
+                params![id, name, status],
+            )
+            .unwrap();
+            for (ev, event) in [("a", "reconciled"), ("b", "executed")] {
+                conn.execute(
+                    "INSERT INTO gitops_events(id,pipeline_id,event,state,payload_json,actor,created_at) \
+                     VALUES (?1,?2,?3,'completed','{}','muse-admin','2026-12-15T00:00:00Z')",
+                    params![format!("{id}-ev-{ev}"), id, event],
+                )
+                .unwrap();
+            }
+        }
+
+        let applied = run_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec![56]);
+
+        // Rows preserved verbatim, scenario_json added as NULL.
+        let pipelines: i64 = conn
+            .query_row("SELECT COUNT(*) FROM gitops_pipelines", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pipelines, 4);
+        let events: i64 = conn
+            .query_row("SELECT COUNT(*) FROM gitops_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(events, 8);
+        let (status, running, scenario): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT status,running_config_json,scenario_json FROM gitops_pipelines WHERE id='pipe-completed'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "completed");
+        assert_eq!(running.as_deref(), Some("{\"pre\":\"committed\"}"));
+        assert_eq!(scenario, None);
+
+        // FK integrity: check passes, child still references the
+        // rebuilt parent by its final name, orphans refused.
+        let fk_violations: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_violations, 0);
+        let fk_target: String = conn
+            .query_row(
+                "SELECT \"table\" FROM pragma_foreign_key_list('gitops_events') WHERE \"from\"='pipeline_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fk_target, "gitops_pipelines");
+        assert!(conn
+            .execute(
+                "INSERT INTO gitops_events(id,pipeline_id,event,state,actor,created_at) \
+                 VALUES ('orphan','no-such-pipe','executed','completed','muse-admin','2026-12-15T00:00:00Z')",
+                [],
+            )
+            .is_err());
+
+        // Indexes rebuilt on both tables.
+        for idx in ["idx_gitops_pipelines_status", "idx_gitops_events_pipeline"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    params![idx],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "missing index {idx}");
+        }
+
+        // New v56 statuses insertable; PR-lite tables usable.
+        for status in ["precheck_failed", "rolled_back"] {
+            conn.execute(
+                "UPDATE gitops_pipelines SET status=?1 WHERE id='pipe-idle'",
+                params![status],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO gitops_prs(id,number,pipeline_id,repo_slug,source_branch,title,created_by,created_at) \
+             VALUES ('pr-1',1,'pipe-completed','live-test','intent/switch01-vlan15','add user vlan','muse-admin','2026-12-15T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gitops_pr_comments(id,pr_id,author,body,created_at) \
+             VALUES ('c-1','pr-1','muse-admin','CHG-000004 VLAN 15 10.0.15.0/24 reserved inactive','2026-12-15T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        // A DB that applied the original v56 (identical schema)
+        // is accepted via the superseded checksum, v56 only;
+        // any other recorded checksum still aborts.
+        conn.execute(
+            "UPDATE schema_migrations SET checksum=?1 WHERE version=56",
+            params![MIGRATION_V56_SUPERSEDED_CHECKSUM],
+        )
+        .unwrap();
+        assert!(run_migrations(&mut conn).unwrap().is_empty());
+        conn.execute(
+            "UPDATE schema_migrations SET checksum='deadbeef' WHERE version=56",
+            [],
+        )
+        .unwrap();
+        let err = run_migrations(&mut conn).unwrap_err();
+        assert!(
+            err.to_string().contains("checksum mismatch"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
