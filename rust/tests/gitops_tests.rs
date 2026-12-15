@@ -860,3 +860,60 @@ fn gitops_intent_editor_validate_commit_permission() {
     assert_eq!(rec["scenario"]["vlanId"], 15);
     assert_eq!(rec["scenario"]["reservation"]["status"], "draft");
 }
+
+#[test]
+fn gitops_pr_list_get_comment_close() {
+    // PR-lite API gap: orphan PRs could not be closed/commented.
+    let mut rpc = Rpc::new();
+    let admin = rpc.admin();
+    let op = rpc.user(&admin, "op1", "Network Engineer-Operator");
+    let ro = rpc.user(&admin, "ro1", "Read-Only");
+    let site = rpc.ok("sot.site.create", json!({"sessionId":op,"slug":"pune-1",
+        "name":"Pune 1","country":"IN"}))["id"].as_str().unwrap().to_string();
+    let dev = rpc.ok("sot.device.create", json!({"sessionId":op,"siteId":site,
+        "name":"switch01","status":"active"}));
+    rpc.ok("sot.tag.create", json!({"sessionId":op,"slug":"ull","name":"ULL"}));
+    rpc.ok("sot.tag.assign", json!({"sessionId":op,"entityType":"device",
+        "entityId":dev["id"],"slug":"ull"}));
+    rpc.ok("git.repo.create", json!({"sessionId":admin,"slug":"live-test",
+        "displayName":"Live Test"}));
+    rpc.ok("git.consumer.commit", json!({"sessionId":admin,"slug":"live-test",
+        "branch":"main","message":"baseline",
+        "files":[{"path":"devices/switch01/running-config.txt",
+                  "content":"hostname switch01\n"}]}));
+    let intent = json!({"schemaVersion":1,"title":"Add user VLAN on switch01",
+        "kind":"add-user-vlan","device":"switch01","tag":"ull",
+        "vlanRange":[10,20],"scheduledStart":rfc3339(3600),
+        "scheduledEnd":rfc3339(7200),"ciId":"ci-1","endpointId":"ep-1",
+        "runningConfig":{"enabled":true,
+            "path":"devices/{device}/running-config.txt"}});
+    rpc.ok("gitops.intent.commit", json!({"sessionId":admin,
+        "repo":"live-test","ref":"main","path":"intent.json","intent":intent}));
+    rpc.ok("gitops.pipeline.create", json!({"sessionId":op,"name":"gui-vlan",
+        "repo":"live-test","path":"intent.json","ref":"main"}));
+    let rec = rpc.ok("gitops.reconcile", json!({"sessionId":op,"id":"gui-vlan"}));
+    let number = rec["pr"]["number"].as_i64().unwrap();
+    // list/get with read perm; comment/close need write.
+    let list = rpc.ok("gitops.pr.list", json!({"sessionId":ro,"state":"open"}));
+    assert_eq!(list["items"].as_array().unwrap().len(), 1, "{list}");
+    let got = rpc.ok("gitops.pr.get", json!({"sessionId":ro,"number":number}));
+    assert_eq!(got["state"], "open");
+    assert!(!got["comments"].as_array().unwrap().is_empty(), "{got}");
+    rpc.err("gitops.pr.comment", json!({"sessionId":ro,"number":number,"body":"hi"}));
+    rpc.err("gitops.pr.close", json!({"sessionId":ro,"number":number}));
+    rpc.err("gitops.pr.list", json!({"sessionId":ro,"state":"bogus"}));
+    let commented = rpc.ok("gitops.pr.comment", json!({"sessionId":op,
+        "number":number,"body":"superseded by later PR"}));
+    assert!(commented["comments"].as_array().unwrap().iter()
+        .any(|c| c["body"] == "superseded by later PR"), "{commented}");
+    let closed = rpc.ok("gitops.pr.close", json!({"sessionId":op,
+        "number":number,"reason":"malformed intent, superseded"}));
+    assert_eq!(closed["state"], "closed", "{closed}");
+    assert!(closed["closedAt"].is_string());
+    assert!(closed["comments"].as_array().unwrap().iter()
+        .any(|c| c["body"].as_str().unwrap_or("").contains("malformed intent")), "{closed}");
+    // Only open PRs close; closed list reflects it.
+    rpc.err("gitops.pr.close", json!({"sessionId":op,"number":number}));
+    let closed_list = rpc.ok("gitops.pr.list", json!({"sessionId":ro,"state":"closed"}));
+    assert_eq!(closed_list["items"].as_array().unwrap().len(), 1);
+}

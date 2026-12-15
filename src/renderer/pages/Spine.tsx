@@ -281,7 +281,8 @@ export function SpinePage() {
                       <td>{canWrite ? <>
                         <Button loading={busy} onClick={() => gitopsAct("gitopsReconcile", { id: pl.id }, "Reconciled: awaiting approval")}>Reconcile</Button>{" "}
                         <Button loading={busy} onClick={() => gitopsAct("gitopsExecute", { id: pl.id }, "Executed")}>Execute</Button>{" "}
-                        {pl.scenario?.kind === "add-user-vlan" ? <Button loading={busy} onClick={() => gitopsAct("gitopsFinalize", { id: pl.id }, "Ticket verified + closed")}>Finalize</Button> : null}
+                        {pl.scenario?.kind === "add-user-vlan" ? <Button loading={busy} onClick={() => gitopsAct("gitopsFinalize", { id: pl.id }, "Ticket verified + closed")}>Finalize</Button> : null}{" "}
+                        {pl.pr?.state === "open" ? <Button loading={busy} onClick={() => gitopsAct("gitopsPrClose", { number: pl.pr.number, reason: "Closed from GUI without merging" }, `PR #${pl.pr.number} closed`)}>Close PR</Button> : null}
                       </> : null}</td>
                     </tr>))}</tbody></table>}
               {canWrite ? <>

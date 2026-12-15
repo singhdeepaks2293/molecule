@@ -1142,6 +1142,7 @@ export type MoleculeMethod =
   | "gitops.policy.set"
   | "gitops.intent.validate"
   | "gitops.intent.commit"
+  | "gitops.pr.list" | "gitops.pr.get" | "gitops.pr.comment" | "gitops.pr.close"
   | "adapter.type.list"
   | "adapter.list"
   | "adapter.get"
@@ -1926,6 +1927,10 @@ export interface MoleculeApi {
   gitopsPolicySet(req: any): Promise<ApiResult<any>>;
   gitopsIntentValidate(req: any): Promise<ApiResult<any>>;
   gitopsIntentCommit(req: any): Promise<ApiResult<any>>;
+  gitopsPrList(req: any): Promise<ApiResult<any>>;
+  gitopsPrGet(req: any): Promise<ApiResult<any>>;
+  gitopsPrComment(req: any): Promise<ApiResult<any>>;
+  gitopsPrClose(req: any): Promise<ApiResult<any>>;
   adapterTypeList(req: any): Promise<ApiResult<any>>;
   adapterList(req: any): Promise<ApiResult<any>>;
   adapterGet(req: any): Promise<ApiResult<any>>;

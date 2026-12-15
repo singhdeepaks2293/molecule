@@ -1926,6 +1926,112 @@ fn intent_commit(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     Ok(summary)
 }
 
+// ---------------------------------------------------------------- PR-lite API
+fn pr_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    Ok(json!({"id":r.get::<_,String>(0)?,"number":r.get::<_,i64>(1)?,
+        "pipelineId":r.get::<_,String>(2)?,"repo":r.get::<_,String>(3)?,
+        "sourceBranch":r.get::<_,String>(4)?,"targetBranch":r.get::<_,String>(5)?,
+        "title":r.get::<_,String>(6)?,"state":r.get::<_,String>(7)?,
+        "headCommit":r.get::<_,Option<String>>(8)?,"mergeCommit":r.get::<_,Option<String>>(9)?,
+        "createdBy":r.get::<_,String>(10)?,"createdAt":r.get::<_,String>(11)?,
+        "closedAt":r.get::<_,Option<String>>(12)?}))
+}
+const PR_COLS: &str = "id,number,pipeline_id,repo_slug,source_branch,target_branch,title,state,head_commit,merge_commit,created_by,created_at,closed_at";
+fn pr_row(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    if let Some(n) = p.get("number").and_then(|v| v.as_i64()) {
+        return e.conn.query_row(&format!("SELECT {PR_COLS} FROM gitops_prs WHERE number=?1"),
+            params![n], pr_json)
+            .map_err(|_| ApiError::validation(format!("PR not found: #{n}")));
+    }
+    let id = req(p, "id")?;
+    e.conn.query_row(&format!("SELECT {PR_COLS} FROM gitops_prs WHERE id=?1"),
+        params![id], pr_json)
+        .map_err(|_| ApiError::validation(format!("PR not found: {id}")))
+}
+fn pr_with_comments(e: &Engine, mut pr: Value) -> Value {
+    let id = pr["id"].as_str().unwrap_or_default().to_string();
+    let mut comments = Vec::new();
+    if let Ok(mut st) = e.conn.prepare(
+        "SELECT id,author,body,created_at FROM gitops_pr_comments WHERE pr_id=?1 ORDER BY rowid") {
+        if let Ok(rows) = st.query_map(params![id], |r| Ok(json!(
+            {"id":r.get::<_,String>(0)?,"author":r.get::<_,String>(1)?,
+             "body":r.get::<_,String>(2)?,"createdAt":r.get::<_,String>(3)?}))) {
+            comments = rows.collect::<Result<Vec<_>,_>>().unwrap_or_default();
+        }
+    }
+    pr["comments"] = json!(comments);
+    pr
+}
+fn pr_list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    require(e, p, "gitops.pr.list", crate::spine::PERM_READ)?;
+    reject_unknown(p, &["state", "pipelineId", "limit"])?;
+    let state = s(p, "state");
+    if let Some(st) = &state {
+        if !matches!(st.as_str(), "open" | "closed" | "merged") {
+            return Err(ApiError::validation("state must be open|closed|merged"));
+        }
+    }
+    let mut st = e.conn.prepare(&format!(
+        "SELECT {PR_COLS} FROM gitops_prs WHERE (?1 IS NULL OR state=?1) \
+         AND (?2 IS NULL OR pipeline_id=?2) ORDER BY number DESC LIMIT ?3"))?;
+    let rows = st.query_map(params![state, s(p, "pipelineId"), limit(p)?], pr_json)?;
+    Ok(json!({"items": rows.collect::<Result<Vec<_>,_>>()?}))
+}
+fn pr_get(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    require(e, p, "gitops.pr.get", crate::spine::PERM_READ)?;
+    reject_unknown(p, &["id", "number"])?;
+    Ok(pr_with_comments(e, pr_row(e, p)?))
+}
+fn pr_comment_rpc(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "gitops.pr.comment", crate::spine::PERM_WRITE)?;
+    reject_unknown(p, &["id", "number", "body"])?;
+    let body = req(p, "body")?;
+    if body.len() > 4000 { return Err(ApiError::validation("body must be 1..=4000 chars")); }
+    if crate::secret_scan::value_looks_secret(&body) {
+        return Err(ApiError::validation("comment looks like it contains a secret; refused"));
+    }
+    let pr = pr_row(e, p)?;
+    let cid = uuid::Uuid::new_v4().to_string();
+    e.conn.execute(
+        "INSERT INTO gitops_pr_comments(id,pr_id,author,body,created_at) VALUES(?1,?2,?3,?4,?5)",
+        params![cid, pr["id"].as_str(), ctx.username, body, now_str()])?;
+    journal(e, pr["pipelineId"].as_str().unwrap_or_default(), "gitops.pr.commented",
+        pr["state"].as_str().unwrap_or_default(),
+        json!({"prId":pr["id"],"number":pr["number"],"commentId":cid}), &ctx.username)?;
+    emit(e, &ctx, "gitops.pr.commented", pr["id"].as_str().unwrap_or_default(),
+        json!({"number":pr["number"],"commentId":cid}));
+    Ok(pr_with_comments(e, pr))
+}
+fn pr_close(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "gitops.pr.close", crate::spine::PERM_WRITE)?;
+    reject_unknown(p, &["id", "number", "reason"])?;
+    let pr = pr_row(e, p)?;
+    if pr["state"].as_str() != Some("open") {
+        return Err(ApiError::validation(format!(
+            "PR #{} is {}; only open PRs can be closed",
+            pr["number"], pr["state"].as_str().unwrap_or_default())));
+    }
+    let reason = s(p, "reason").filter(|x| !x.trim().is_empty())
+        .unwrap_or_else(|| "Closed without merging".to_string());
+    if reason.len() > 4000 || crate::secret_scan::value_looks_secret(&reason) {
+        return Err(ApiError::validation("reason invalid or looks like a secret; refused"));
+    }
+    let now = now_str();
+    let n = e.conn.execute(
+        "UPDATE gitops_prs SET state='closed',closed_at=?1 WHERE id=?2 AND state='open'",
+        params![now, pr["id"].as_str()])?;
+    if n != 1 { return Err(ApiError::validation("PR state changed; not closed")); }
+    e.conn.execute(
+        "INSERT INTO gitops_pr_comments(id,pr_id,author,body,created_at) VALUES(?1,?2,?3,?4,?5)",
+        params![uuid::Uuid::new_v4().to_string(), pr["id"].as_str(), ctx.username,
+                format!("Closed: {reason}"), now])?;
+    journal(e, pr["pipelineId"].as_str().unwrap_or_default(), "gitops.pr.closed", "closed",
+        json!({"prId":pr["id"],"number":pr["number"],"reason":reason}), &ctx.username)?;
+    emit(e, &ctx, "gitops.pr.closed", pr["id"].as_str().unwrap_or_default(),
+        json!({"number":pr["number"]}));
+    Ok(pr_with_comments(e, pr_row(e, p)?))
+}
+
 pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> {
     match method {
         "gitops.pipeline.create" => pipeline_create(e, p),
@@ -1945,6 +2051,10 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
         "gitops.policy.set" => policy_set(e, p),
         "gitops.intent.validate" => intent_validate(e, p),
         "gitops.intent.commit" => intent_commit(e, p),
+        "gitops.pr.list" => pr_list(e, p),
+        "gitops.pr.get" => pr_get(e, p),
+        "gitops.pr.comment" => pr_comment_rpc(e, p),
+        "gitops.pr.close" => pr_close(e, p),
         _ => Err(ApiError::validation("unknown gitops method")),
     }
 }

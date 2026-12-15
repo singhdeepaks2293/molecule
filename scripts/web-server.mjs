@@ -103,6 +103,21 @@ const DOCKER_MODE = process.env.MOLECULE_DEPLOYMENT_MODE === "docker-web" || APP
 const UPDATER_URL = (process.env.MOLECULE_UPDATER_URL ?? "").replace(/\/+$/, "");
 const DEPLOYED_COMMIT = process.env.MOLECULE_COMMIT || null;
 const RPC_TIMEOUT_MS = 20_000;
+// Long-running engine methods: dispatch is serialised in the
+// engine, and gitops.execute chains Relay jobs (600s wall clock
+// each: pre-fetch, apply, post-fetch, optional rollback) plus Git
+// snapshot commits. The generic 20s budget fired first live
+// (twice): web returned 502 "Engine unavailable" while execute
+// completed server-side ~25s later. These methods get a budget
+// covering their real work; everything else stays 20s.
+const LONG_RPC_TIMEOUTS_MS = {
+  "gitops.execute": 1_800_000,
+  "gitops.reconcile": 300_000,
+  "gitops.finalize": 300_000,
+};
+function rpcTimeoutMs(method) {
+  return LONG_RPC_TIMEOUTS_MS[method] ?? RPC_TIMEOUT_MS;
+}
 const HEALTH_TIMEOUT_MS = 5_000;
 const CONNECT_TIMEOUT_MS = 3_000;
 const SIDECAR_TIMEOUT_MS = 15_000;
@@ -1714,7 +1729,7 @@ const server = createServer(async (req, res) => {
         return;
       }
       try {
-        const response = await engineCall(body.method, params);
+        const response = await engineCall(body.method, params, rpcTimeoutMs(body.method));
         console.log(`POST /api/rpc ${body.method} -> 200`);
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ ...response, id }));

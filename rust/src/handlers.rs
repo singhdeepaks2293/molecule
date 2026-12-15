@@ -754,11 +754,12 @@ pub const KNOWN_METHODS: &[&str] = &[
     // Transports #86 phase 1 (3 methods; docs/schema/20-transports.md)
     "transport.status","transport.settings.set","transport.changes.list",
     // GitOps #82 local E2E + #94 policy + #96 intent editor
-    // (11 methods; docs/schema/23-gitops-local.md)
+    // (15 methods; docs/schema/23-gitops-local.md)
     "gitops.pipeline.create","gitops.pipeline.list","gitops.pipeline.get",
     "gitops.reconcile","gitops.execute","gitops.finalize","gitops.status",
     "gitops.policy.get","gitops.policy.set",
     "gitops.intent.validate","gitops.intent.commit",
+    "gitops.pr.list","gitops.pr.get","gitops.pr.comment","gitops.pr.close",
 ];
 
 pub fn is_known_method(method: &str) -> bool {

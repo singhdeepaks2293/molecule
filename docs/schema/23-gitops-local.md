@@ -369,3 +369,17 @@ RPC:
   Reconcile for the matching pipeline. Approvals, schedule
   gate, pre/post checks and OPA policy check are unchanged —
   writing intent in GUI grants no execution shortcut.
+
+## PR-lite API + long execute RPC
+
+- `gitops.pr.list` (spine:read) `{state?, pipelineId?, limit?}`,
+  `gitops.pr.get` (spine:read) `{id|number}` with comments,
+  `gitops.pr.comment` (spine:write) `{id|number, body}` (secret
+  scan, journal + audit event), `gitops.pr.close` (spine:write)
+  `{id|number, reason?}` — only `open` PRs close, reason stored
+  as a comment. GUI pipeline card shows Close PR for open PRs.
+- Web RPC timeouts: generic 20s, but `gitops.execute` gets
+  1800s and reconcile/finalize 300s in `scripts/web-server.mjs`.
+  Execute chains Relay jobs (600s wall clock each); the 20s
+  budget previously returned 502 while execute completed
+  server-side. Engine dispatch stays serialised.
