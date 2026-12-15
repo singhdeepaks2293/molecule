@@ -341,3 +341,31 @@ GitOps card shows mode + verdict + version. Honest limits: one
 global bundle (not per-pipeline/site), no signed bundle or
 external OPA endpoint yet, policy not evaluated on idempotent
 re-reconcile.
+
+## GUI intent editor (#96)
+
+Changesets page → "Write intent — add user VLAN" card: form
+(repo/ref/path, title, SoT device selector, tag selector,
+vlanRange start/end, scheduled start/end, CI selector, Relay
+endpoint selector, runningConfig toggle + path default
+`devices/{device}/running-config.txt`) with live intent-JSON
+preview and client validation. No terminal/git clone needed;
+Git files stay view-only elsewhere.
+
+RPC:
+- `gitops.intent.validate` (spine:write) `{intent}` — server
+  validation reuses the exact intent schema (`parse_intent`:
+  kind `add-user-vlan` only, SoT device + tag, allocation
+  `ull`→15 in 10–20, RFC3339 window end>start, runningConfig
+  enabled, secret scan). Returns allocation summary
+  (vlanId/prefix/gateway/window). Commits nothing.
+- `gitops.intent.commit` (spine:write **and** git:write or
+  git:admin) `{repo, ref?, path?="intent.json", message?,
+  intent}` — revalidates, then commits pretty-printed intent
+  JSON via the consumer-commit path as the calling user
+  (branch protection, secret scan, audit actor; protected
+  `main` still refuses Operator direct commit). Returns
+  commit SHA + allocation summary + actor; GUI then offers
+  Reconcile for the matching pipeline. Approvals, schedule
+  gate, pre/post checks and OPA policy check are unchanged —
+  writing intent in GUI grants no execution shortcut.

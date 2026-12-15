@@ -1852,6 +1852,80 @@ fn status(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     Ok(out)
 }
 
+// ---------------------------------------------------------------- #96 intent editor
+/// GUI intent editor (#96): validate + commit an add-user-vlan
+/// intent to the built-in Git repo without terminal/git clone.
+/// Server validation reuses parse_intent exactly (schema, SoT
+/// device+tag, allocation, window, runningConfig, secret scan);
+/// commit goes through the consumer-commit path (protection
+/// rules, secret scan, audit) as the calling user — protected
+/// main still refuses non-admin direct commits.
+fn intent_editor_parse(e: &Engine, p: &Value) -> Result<(Value, Intent), ApiError> {
+    reject_unknown(p, &["repo", "ref", "branch", "path", "message", "intent"])?;
+    let raw = p.get("intent").cloned()
+        .ok_or_else(|| ApiError::validation("intent required"))?;
+    if raw.get("kind").and_then(|v| v.as_str()) != Some("add-user-vlan") {
+        return Err(ApiError::validation(
+            "intent editor supports kind add-user-vlan only"));
+    }
+    let parsed = parse_intent(e, &raw)?;
+    Ok((raw, parsed))
+}
+fn intent_summary(parsed: &Intent) -> Value {
+    let sc = parsed.scenario.clone().unwrap_or(Value::Null);
+    json!({"valid":true,"title":parsed.title,"driver":parsed.driver,
+        "device":sc["device"],"tag":sc["tag"],"vlanId":sc["vlanId"],
+        "prefix":sc["prefix"],"gateway":sc["gateway"],
+        "scheduledStart":sc["scheduledStart"],"scheduledEnd":sc["scheduledEnd"],
+        "runningConfig":parsed.running_config})
+}
+fn intent_validate(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    require(e, p, "gitops.intent.validate", crate::spine::PERM_WRITE)?;
+    let (_raw, parsed) = intent_editor_parse(e, p)?;
+    Ok(intent_summary(&parsed))
+}
+fn intent_commit(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "gitops.intent.commit", crate::spine::PERM_WRITE)?;
+    if !ctx.has(crate::git::PERM_WRITE) && !ctx.has(crate::git::PERM_ADMIN) {
+        return Err(ApiError::denied(
+            "gitops.intent.commit requires git:write or git:admin"));
+    }
+    let (raw, parsed) = intent_editor_parse(e, p)?;
+    let repo = s(p, "repo").filter(|x| !x.trim().is_empty())
+        .ok_or_else(|| ApiError::validation("repo required"))?;
+    let branch = s(p, "branch").or_else(|| s(p, "ref"))
+        .unwrap_or_else(|| "main".to_string());
+    let path = s(p, "path").unwrap_or_else(|| "intent.json".to_string());
+    if path.starts_with('/') || path.contains("..") || path.contains('\\')
+        || !path.ends_with(".json") || path.len() > 256 {
+        return Err(ApiError::validation(
+            "intent path must be a relative .json path"));
+    }
+    let message = s(p, "message").filter(|x| !x.trim().is_empty())
+        .unwrap_or_else(|| format!("intent: {}", parsed.title));
+    let content = serde_json::to_string_pretty(&raw)
+        .map_err(|_| ApiError::validation("intent not serializable"))? + "\n";
+    let req = crate::git::ConsumerCommit {
+        repo_ident: repo.clone(), branch: branch.clone(), message,
+        files: vec![json!({"path":path,"content":content})],
+        consumer_kind: None, consumer_id: None, source_version: None,
+    };
+    let out = crate::git::consumer_commit_as(e, &ctx, &req)?;
+    let commit = out["commit"].as_str().unwrap_or_default().to_string();
+    let _ = e.audit(&ctx.username, "gitops.intent.commit", &repo, "success",
+        &format!("{path}@{branch} -> {}", &commit[..12.min(commit.len())]));
+    emit(e, &ctx, "gitops.intent.committed", &repo,
+        json!({"repo":repo,"branch":branch,"path":path,"commit":commit,
+               "title":parsed.title}));
+    let mut summary = intent_summary(&parsed);
+    summary["commit"] = json!(commit);
+    summary["repo"] = json!(repo);
+    summary["branch"] = json!(branch);
+    summary["path"] = json!(path);
+    summary["actor"] = json!(ctx.username);
+    Ok(summary)
+}
+
 pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> {
     match method {
         "gitops.pipeline.create" => pipeline_create(e, p),
@@ -1869,6 +1943,8 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
         "gitops.status" => status(e, p),
         "gitops.policy.get" => policy_get(e, p),
         "gitops.policy.set" => policy_set(e, p),
+        "gitops.intent.validate" => intent_validate(e, p),
+        "gitops.intent.commit" => intent_commit(e, p),
         _ => Err(ApiError::validation("unknown gitops method")),
     }
 }

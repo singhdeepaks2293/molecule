@@ -1555,6 +1555,15 @@ pub fn consumer_commit_system(e: &Engine, req: &ConsumerCommit) -> Result<Value,
     consumer_commit_inner(e, &ctx, ActorKind::System, "consumer", req)
 }
 
+/// Typed in-process consumer commit as an already-authenticated
+/// session (e.g. gitops.intent.commit #96): same protection,
+/// secret-scan and audit path as the RPC, actor kind from the
+/// caller's live permissions only — never system.
+pub fn consumer_commit_as(e: &Engine, ctx: &SessionCtx, req: &ConsumerCommit)
+    -> Result<Value, ApiError> {
+    consumer_commit_inner(e, ctx, actor_kind(ctx), "consumer", req)
+}
+
 fn consumer_commit_rpc(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     // Caller needs git:write (Operator feature branch) or git:admin.
     let ctx = e.require_any(p, "git.consumer.commit", &[PERM_WRITE, PERM_ADMIN])?;

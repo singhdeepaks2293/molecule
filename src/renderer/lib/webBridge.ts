@@ -472,6 +472,8 @@ const METHOD_MAP: Record<
   gitopsStatus: "gitops.status",
   gitopsPolicyGet: "gitops.policy.get",
   gitopsPolicySet: "gitops.policy.set",
+  gitopsIntentValidate: "gitops.intent.validate",
+  gitopsIntentCommit: "gitops.intent.commit",
   adapterTypeList: "adapter.type.list",
   adapterList: "adapter.list",
   adapterGet: "adapter.get",

@@ -46,6 +46,47 @@ export function SpinePage() {
   const [pipeRepo, setPipeRepo] = useState("");
   const [pipePath, setPipePath] = useState("intent.json");
   const [pipeRef, setPipeRef] = useState("main");
+  // #96 GUI intent editor (add-user-vlan)
+  const [tags, setTags] = useState<Row[]>([]);
+  const [endpoints, setEndpoints] = useState<Row[]>([]);
+  const [cis, setCis] = useState<Row[]>([]);
+  const [inRepo, setInRepo] = useState("live-test");
+  const [inRef, setInRef] = useState("main");
+  const [inPath, setInPath] = useState("intent.json");
+  const [inTitle, setInTitle] = useState("Add user VLAN on switch01");
+  const [inDevice, setInDevice] = useState("switch01");
+  const [inTag, setInTag] = useState("ull");
+  const [inRangeMin, setInRangeMin] = useState("10");
+  const [inRangeMax, setInRangeMax] = useState("20");
+  const localInput = (d: Date) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  const [inStart, setInStart] = useState(() => localInput(new Date()));
+  const [inEnd, setInEnd] = useState(() => localInput(new Date(Date.now() + 45 * 60000)));
+  const [inCi, setInCi] = useState("");
+  const [inEndpoint, setInEndpoint] = useState("");
+  const [inRc, setInRc] = useState(true);
+  const [inRcPath, setInRcPath] = useState("devices/{device}/running-config.txt");
+  const [intentResult, setIntentResult] = useState<Row | null>(null);
+  const intentObj = {
+    schemaVersion: 1, title: inTitle.trim(), kind: "add-user-vlan",
+    device: inDevice.trim(), tag: inTag.trim(),
+    vlanRange: [Number(inRangeMin), Number(inRangeMax)],
+    scheduledStart: inStart ? new Date(inStart).toISOString() : "",
+    scheduledEnd: inEnd ? new Date(inEnd).toISOString() : "",
+    ...(inCi.trim() ? { ciId: inCi.trim() } : {}),
+    ...(inEndpoint.trim() ? { endpointId: inEndpoint.trim() } : {}),
+    runningConfig: { enabled: inRc, path: inRcPath.trim() },
+  };
+  const intentErrors: string[] = [];
+  if (!inTitle.trim()) intentErrors.push("title required");
+  if (!inDevice.trim()) intentErrors.push("device required");
+  if (!inTag.trim()) intentErrors.push("tag required");
+  if (!(Number(inRangeMin) >= 10 && Number(inRangeMax) <= 20 && Number(inRangeMin) <= Number(inRangeMax)))
+    intentErrors.push("vlanRange must be within 10-20");
+  if (!inStart || !inEnd || new Date(inEnd) <= new Date(inStart))
+    intentErrors.push("scheduled end must be after start");
+  if (!inRc) intentErrors.push("runningConfig must stay enabled for add-user-vlan");
+  if (!inRcPath.includes("{device}")) intentErrors.push("runningConfig path must contain {device}");
+  if (!inRepo.trim() || !inPath.trim().endsWith(".json")) intentErrors.push("repo + .json intent path required");
 
   const load = useCallback(async () => {
     setLoading(true); setError("");
@@ -56,6 +97,12 @@ export function SpinePage() {
       call("gitopsPipelineList", { limit: 100 }),
     ]);
     setPipelines(gp.ok ? gp.data.items : []);
+    void Promise.all([call("sotTagList"), api().listRelayEndpoints({}), api().listCis({})])
+      .then(([tg, ep, ci]: any[]) => {
+        if (tg.ok) setTags(tg.data.items ?? tg.data ?? []);
+        if (ep.ok) setEndpoints(ep.data ?? []);
+        if (ci.ok) setCis(ci.data ?? []);
+      }).catch(() => undefined);
     if (!cs.ok) setError("Could not load changesets (spine:read required).");
     else setRows(cs.data.items);
     setDevices(dev.ok ? dev.data.items : []);
@@ -257,6 +304,76 @@ export function SpinePage() {
                 </div>
               </> : null}
             </Card>
+
+            {canWrite ? (
+              <Card>
+                <h2>Write intent — add user VLAN (#96)</h2>
+                <p><small>Form → preview JSON → server validate → commit to built-in Git. No terminal needed. Then Reconcile the pipeline. Protected main still needs git:admin; approvals/execute gates unchanged.</small></p>
+                <TextField id="intent-repo" label="Built-in Git repo (slug)" required value={inRepo} onChange={(e: any) => setInRepo(e.target.value)} />
+                <TextField id="intent-ref" label="Ref / branch" value={inRef} onChange={(e: any) => setInRef(e.target.value)} />
+                <TextField id="intent-path" label="Intent path" required value={inPath} onChange={(e: any) => setInPath(e.target.value)} />
+                <TextField id="intent-title" label="Title" required value={inTitle} onChange={(e: any) => setInTitle(e.target.value)} />
+                <Select id="intent-device" label="Device (local SoT)" value={inDevice} onChange={(e: any) => setInDevice(e.target.value)}>
+                  <option value="">—</option>
+                  {devices.map((d) => <option key={d.id} value={d.name}>{d.name} ({d.status})</option>)}
+                  {inDevice && !devices.some((d) => d.name === inDevice) ? <option value={inDevice}>{inDevice}</option> : null}
+                </Select>
+                <Select id="intent-tag" label="Tag (allocation policy)" value={inTag} onChange={(e: any) => setInTag(e.target.value)}>
+                  <option value="">—</option>
+                  {tags.map((tg) => <option key={tg.id ?? tg.slug} value={tg.slug ?? tg.name}>{tg.slug ?? tg.name}</option>)}
+                  {inTag && !tags.some((tg) => (tg.slug ?? tg.name) === inTag) ? <option value={inTag}>{inTag}</option> : null}
+                </Select>
+                <TextField id="intent-range-min" label="VLAN range start (10-20)" type="number" value={inRangeMin} onChange={(e: any) => setInRangeMin(e.target.value)} />
+                <TextField id="intent-range-max" label="VLAN range end (10-20)" type="number" value={inRangeMax} onChange={(e: any) => setInRangeMax(e.target.value)} />
+                <TextField id="intent-start" label="Scheduled start" type="datetime-local" value={inStart} onChange={(e: any) => setInStart(e.target.value)} />
+                <TextField id="intent-end" label="Scheduled end" type="datetime-local" value={inEnd} onChange={(e: any) => setInEnd(e.target.value)} />
+                <Select id="intent-ci" label="CI (Relay target)" value={inCi} onChange={(e: any) => setInCi(e.target.value)}>
+                  <option value="">— select CI —</option>
+                  {cis.map((c) => <option key={c.id} value={c.id}>{c.name} ({String(c.id).slice(0, 8)}…)</option>)}
+                </Select>
+                <Select id="intent-endpoint" label="Relay endpoint" value={inEndpoint} onChange={(e: any) => setInEndpoint(e.target.value)}>
+                  <option value="">— select endpoint —</option>
+                  {endpoints.map((ep) => <option key={ep.id} value={ep.id}>{ep.name ?? ep.host ?? ep.id} ({String(ep.id).slice(0, 12)}…)</option>)}
+                </Select>
+                <label style={{ display: "block", margin: "8px 0" }}>
+                  <input type="checkbox" checked={inRc} onChange={(e: any) => setInRc(e.target.checked)} />{" "}
+                  Keep running config in Git (required for add-user-vlan)
+                </label>
+                <TextField id="intent-rc-path" label="Running-config path" value={inRcPath} onChange={(e: any) => setInRcPath(e.target.value)} />
+                {intentErrors.length ? <p><small>Fix: {intentErrors.join("; ")}</small></p> : null}
+                <pre style={{ overflowX: "auto", fontSize: 12 }}>{JSON.stringify(intentObj, null, 2)}</pre>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <Button loading={busy} onClick={async () => {
+                    if (intentErrors.length) { toast.error(intentErrors[0]); return; }
+                    const res = await call("gitopsIntentValidate", { intent: intentObj });
+                    if (!res.ok) toast.error(res.error.message || "Server validation refused");
+                    else { setIntentResult(res.data); toast.success(`Valid: VLAN ${res.data.vlanId} ${res.data.prefix}`); }
+                  }}>Validate</Button>
+                  <Button variant="primary" loading={busy} onClick={async () => {
+                    if (intentErrors.length) { toast.error(intentErrors[0]); return; }
+                    setBusy(true);
+                    const res = await call("gitopsIntentCommit",
+                      { repo: inRepo.trim(), ref: inRef.trim() || "main", path: inPath.trim(), intent: intentObj });
+                    setBusy(false);
+                    if (!res.ok) { toast.error(res.error.message || "Commit refused"); return; }
+                    setIntentResult(res.data);
+                    toast.success(`Intent committed ${String(res.data.commit).slice(0, 8)}…`);
+                    await load();
+                  }}>Commit intent to Git</Button>
+                  {intentResult?.commit ? pipelines
+                    .filter((pl) => pl.repo === inRepo.trim() && pl.path === inPath.trim())
+                    .map((pl) => (
+                      <Button key={pl.id} loading={busy}
+                        onClick={() => gitopsAct("gitopsReconcile", { id: pl.id }, "Reconciled: awaiting approval")}>
+                        Reconcile {pl.name}
+                      </Button>)) : null}
+                </div>
+                {intentResult ? <p><small>
+                  {intentResult.commit ? <>Committed <code>{intentResult.commit}</code> to {intentResult.repo}:{intentResult.path}@{intentResult.branch} by {intentResult.actor}. </> : null}
+                  VLAN {intentResult.vlanId} · {intentResult.prefix} · gateway {intentResult.gateway}
+                </small></p> : null}
+              </Card>
+            ) : null}
             <Card>
               <h2>Device leases ({leases.length})</h2>
               {leases.length === 0 ? <p>No active leases.</p>

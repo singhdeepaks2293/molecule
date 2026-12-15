@@ -786,3 +786,77 @@ fn gitops_policy_shadow_logs_enforce_blocks() {
     assert_eq!(rec2["status"], "awaiting_approval", "{rec2}");
     assert_eq!(rec2["policy"]["allow"], true, "{rec2}");
 }
+
+#[test]
+fn gitops_intent_editor_validate_commit_permission() {
+    // #96: GUI intent editor RPCs — server validation reuses the
+    // intent schema, commit lands in built-in Git as the caller,
+    // protected main refuses Operator, read-only refused entirely.
+    let mut rpc = Rpc::new();
+    let admin = rpc.admin();
+    let op = rpc.user(&admin, "op1", "Network Engineer-Operator");
+    let ro = rpc.user(&admin, "ro1", "Read-Only");
+    let site = rpc.ok("sot.site.create", json!({"sessionId":op,"slug":"pune-1",
+        "name":"Pune 1","country":"IN"}))["id"].as_str().unwrap().to_string();
+    let dev = rpc.ok("sot.device.create", json!({"sessionId":op,"siteId":site,
+        "name":"switch01","managementIp":"172.24.23.6"}));
+    rpc.ok("sot.tag.create", json!({"sessionId":op,"slug":"ull","name":"ULL"}));
+    rpc.ok("sot.tag.assign", json!({"sessionId":op,"entityType":"device",
+        "entityId":dev["id"],"slug":"ull"}));
+    rpc.ok("git.repo.create", json!({"sessionId":admin,"slug":"live-test",
+        "displayName":"Live Test"}));
+    rpc.ok("git.consumer.commit", json!({"sessionId":admin,"slug":"live-test",
+        "branch":"main","message":"baseline",
+        "files":[{"path":"devices/switch01/running-config.txt",
+                  "content":"hostname switch01\n"}]}));
+    let intent = json!({"schemaVersion":1,"title":"Add user VLAN on switch01",
+        "kind":"add-user-vlan","device":"switch01","tag":"ull",
+        "vlanRange":[10,20],"scheduledStart":rfc3339(3600),
+        "scheduledEnd":rfc3339(7200),"ciId":"ci-1","endpointId":"ep-1",
+        "runningConfig":{"enabled":true,
+            "path":"devices/{device}/running-config.txt"}});
+    // Validate: operator ok, summary carries allocation.
+    let v = rpc.ok("gitops.intent.validate",
+        json!({"sessionId":op,"intent":intent}));
+    assert_eq!(v["valid"], true, "{v}");
+    assert_eq!(v["vlanId"], 15);
+    assert_eq!(v["prefix"], "10.0.15.0/24");
+    // Invalid: bad tag, range outside 10-20, reversed window,
+    // runningConfig off, unknown kind — all refused server-side.
+    for bad in [
+        json!({"kind":"add-user-vlan","title":"x","device":"switch01","tag":"nope",
+            "vlanRange":[10,20],"scheduledStart":rfc3339(60),"scheduledEnd":rfc3339(120)}),
+        json!({"kind":"add-user-vlan","title":"x","device":"switch01","tag":"ull",
+            "vlanRange":[1,20],"scheduledStart":rfc3339(60),"scheduledEnd":rfc3339(120)}),
+        json!({"kind":"add-user-vlan","title":"x","device":"switch01","tag":"ull",
+            "vlanRange":[10,20],"scheduledStart":rfc3339(120),"scheduledEnd":rfc3339(60)}),
+        json!({"kind":"add-user-vlan","title":"x","device":"switch01","tag":"ull",
+            "vlanRange":[10,20],"scheduledStart":rfc3339(60),"scheduledEnd":rfc3339(120),
+            "runningConfig":{"enabled":false}}),
+        json!({"kind":"other","title":"x"}),
+    ] {
+        rpc.err("gitops.intent.validate", json!({"sessionId":op,"intent":bad}));
+    }
+    // Permission: read-only cannot validate or commit; operator
+    // commit to protected main refused (git:admin required there).
+    rpc.err("gitops.intent.validate", json!({"sessionId":ro,"intent":intent}));
+    rpc.err("gitops.intent.commit", json!({"sessionId":ro,
+        "repo":"live-test","intent":intent}));
+    rpc.err("gitops.intent.commit", json!({"sessionId":op,
+        "repo":"live-test","ref":"main","path":"intent.json","intent":intent}));
+    // Admin commits: SHA returned, actor recorded, reconcile works
+    // straight from the GUI-committed intent.
+    let out = rpc.ok("gitops.intent.commit", json!({"sessionId":admin,
+        "repo":"live-test","ref":"main","path":"intent.json","intent":intent}));
+    assert_eq!(out["actor"], "admin", "{out}");
+    assert_eq!(out["vlanId"], 15);
+    let sha = out["commit"].as_str().unwrap().to_string();
+    assert_eq!(sha.len(), 40, "{out}");
+    rpc.ok("gitops.pipeline.create", json!({"sessionId":op,"name":"gui-vlan",
+        "repo":"live-test","path":"intent.json","ref":"main"}));
+    let rec = rpc.ok("gitops.reconcile", json!({"sessionId":op,"id":"gui-vlan"}));
+    assert_eq!(rec["status"], "awaiting_approval", "{rec}");
+    assert_eq!(rec["commit"], sha, "{rec}");
+    assert_eq!(rec["scenario"]["vlanId"], 15);
+    assert_eq!(rec["scenario"]["reservation"]["status"], "draft");
+}
