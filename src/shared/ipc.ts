@@ -1138,6 +1138,8 @@ export type MoleculeMethod =
   | "gitops.execute"
   | "gitops.finalize"
   | "gitops.status"
+  | "gitops.policy.get"
+  | "gitops.policy.set"
   | "adapter.type.list"
   | "adapter.list"
   | "adapter.get"
@@ -1918,6 +1920,8 @@ export interface MoleculeApi {
   gitopsExecute(req: any): Promise<ApiResult<any>>;
   gitopsFinalize(req: any): Promise<ApiResult<any>>;
   gitopsStatus(req: any): Promise<ApiResult<any>>;
+  gitopsPolicyGet(req: any): Promise<ApiResult<any>>;
+  gitopsPolicySet(req: any): Promise<ApiResult<any>>;
   adapterTypeList(req: any): Promise<ApiResult<any>>;
   adapterList(req: any): Promise<ApiResult<any>>;
   adapterGet(req: any): Promise<ApiResult<any>>;

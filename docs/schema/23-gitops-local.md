@@ -298,3 +298,46 @@ only in the Cisco artifact / IOS-XE op form.
   changed/unchanged/secret-refused) + unit tests (redaction,
   path, defaults) over real stdio RPC + real git binary; the
   live device run (switch1) still needs deploy + GUI Update.
+
+## OPA policy check (#94, first slice, shadow default)
+
+Embedded Rego evaluation (regorus 0.15.0, pure-Rust OPA policy
+language interpreter; no OPA server/container) at
+`gitops.reconcile` (non-idempotent path) and `gitops.execute`
+(after both approvals, before schedule gate/pre-check/push).
+Input is secret-free: phase, driver, target names/count, scenario
+(device/tag/VLAN/range/prefix/window epochs), rendered config
+lines, now epoch. Starter bundle `gitops-starter-v1`
+(`rust/src/policy.rs`):
+
+1. VLAN allocation by tag/range: `ull` -> VLAN 15 in 10-20,
+   prefix `10.0.15.0/24` (same behaviour as hard-coded allocation).
+2. Execute only inside scheduled window; blast radius <= 10 targets.
+3. Forbidden config lines deny-list (`no aaa`, `username `,
+   `snmp-server community`, `enable secret`, `ip http server`,
+   `transport input telnet`).
+
+Modes: **shadow** (default) logs every decision — allow/deny,
+reasons, policy version, bundle hash, input hash — to the
+`gitops_events` journal (`gitops.policy.decision`) and PR comment,
+and blocks nothing. **enforce** (opt-in) denies fail-closed before
+any push; a policy compile/eval error is a deny in enforce mode
+and a logged deny in shadow mode. Hard gates (SoD, typed Relay
+ops, canary, kill-switch, schedule, rollback) stay in Rust code;
+policy can only make rules stricter. A deny reason always wins
+over `allow=true`.
+
+RPC: `gitops.policy.get` (spine:read) and `gitops.policy.set`
+(spine:admin + `confirm:true`; `{mode:"shadow"|"enforce",
+bundle:"<rego>"|null}` — bundle validated by compiling before
+save, `null` resets to starter, custom version is
+`custom-<sha256[..8]>`). Bundle must define
+`package molecule.gitops` with `allow` bool + `deny` set of
+strings. Stored in the existing `settings` table
+(`policy.gitops.mode`/`policy.gitops.bundle`); decisions in
+existing `gitops_events` — no schema migration. Pipeline
+get/list/status carry the last decision as `policy`; the Spine
+GitOps card shows mode + verdict + version. Honest limits: one
+global bundle (not per-pipeline/site), no signed bundle or
+external OPA endpoint yet, policy not evaluated on idempotent
+re-reconcile.

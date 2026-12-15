@@ -129,6 +129,14 @@ fn decorate(e: &Engine, mut pipe: Value) -> Value {
     pipe["changesetStatus"] = json!(cs_status);
     pipe["itsmChange"] = itsm.unwrap_or(Value::Null);
     pipe["localOnly"] = json!(true);
+    // #94: last OPA policy decision (shadow/enforce) for the GUI.
+    pipe["policy"] = e.conn.query_row(
+        "SELECT payload_json FROM gitops_events WHERE pipeline_id=?1          AND event='gitops.policy.decision' ORDER BY rowid DESC LIMIT 1",
+        params![pipe["id"].as_str().unwrap_or_default()],
+        |r| r.get::<_, String>(0))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
     if let Some(pr_id) = pipe["scenario"]["pr"]["id"].as_str().map(|x| x.to_string()) {
         if let Ok(pr) = e.conn.query_row(
             "SELECT number,source_branch,target_branch,title,state,head_commit,merge_commit,created_by,created_at,closed_at FROM gitops_prs WHERE id=?1",
@@ -936,6 +944,16 @@ fn reconcile_inner(e: &Engine, p: &Value, ctx: &SessionCtx, pipe: &Value)
         return Ok(out);
     }
 
+    // #94 OPA policy check (shadow default: logged, not blocked;
+    // enforce: deny fails closed before anything is created).
+    let target_names: Vec<String> = intent.targets.iter()
+        .filter_map(|t| t["deviceName"].as_str().map(|x| x.to_string()))
+        .collect();
+    let policy_input = policy_input("reconcile", &intent.driver,
+        &target_names, intent.scenario.as_ref());
+    let (policy_decision, policy_summary) = policy_check(
+        e, ctx, &pipe_id, "reconcile", &policy_input, None)?;
+
     // Scenario conflict gate (fail closed before creating
     // anything): VLAN/prefix already present in local SoT in ANY
     // state (active or reserved by another intent) refuses.
@@ -1023,6 +1041,7 @@ fn reconcile_inner(e: &Engine, p: &Value, ctx: &SessionCtx, pipe: &Value)
         Some(sc) => {
             let out = scenario_setup(e, ctx, pipe, sc, &itsm_id,
                 &itsm_number, &raw, &intent_hash)?;
+            pr_comment(e, &out, &ctx.username, &policy_summary);
             if cs["status"].as_str() == Some("draft") {
                 crate::spine::dispatch_as(e, "spine.changeset.plan",
                     &json!({"id": cs_id}), ctx.clone())?;
@@ -1056,6 +1075,7 @@ fn reconcile_inner(e: &Engine, p: &Value, ctx: &SessionCtx, pipe: &Value)
     let _ = e.audit(&ctx.username, "gitops.reconcile", &pipe_id, "success", &commit);
     let mut out = decorate(e, pipeline_row(e, &pipe_id)?);
     out["idempotent"] = json!(false);
+    out["policy"] = policy_decision;
     Ok(out)
 }
 
@@ -1088,6 +1108,88 @@ fn baseline_content(e: &Engine, pipe: &Value, sc: &Value) -> Result<(String, Str
         .map_err(|_| format!("baseline running config {path} missing at pinned commit {commit}"))?;
     Ok((commit, file["content"].as_str().unwrap_or_default().to_string()))
 }
+
+// ---------------------------------------------------------------- policy (#94)
+/// Build the (secret-free) OPA policy input for a phase.
+fn policy_input(phase: &str, driver: &str, target_names: &[String],
+                scenario: Option<&Value>) -> Value {
+    let epoch = |v: &Value| v.as_str()
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|d| d.timestamp()).unwrap_or(0);
+    let scenario_json = match scenario {
+        Some(sc) => json!({"device":sc["device"],"tag":sc["tag"],
+            "vlanId":sc["vlanId"],"vlanRange":sc["vlanRange"],
+            "prefix":sc["prefix"],"gateway":sc["gateway"],
+            "scheduledStart":sc["scheduledStart"],
+            "scheduledEnd":sc["scheduledEnd"],
+            "scheduledStartEpoch":epoch(&sc["scheduledStart"]),
+            "scheduledEndEpoch":epoch(&sc["scheduledEnd"])}),
+        None => Value::Null,
+    };
+    let config_lines: Vec<String> = match scenario {
+        Some(sc) => render_cisco_vlan_config(sc).lines()
+            .map(|l| l.to_string()).collect(),
+        None => Vec::new(),
+    };
+    json!({"phase":phase,"driver":driver,
+        "targetCount":target_names.len(),"targets":target_names,
+        "scenario":scenario_json,"configLines":config_lines,
+        "nowEpoch":chrono::Utc::now().timestamp()})
+}
+/// Evaluate policy, journal the decision (+ PR comment when a PR
+/// exists), then gate by mode: shadow logs only, enforce denies
+/// fail-closed before any push. Hard gates in this file are
+/// unchanged; policy can only make rules stricter.
+fn policy_check(e: &Engine, ctx: &SessionCtx, pipe_id: &str, phase: &str,
+                input: &Value, scenario: Option<&Value>)
+    -> Result<(Value, String), ApiError> {
+    let cfg = crate::policy::config(e);
+    let decision = crate::policy::evaluate(&cfg.bundle, input);
+    let decision_json = decision.to_json(&cfg, phase, input);
+    let summary = decision.summary(&cfg, phase);
+    let _ = journal(e, pipe_id, "gitops.policy.decision",
+        if decision.allow { "allow" } else { "deny" },
+        decision_json.clone(), &ctx.username);
+    if let Some(sc) = scenario {
+        pr_comment(e, sc, &ctx.username, &summary);
+    }
+    crate::policy::gate(&cfg, &decision)
+        .map_err(ApiError::conflict)?;
+    Ok((decision_json, summary))
+}
+fn policy_get(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    require(e, p, "gitops.policy.get", crate::spine::PERM_READ)?;
+    reject_unknown(p, &[])?;
+    let cfg = crate::policy::config(e);
+    Ok(json!({"engine":"regorus (embedded Rego/OPA policy language)",
+        "mode":cfg.mode,"policyVersion":cfg.version,
+        "bundleHash":cfg.bundle_hash,
+        "starterVersion":crate::policy::POLICY_VERSION,
+        "note":"shadow logs decisions without blocking; enforce denies fail-closed; hard gates stay in code"}))
+}
+fn policy_set(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "gitops.policy.set", crate::spine::PERM_ADMIN)?;
+    reject_unknown(p, &["mode", "bundle", "confirm"])?;
+    if p["confirm"].as_bool() != Some(true) {
+        return Err(ApiError::validation(
+            "confirm:true required to change GitOps policy"));
+    }
+    let mode = s(p, "mode");
+    // bundle: absent = keep, null = reset to starter, string = replace
+    // (validated by compiling before it is stored).
+    let bundle = match p.get("bundle") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(text)) => Some(Some(text.as_str())),
+        _ => return Err(ApiError::validation("bundle must be a Rego string or null")),
+    };
+    let cfg = crate::policy::set_config(e, mode.as_deref(), bundle)
+        .map_err(ApiError::validation)?;
+    let _ = e.audit(&ctx.username, "gitops.policy.set", "policy", "success",
+                    &format!("mode={} version={}", cfg.mode, cfg.version));
+    policy_get(e, &json!({"sessionId":p["sessionId"]}))
+}
+
 fn scenario_payload(sc: &Value) -> Value {
     let mut payload = json!({});
     if let Some(ci) = sc["ciId"].as_str() { payload["ciId"] = json!(ci); }
@@ -1290,6 +1392,28 @@ fn execute(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             itsm["number"].as_str().unwrap_or(&itsm_id),
             itsm["approvalState"].as_str().unwrap_or("unknown"))));
     }
+    // #94 OPA policy check before any push (shadow default:
+    // logged + PR comment, not blocked; enforce: deny or policy
+    // error fails closed here, before schedule/pre-check/push).
+    let execute_targets: Vec<String> = {
+        let mut st = e.conn.prepare(
+            "SELECT device_name FROM spine_targets WHERE changeset_id=?1 ORDER BY wave,seq")?;
+        let rows = st.query_map(params![cs_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let scenario_for_policy = if pipe["scenario"]["kind"].as_str() == Some("add-user-vlan") {
+        Some(pipe["scenario"].clone())
+    } else { None };
+    // Driver from the changeset (intent driver, frozen at plan).
+    let execute_driver: String = e.conn.query_row(
+        "SELECT driver FROM spine_changesets WHERE id=?1",
+        params![cs_id], |r| r.get(0)).unwrap_or_else(|_| "noop".into());
+    let policy_input = policy_input("execute", &execute_driver,
+        &execute_targets, scenario_for_policy.as_ref());
+    let (policy_decision, _policy_summary) = policy_check(
+        e, &ctx, &pipe_id, "execute", &policy_input,
+        scenario_for_policy.as_ref())?;
+
     // Scenario schedule gate: implementation only inside the
     // scheduled window; ticket approved -> scheduled -> implement
     // (in-execution) through the real local ITSM lifecycle.
@@ -1583,6 +1707,7 @@ fn execute(e: &Engine, p: &Value) -> Result<Value, ApiError> {
                     if status == "completed" { "success" } else { "failure" }, &run_id);
     let mut out = decorate(e, pipeline_row(e, &pipe_id)?);
     out["run"] = run;
+    out["policy"] = policy_decision;
     Ok(out)
 }
 
@@ -1742,6 +1867,8 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
         "gitops.execute" => execute(e, p),
         "gitops.finalize" => finalize(e, p),
         "gitops.status" => status(e, p),
+        "gitops.policy.get" => policy_get(e, p),
+        "gitops.policy.set" => policy_set(e, p),
         _ => Err(ApiError::validation("unknown gitops method")),
     }
 }

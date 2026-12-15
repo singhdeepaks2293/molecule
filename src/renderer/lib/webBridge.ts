@@ -470,6 +470,8 @@ const METHOD_MAP: Record<
   gitopsExecute: "gitops.execute",
   gitopsFinalize: "gitops.finalize",
   gitopsStatus: "gitops.status",
+  gitopsPolicyGet: "gitops.policy.get",
+  gitopsPolicySet: "gitops.policy.set",
   adapterTypeList: "adapter.type.list",
   adapterList: "adapter.list",
   adapterGet: "adapter.get",

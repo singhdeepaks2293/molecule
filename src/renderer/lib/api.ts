@@ -835,6 +835,8 @@ export interface RendererApi {
   gitopsExecute(req?: any): Promise<ApiResult<any>>;
   gitopsFinalize(req?: any): Promise<ApiResult<any>>;
   gitopsStatus(req?: any): Promise<ApiResult<any>>;
+  gitopsPolicyGet(req?: any): Promise<ApiResult<any>>;
+  gitopsPolicySet(req?: any): Promise<ApiResult<any>>;
   adapterTypeList(req?: any): Promise<ApiResult<any>>;
   adapterList(req?: any): Promise<ApiResult<any>>;
   adapterGet(req?: any): Promise<ApiResult<any>>;
@@ -3381,6 +3383,8 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     gitopsExecute: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsExecute({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     gitopsFinalize: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsFinalize({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     gitopsStatus: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsStatus({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    gitopsPolicyGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsPolicyGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    gitopsPolicySet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsPolicySet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterTypeList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterTypeList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

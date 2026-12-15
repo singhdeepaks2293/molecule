@@ -711,3 +711,78 @@ fn gitops_vlan_reconcile_after_completion_stays_completed() {
     let changes = rpc.ok("itsm.change.list", json!({"sessionId":op,"limit":50}));
     assert_eq!(changes["total"], 1, "{changes}");
 }
+
+#[test]
+fn gitops_policy_shadow_logs_enforce_blocks() {
+    let mut rpc = Rpc::new();
+    let admin = rpc.admin();
+    let op = rpc.user(&admin, "op1", "Network Engineer-Operator");
+    let ap = rpc.user(&admin, "ap1", "Approver");
+    let site = rpc.ok("sot.site.create", json!({"sessionId":op,"slug":"pune-1",
+        "name":"Pune 1","country":"IN"}))["id"].as_str().unwrap().to_string();
+    rpc.ok("sot.device.create", json!({"sessionId":op,"siteId":site,"name":"sw1"}));
+    rpc.ok("git.repo.create", json!({"sessionId":admin,"slug":"intent",
+        "displayName":"Intent"}));
+
+    // Default: shadow mode, starter bundle.
+    let pol = rpc.ok("gitops.policy.get", json!({"sessionId":op}));
+    assert_eq!(pol["mode"], "shadow", "{pol}");
+    assert_eq!(pol["policyVersion"], "gitops-starter-v1", "{pol}");
+
+    // Broken bundle refused at set time (validated by compiling).
+    let (_, msg) = rpc.err("gitops.policy.set", json!({"sessionId":admin,
+        "confirm":true,"bundle":"not rego {{{"}));
+    assert!(msg.contains("policy"), "{msg}");
+    // Operator cannot set policy (spine:admin required).
+    rpc.err("gitops.policy.set", json!({"sessionId":op,"confirm":true,
+        "mode":"enforce"}));
+
+    // Custom deny-all bundle in shadow: decision logged, flow NOT blocked.
+    let deny_all = "package molecule.gitops\ndefault allow := false\n\
+        allow if { count(deny) == 0 }\n\
+        deny contains \"test deny-all\" if { input.phase == \"reconcile\" }\n\
+        deny contains \"test deny-all\" if { input.phase == \"execute\" }";
+    let pol = rpc.ok("gitops.policy.set", json!({"sessionId":admin,
+        "confirm":true,"mode":"shadow","bundle":deny_all}));
+    assert!(pol["policyVersion"].as_str().unwrap().starts_with("custom-"), "{pol}");
+    rpc.commit_intent(&admin, "intent.json", json!({
+        "schemaVersion":1,"title":"Shadow noop","driver":"noop","targets":["sw1"]}));
+    rpc.ok("gitops.pipeline.create", json!({"sessionId":op,"name":"core",
+        "repo":"intent","path":"intent.json","ref":"main"}));
+    let rec = rpc.ok("gitops.reconcile", json!({"sessionId":op,"id":"core"}));
+    assert_eq!(rec["status"], "awaiting_approval", "{rec}");
+    assert_eq!(rec["policy"]["allow"], false, "{rec}");
+    assert_eq!(rec["policy"]["mode"], "shadow");
+    assert!(rec["policy"]["inputHash"].as_str().unwrap().len() == 64);
+    rpc.approve_both(&op, &ap, &rec);
+    let done = rpc.ok("gitops.execute", json!({"sessionId":op,"id":"core"}));
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["policy"]["allow"], false, "{done}");
+    // Decision journalled + visible on pipeline status.
+    let st = rpc.ok("gitops.status", json!({"sessionId":op,"id":"core"}));
+    assert_eq!(st["policy"]["allow"], false, "{st}");
+    assert!(st["events"].as_array().unwrap().iter()
+        .any(|e| e["event"] == "gitops.policy.decision"), "{st}");
+
+    // Enforce mode: same bundle now blocks reconcile fail-closed,
+    // no changeset created.
+    rpc.ok("gitops.policy.set", json!({"sessionId":admin,"confirm":true,
+        "mode":"enforce"}));
+    rpc.commit_intent(&admin, "intent2.json", json!({
+        "schemaVersion":1,"title":"Enforce noop","driver":"noop","targets":["sw1"]}));
+    rpc.ok("gitops.pipeline.create", json!({"sessionId":op,"name":"core2",
+        "repo":"intent","path":"intent2.json","ref":"main"}));
+    let (_, msg) = rpc.err("gitops.reconcile", json!({"sessionId":op,"id":"core2"}));
+    assert!(msg.contains("policy denied"), "{msg}");
+    let pipe2 = rpc.ok("gitops.pipeline.get", json!({"sessionId":op,"id":"core2"}));
+    assert!(pipe2["changesetId"].is_null(), "{pipe2}");
+    assert_eq!(pipe2["policy"]["allow"], false, "{pipe2}");
+
+    // Reset to starter + shadow: reconcile allowed again.
+    let pol = rpc.ok("gitops.policy.set", json!({"sessionId":admin,
+        "confirm":true,"mode":"shadow","bundle":null}));
+    assert_eq!(pol["policyVersion"], "gitops-starter-v1", "{pol}");
+    let rec2 = rpc.ok("gitops.reconcile", json!({"sessionId":op,"id":"core2"}));
+    assert_eq!(rec2["status"], "awaiting_approval", "{rec2}");
+    assert_eq!(rec2["policy"]["allow"], true, "{rec2}");
+}

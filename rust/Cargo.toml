@@ -80,6 +80,15 @@ minijinja = { version = "3.1.0", features = ["serde", "fuel", "loop_controls"] }
 # re-audit licenses (docs/schema/20-transports.md) before floating.
 russh = { version = "=0.66.1", default-features = false, features = ["ring", "rsa"] }
 tokio = { version = "=1.54.1", features = ["rt", "time", "net", "io-util"] }
+# #94 OPA first slice: embedded Rego (OPA policy language)
+# interpreter, pure Rust, no OPA server/container. regorus
+# 0.15.0, MIT AND Apache-2.0 AND BSD-3-Clause (Microsoft).
+# Minimal features only (std+arc): default full-opa/rvm pulls
+# ~175 packages; minimal resolves ~21 new crates over the
+# existing lock (anyhow/parking_lot/verus proc-macros etc.).
+# Verified 2026-12-15 in a throwaway crate: allow/deny eval OK.
+# Pinned exactly; re-audit before floating.
+regorus = { version = "=0.15.0", default-features = false, features = ["std", "arc"] }
 
 [profile.release]
 opt-level = 2

@@ -49,6 +49,7 @@ mod transport;
 mod snmp;
 mod writeback;
 mod workflow;
+mod policy;
 
 use std::{
     io::{BufWriter, Read, Write},
