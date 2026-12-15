@@ -4370,6 +4370,7 @@ pub(crate) fn submit_job_inner(
                 "set_hostname" => &["op", "name"],
                 "set_interface_description" => &["op", "interface", "description"],
                 "set_ntp_server" => &["op", "address"],
+                "add_vlan" | "remove_vlan" => &["op", "vlanId", "name", "gateway"],
                 _ => return Err(ApiError::validation(format!(
                     "unknown typed op '{kind}'; arbitrary CLI is refused"))),
             };

@@ -724,7 +724,7 @@ def _run_apply(ctx: CapabilityContext, result: dict[str, Any], started: float) -
     post-check expected lines; mismatch is failed/unknown, never
     success, never blind rollback.
     """
-    from molecule_relay.apply_ops import ApplyOpError, expected_lines, render_ops, validate_apply
+    from molecule_relay.apply_ops import ApplyOpError, absent_lines, expected_lines, render_ops, validate_apply
 
     def done(status, summary, details, code=None):
         result["status"] = status
@@ -773,6 +773,7 @@ def _run_apply(ctx: CapabilityContext, result: dict[str, Any], started: float) -
                     {**details, "outcome": "unknown", "failureDetail": detail}, code)
     result["configHashes"]["after"] = "sha256:" + hashlib.sha256(after.encode()).hexdigest()
     still = [l for l in expected_lines(ctx.platform, spec["ops"]) if l not in after]
+    still += [f"still present: {l}" for l in absent_lines(ctx.platform, spec["ops"]) if l in after]
     if still:
         return done("failed",
                     "post-check failed: expected lines absent after apply; outcome unknown, reconcile",

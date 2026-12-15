@@ -833,6 +833,7 @@ export interface RendererApi {
   gitopsPipelineGet(req?: any): Promise<ApiResult<any>>;
   gitopsReconcile(req?: any): Promise<ApiResult<any>>;
   gitopsExecute(req?: any): Promise<ApiResult<any>>;
+  gitopsFinalize(req?: any): Promise<ApiResult<any>>;
   gitopsStatus(req?: any): Promise<ApiResult<any>>;
   adapterTypeList(req?: any): Promise<ApiResult<any>>;
   adapterList(req?: any): Promise<ApiResult<any>>;
@@ -3378,6 +3379,7 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     gitopsPipelineGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsPipelineGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     gitopsReconcile: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsReconcile({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     gitopsExecute: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsExecute({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    gitopsFinalize: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsFinalize({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     gitopsStatus: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).gitopsStatus({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterTypeList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterTypeList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

@@ -1,4 +1,4 @@
-# 23 — GitOps local E2E (#82, schema v54; running-config-in-Git v55)
+# 23 — GitOps local E2E (#82, schema v54; running-config-in-Git v55; user-VLAN scenario v56)
 
 The all-local GitOps loop: **Intent → Observe → Plan → Execute →
 Verify/Recover** using only inbuilt components — built-in Git
@@ -139,7 +139,7 @@ check slug run as the post-execute verification;
  "runningConfig":{"enabled":true}}
 ```
 
-## RPCs (6) and permissions
+## RPCs (7) and permissions
 
 Reuses spine permissions — no new permission. Reading intent
 additionally requires `git:read`; creating the ITSM change goes
@@ -153,6 +153,7 @@ by the ITSM module itself.
 | `gitops.pipeline.get` | `spine:read` | `{id}` or `{name}` |
 | `gitops.reconcile` | `spine:write` + `git:read` | observe + plan + ITSM link; stops at approval gate; idempotent per commit+intent hash |
 | `gitops.execute` | `spine:write` | refuses unless spine **and** ITSM approvals are in; runs + verifies |
+| `gitops.finalize` | `spine:read` + ITSM verify/close | scenario only: verifier (≠ executor) verifies + closes local ITSM ticket |
 | `gitops.status` | `spine:read` | pipeline + `effectiveStatus` + changeset/ITSM state + last 50 journal events |
 
 Pipeline rows carry `commit`, `intentHash`, `changesetId`,
@@ -175,6 +176,105 @@ instruction).
 - 6 `gitops.*` event schemas. No new permissions (99 unchanged).
 - v55: `gitops_pipelines.running_config_json` (intent
   `runningConfig` config + pre/post snapshot result).
+- v56: `gitops_pipelines.scenario_json` + `gitops_prs` /
+  `gitops_pr_comments` (PR-lite over built-in Git); pipeline
+  status CHECK expanded with `precheck_failed`/`rolled_back`
+  (table rebuild).
+
+## Part 3: add-user-vlan scenario (local inbuilt, v56)
+
+User scenario: add user VLAN on switch01 (tag `ull`, range 10-20,
+ull → VLAN 15) → PR + ticket comment + reservation inactive →
+scheduled → implement at scheduled time → Cisco config via AWX →
+SoT active → running config merged to main → PR + ticket closed.
+Local mapping (never dressed up as the external systems):
+
+| External | Local inbuilt stand-in |
+|---|---|
+| NetBox tag/VLAN/prefix | local SoT tag + `sot_vlans`/`sot_prefixes`, status `draft` = reserved/inactive → `active` |
+| ServiceNow ticket | local ITSM change: draft → pending-approval → approved → scheduled → in-execution (implement) → executed → verified → closed |
+| PR (Gitea/GitHub) | built-in Git intent branch + `gitops_prs` PR-lite record + comments |
+| AWX push | rendered Cisco config + Ansible playbook artifacts on PR branch; actual push = Relay typed op `add_vlan` (canary, flag/kill-switch gated) |
+| device/switch01 main running config | `devices/switch01/running-config.txt` on `main` |
+
+**Baseline first (user direction 2026-12-15):** before the scenario
+starts, current running config already lives on `main` at
+`devices/switch01/running-config.txt`. The PR branch is based on
+that main; pre/post snapshots and the final merge update that same
+file in place (never create-only).
+
+Intent:
+
+```json
+{"schemaVersion":1,"title":"Add user VLAN on switch01",
+ "kind":"add-user-vlan","device":"switch01","tag":"ull",
+ "vlanRange":[10,20],
+ "scheduledStart":"2026-12-15T12:00:00Z",
+ "scheduledEnd":"2026-12-15T13:00:00Z",
+ "ciId":"<lab switch1 CI id>","endpointId":"<ssh endpoint id>"}
+```
+
+Allocation: range must be within 10-20; `ull` → 15 deterministic;
+device must carry the tag in local SoT; unknown tag / out-of-range /
+existing VLAN or prefix in any state fails closed. Prefix scheme
+`10.0.<vlan>.0/24`, gateway `10.0.<vlan>.1`, name
+`user-vlan-15-ull`. `runningConfig` must stay enabled.
+
+Reconcile: changeset (planned after reservation so baseline
+includes draft rows) + local ITSM ticket with scheduled window +
+SoT reservation draft/inactive + PR branch
+`intent/switch01-vlan15-<hash8>` with `config/switch01.cisco.cfg`,
+`playbooks/add-user-vlan.yml`, intent copy + PR comment naming
+ticket number, VLAN 15, prefix, inactive reservation, schedule.
+Stops at both approvals.
+
+Baseline commit SHA is pinned in scenario/PR comment at
+reconcile. Recovery uses git diff against that pinned baseline
+(`baseline..post`), never `HEAD~1` blindly (HEAD~1 only equals
+baseline if nothing committed between).
+
+Pre-checks (before push; any failure = `precheck_failed`, device
+not pushed, reservation inactive, PR/ticket open, checks recorded
+in pipeline + PR comment): baseline running config exists on main
+at pinned commit, tag/range allocation valid, reservation draft +
+prefix free, rendered config valid, endpoint active + credential
+bound + trusted hostkey (SSH), device reachable via Relay
+`config.fetch`, VLAN 15 not already present (exact-desired =
+idempotent note, still refused over pre-existing VLAN).
+
+Execute: refuses before/after the scheduled window (reservation
+stays inactive, PR/ticket open). Inside window: ticket
+approved → scheduled → in-execution (dry-run recorded from rendered
+artifacts; backup ref = baseline running config on main), pre
+snapshot, Relay `add_vlan {vlanId:15,name,gateway}` canary
+(EOS: `interface Vlan15` SVI; IOS-XE: `vlan 15` + SVI; worker
+post-checks running-config), post snapshot, then SoT VLAN+prefix
+→ active, merge commit on main (PR artifacts + latest
+`devices/switch01/running-config.txt`, referencing PR), PR state
+`merged`/closed, ticket `executed`.
+
+Post-checks after push: device reachable, running-config contains
+`interface Vlan15`, name, SVI gateway/prefix; diff pinned
+baseline → post snapshot recorded in pipeline + PR comment
+(expected only VLAN lines added). If post-check FAILS: automatic
+bounded rollback via typed op `remove_vlan` (only VLAN created by
+this run; pre-check proved absence; never full-config replace),
+re-verify VLAN gone, post-rollback snapshot committed, diff
+baseline → post-rollback recorded (expected empty), reservation
+back to draft/inactive-released, SoT not active, PR comment +
+ticket unsuccessful, pipeline `rolled_back`. If rollback
+fails/unknown: `recovery_required`, human reconcile, never claim
+rolled back. `gitops.finalize` by a
+different user (ITSM SoD executor ≠ verifier) verifies + closes
+the ticket. Any failure: `recovery_required`, reservation stays
+draft/inactive, PR/ticket not closed, never blind rollback.
+
+Lab mapping: scenario device `switch01` (SoT/intent/PR/branch path)
+maps via `ciId`/`endpointId` to lab switch1 172.24.23.6 (EOS
+flavour, hostname switch1). EOS SVI `interface Vlan15` is
+supported by the lab device CLI; global `vlan 15` block is rendered
+only in the Cisco artifact / IOS-XE op form.
+
 
 ## Honest limits
 

@@ -861,6 +861,7 @@ const api: MoleculeApi = {
   gitopsPipelineGet: (req: any) => invoke<any>("gitops.pipeline.get", { ...req }),
   gitopsReconcile: (req: any) => invoke<any>("gitops.reconcile", { ...req }),
   gitopsExecute: (req: any) => invoke<any>("gitops.execute", { ...req }),
+  gitopsFinalize: (req: any) => invoke<any>("gitops.finalize", { ...req }),
   gitopsStatus: (req: any) => invoke<any>("gitops.status", { ...req }),
   adapterTypeList: (req: any) => invoke<any>("adapter.type.list", { ...req }),
   adapterList: (req: any) => invoke<any>("adapter.list", { ...req }),

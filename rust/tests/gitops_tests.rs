@@ -25,10 +25,15 @@ impl Rpc {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&git_dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let worker = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests").join("fake_relay_worker.py");
         let mut child = Command::new(env!("CARGO_BIN_EXE_molecule-engine"))
             .env("MOLECULE_DATA_DIR", &dir)
             .env("MOLECULE_GIT_DIR", &git_dir)
             .env("MOLECULE_LOG", "error")
+            .env("MOLECULE_RELAY_WORKER", &worker)
+            .env("MOLECULE_RELAY_PYTHON", "/usr/bin/python3")
+            .env("FAKE_WORKER_STATE_FILE", dir.join("fake-device-state.txt"))
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
             .spawn().expect("spawn molecule-engine");
         let stdin = child.stdin.take().unwrap();
@@ -51,6 +56,9 @@ impl Rpc {
             Err((result["error"]["code"].as_str().unwrap_or("?").to_string(),
                  result["error"]["message"].as_str().unwrap_or("?").to_string()))
         }
+    }
+    fn marker(&self, suffix: &str) {
+        std::fs::write(self.dir.join(format!("fake-device-state.txt.{suffix}")), "1").unwrap();
     }
     fn ok(&mut self, method: &str, params: Value) -> Value {
         self.api(method, params).unwrap_or_else(|e| panic!("{method} expected ok, got {}: {}", e.0, e.1))
@@ -347,4 +355,278 @@ fn gitops_relay_apply_running_config_snapshot_fail_closed() {
         "files":[{"path":"devices/sw1/running-config.txt",
                   "content":"hostname sw1\npassword=SuperSecretValue123\n"}]}));
     assert!(msg.contains("secret"), "{msg}");
+}
+
+
+fn vlan_lab(rpc: &mut Rpc, admin: &str, op: &str) -> (String, String) { vlan_lab_inner(rpc, admin, op, true) }
+fn vlan_lab_inner(rpc: &mut Rpc, admin: &str, op: &str, baseline: bool) -> (String, String) {
+    let site = rpc.ok("sot.site.create", json!({"sessionId":op,"slug":"pune-1",
+        "name":"Pune 1","country":"IN"}))["id"].as_str().unwrap().to_string();
+    let dev = rpc.ok("sot.device.create", json!({"sessionId":op,"siteId":site,
+        "name":"switch01","managementIp":"172.24.23.6"}));
+    rpc.ok("sot.tag.create", json!({"sessionId":op,"slug":"ull","name":"ULL"}));
+    rpc.ok("sot.tag.assign", json!({"sessionId":op,"entityType":"device",
+        "entityId":dev["id"],"slug":"ull"}));
+    rpc.ok("git.repo.create", json!({"sessionId":admin,"slug":"intent",
+        "displayName":"Intent"}));
+    if baseline {
+        rpc.ok("git.consumer.commit", json!({"sessionId":admin,
+            "slug":"intent","branch":"main","message":"baseline switch01 running config",
+            "files":[{"path":"devices/switch01/running-config.txt",
+                      "content":"hostname switch01\n! baseline before VLAN scenario\n"}]}));
+    }
+    let ci = rpc.ok("itsm.cmdb.createCi", json!({"sessionId":op,"ciClass":"switch",
+        "name":"switch01","ownerId":"op1","attributes":{"managementIp":"172.24.23.6"}}));
+    let group = rpc.ok("relay.group.create", json!({"sessionId":admin,
+        "name":"lab-switch01","rolloutStage":"canary","labOnly":true}));
+    rpc.ok("relay.group.addMember", json!({"sessionId":admin,
+        "groupId":group["id"],"ciId":ci["id"]}));
+    let ep = rpc.ok("relay.endpoint.create", json!({"sessionId":admin,
+        "ciId":ci["id"],"kind":"ssh","address":"172.24.23.6","port":22,
+        "transport":"ssh","isPrimary":true}));
+    rpc.ok("relay.device.setPlatformFacts", json!({"sessionId":admin,
+        "ciId":ci["id"],"platform":"eos","platformVersion":"4.32",
+        "model":"DRN-7050X","serial":"FAKE-1","source":"manual","confidence":"unverified"}));
+    rpc.ok("relay.device.setCredential", json!({"sessionId":admin,
+        "ciId":ci["id"],"endpointId":ep["id"],"kind":"password",
+        "privilege":"read-only","username":"labuser","value":"lab-secret-password"}));
+    rpc.ok("relay.hostkey.trust", json!({"sessionId":admin,"host":"172.24.23.6",
+        "fingerprint":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "endpointId":ep["id"]}));
+    rpc.ok("transport.settings.set", json!({"sessionId":admin,"confirm":true,
+        "defaultMode":"real","killSwitch":false,
+        "enabled":{"relayConfigApply":true},"reason":"gitops vlan test"}));
+    (ci["id"].as_str().unwrap().to_string(), ep["id"].as_str().unwrap().to_string())
+}
+
+fn rfc3339(offset_secs: i64) -> String {
+    // Civil-date conversion without chrono (tests stay std-only):
+    // use the engine-visible format via a fixed known epoch anchor
+    // is fragile, so shell out to date(1) which is present in CI.
+    let out = Command::new("date")
+        .args(["-u", "-d", &format!("@{}", std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + offset_secs),
+            "+%Y-%m-%dT%H:%M:%SZ"])
+        .output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn gitops_add_user_vlan_scenario_local() {
+    let mut rpc = Rpc::new();
+    let admin = rpc.admin();
+    let op = rpc.user(&admin, "op1", "Network Engineer-Operator");
+    let ap = rpc.user(&admin, "ap1", "Approver");
+    let site = rpc.ok("sot.site.create", json!({"sessionId":op,"slug":"pune-1",
+        "name":"Pune 1","country":"IN"}))["id"].as_str().unwrap().to_string();
+    let dev = rpc.ok("sot.device.create", json!({"sessionId":op,"siteId":site,
+        "name":"switch01","managementIp":"172.24.23.6"}));
+    rpc.ok("sot.tag.create", json!({"sessionId":op,"slug":"ull","name":"ULL"}));
+    rpc.ok("sot.tag.assign", json!({"sessionId":op,"entityType":"device",
+        "entityId":dev["id"],"slug":"ull"}));
+    rpc.ok("git.repo.create", json!({"sessionId":admin,"slug":"intent",
+        "displayName":"Intent"}));
+    // Baseline running config on main BEFORE the scenario starts.
+    let baseline = rpc.ok("git.consumer.commit", json!({"sessionId":admin,
+        "slug":"intent","branch":"main","message":"baseline switch01 running config",
+        "files":[{"path":"devices/switch01/running-config.txt",
+                  "content":"hostname switch01\n! baseline before VLAN scenario\n"}]}));
+    // Lab Relay target named switch01 (CI) + transport flag on.
+    let ci = rpc.ok("itsm.cmdb.createCi", json!({"sessionId":op,"ciClass":"switch",
+        "name":"switch01","ownerId":"op1","attributes":{"managementIp":"172.24.23.6"}}));
+    let group = rpc.ok("relay.group.create", json!({"sessionId":admin,
+        "name":"lab-switch01","rolloutStage":"canary","labOnly":true}));
+    rpc.ok("relay.group.addMember", json!({"sessionId":admin,
+        "groupId":group["id"],"ciId":ci["id"]}));
+    let ep = rpc.ok("relay.endpoint.create", json!({"sessionId":admin,
+        "ciId":ci["id"],"kind":"ssh","address":"172.24.23.6","port":22,
+        "transport":"ssh","isPrimary":true}));
+    rpc.ok("relay.device.setPlatformFacts", json!({"sessionId":admin,
+        "ciId":ci["id"],"platform":"eos","platformVersion":"4.32",
+        "model":"DRN-7050X","serial":"FAKE-1","source":"manual","confidence":"unverified"}));
+    rpc.ok("relay.device.setCredential", json!({"sessionId":admin,
+        "ciId":ci["id"],"endpointId":ep["id"],"kind":"password",
+        "privilege":"read-only","username":"labuser","value":"lab-secret-password"}));
+    rpc.ok("relay.hostkey.trust", json!({"sessionId":admin,"host":"172.24.23.6",
+        "fingerprint":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "endpointId":ep["id"]}));
+    rpc.ok("transport.settings.set", json!({"sessionId":admin,"confirm":true,
+        "defaultMode":"real","killSwitch":false,
+        "enabled":{"relayConfigApply":true},"reason":"gitops vlan test"}));
+
+    // Future-scheduled intent: reconcile reserves + PR, execute refused early.
+    rpc.commit_intent(&admin, "vlan.json", json!({
+        "schemaVersion":1,"title":"Add user VLAN on switch01","kind":"add-user-vlan",
+        "device":"switch01","tag":"ull","vlanRange":[10,20],
+        "scheduledStart":rfc3339(3600),"scheduledEnd":rfc3339(7200),
+        "ciId":ci["id"],"endpointId":ep["id"]}));
+    rpc.ok("gitops.pipeline.create", json!({"sessionId":op,"name":"vlan",
+        "repo":"intent","path":"vlan.json","ref":"main"}));
+    let rec = rpc.ok("gitops.reconcile", json!({"sessionId":op,"id":"vlan"}));
+    assert_eq!(rec["status"], "awaiting_approval", "{rec}");
+    assert_eq!(rec["scenario"]["vlanId"], 15, "{rec}");
+    assert_eq!(rec["scenario"]["prefix"], "10.0.15.0/24");
+    assert_eq!(rec["scenario"]["reservation"]["status"], "draft");
+    assert_eq!(rec["pr"]["state"], "open", "{rec}");
+    let comment = rec["pr"]["comments"][0]["body"].as_str().unwrap();
+    assert!(comment.contains("CHG-") && comment.contains("VLAN 15")
+        && comment.contains("10.0.15.0/24") && comment.contains("inactive"), "{comment}");
+    let vlans = rpc.ok("sot.vlan.list", json!({"sessionId":op,"limit":50}));
+    assert_eq!(vlans["items"][0]["status"], "draft", "{vlans}");
+    assert_eq!(vlans["items"][0]["vid"], 15);
+    rpc.approve_both(&op, &ap, &rec);
+    let (_, msg) = rpc.err("gitops.execute", json!({"sessionId":admin,"id":"vlan"}));
+    assert!(msg.contains("scheduled implementation window starts"), "{msg}");
+
+    // Due intent (new commit): conflict with existing reservation fails closed.
+    rpc.commit_intent(&admin, "vlan2.json", json!({
+        "schemaVersion":1,"title":"Add user VLAN again","kind":"add-user-vlan",
+        "device":"switch01","tag":"ull","vlanRange":[10,20],
+        "scheduledStart":rfc3339(-3600),"scheduledEnd":rfc3339(3600),
+        "ciId":ci["id"],"endpointId":ep["id"]}));
+    rpc.ok("gitops.pipeline.create", json!({"sessionId":op,"name":"vlan2",
+        "repo":"intent","path":"vlan2.json","ref":"main"}));
+    let (_, msg) = rpc.err("gitops.reconcile", json!({"sessionId":op,"id":"vlan2"}));
+    assert!(msg.contains("already exists/reserved"), "{msg}");
+
+    // Unknown tag allocation fails closed.
+    rpc.commit_intent(&admin, "vlan3.json", json!({
+        "schemaVersion":1,"title":"Bad tag","kind":"add-user-vlan",
+        "device":"switch01","tag":"unknown-tag","vlanRange":[10,20],
+        "scheduledStart":rfc3339(-3600),"scheduledEnd":rfc3339(3600)}));
+    rpc.ok("gitops.pipeline.create", json!({"sessionId":op,"name":"vlan3",
+        "repo":"intent","path":"vlan3.json","ref":"main"}));
+    let (_, msg) = rpc.err("gitops.reconcile", json!({"sessionId":op,"id":"vlan3"}));
+    assert!(msg.contains("does not carry tag") || msg.contains("allocation policy"), "{msg}");
+    let _ = baseline;
+}
+
+#[test]
+fn gitops_add_user_vlan_scenario_due_execute_and_finalize() {
+    let mut rpc = Rpc::new();
+    let admin = rpc.admin();
+    let op = rpc.user(&admin, "op1", "Network Engineer-Operator");
+    let ap = rpc.user(&admin, "ap1", "Approver");
+    let (ci_id, ep_id) = vlan_lab(&mut rpc, &admin, &op);
+    rpc.commit_intent(&admin, "vlan.json", json!({
+        "schemaVersion":1,"title":"Add user VLAN on switch01","kind":"add-user-vlan",
+        "device":"switch01","tag":"ull","vlanRange":[10,20],
+        "scheduledStart":rfc3339(-3600),"scheduledEnd":rfc3339(3600),
+        "ciId":ci_id,"endpointId":ep_id}));
+    rpc.ok("gitops.pipeline.create", json!({"sessionId":op,"name":"vlan",
+        "repo":"intent","path":"vlan.json","ref":"main"}));
+    let rec = rpc.ok("gitops.reconcile", json!({"sessionId":op,"id":"vlan"}));
+    assert_eq!(rec["scenario"]["vlanId"], 15, "{rec}");
+    rpc.approve_both(&op, &ap, &rec);
+    let done = rpc.ok("gitops.execute", json!({"sessionId":admin,"id":"vlan"}));
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["scenario"]["state"], "implemented-awaiting-verification", "{done}");
+    assert_eq!(done["scenario"]["reservation"]["status"], "active");
+    assert!(done["scenario"]["baseline"]["commit"].is_string(), "{done}");
+    assert_eq!(done["scenario"]["checks"]["pre"]["passed"], true, "{done}");
+    assert_eq!(done["scenario"]["checks"]["post"]["passed"], true, "{done}");
+    let added = done["scenario"]["checks"]["post"]["diffBaselineToPost"]["added"]
+        .as_array().unwrap();
+    assert!(added.iter().any(|l| l.as_str().unwrap_or_default().contains("Vlan15")), "{done}");
+    assert_eq!(done["pr"]["state"], "merged", "{done}");
+    assert!(done["pr"]["mergeCommit"].is_string());
+    let vlans = rpc.ok("sot.vlan.list", json!({"sessionId":op,"limit":50}));
+    assert_eq!(vlans["items"][0]["status"], "active", "{vlans}");
+    let prefixes = rpc.ok("sot.prefix.list", json!({"sessionId":op,"limit":50}));
+    assert_eq!(prefixes["items"][0]["status"], "active", "{prefixes}");
+    assert_eq!(prefixes["items"][0]["cidr"], "10.0.15.0/24");
+    // Baseline file on main updated in place with VLAN config.
+    let file = rpc.ok("git.file.get", json!({"sessionId":admin,"slug":"intent",
+        "ref":"main","path":"devices/switch01/running-config.txt"}));
+    let content = file["content"].as_str().unwrap_or_default();
+    assert!(content.contains("interface Vlan15"), "{file}");
+    assert!(content.contains("10.0.15.1"), "{file}");
+    let ch = rpc.ok("itsm.change.get", json!({"sessionId":op,"id":done["itsmChangeId"]}));
+    assert_eq!(ch["lifecycleState"], "executed", "{ch}");
+    // Finalize by verifier != executor closes ticket (demo-approver
+    // in live lab is Admin+Approver; here a second Admin).
+    let ap2 = rpc.user(&admin, "ap2", "Admin");
+    let fin = rpc.ok("gitops.finalize", json!({"sessionId":ap2,"id":"vlan"}));
+    assert_eq!(fin["scenario"]["state"], "closed", "{fin}");
+    let ch = rpc.ok("itsm.change.get", json!({"sessionId":op,"id":done["itsmChangeId"]}));
+    assert_eq!(ch["lifecycleState"], "closed", "{ch}");
+}
+
+#[test]
+fn gitops_vlan_postcheck_fail_auto_rollback() {
+    let mut rpc = Rpc::new();
+    let admin = rpc.admin();
+    let op = rpc.user(&admin, "op1", "Network Engineer-Operator");
+    let ap = rpc.user(&admin, "ap1", "Approver");
+    let (ci_id, ep_id) = vlan_lab(&mut rpc, &admin, &op);
+    rpc.commit_intent(&admin, "vlan.json", json!({
+        "schemaVersion":1,"title":"Add user VLAN on switch01","kind":"add-user-vlan",
+        "device":"switch01","tag":"ull","vlanRange":[10,20],
+        "scheduledStart":rfc3339(-3600),"scheduledEnd":rfc3339(3600),
+        "ciId":ci_id,"endpointId":ep_id}));
+    rpc.ok("gitops.pipeline.create", json!({"sessionId":op,"name":"vlan",
+        "repo":"intent","path":"vlan.json","ref":"main"}));
+    let rec = rpc.ok("gitops.reconcile", json!({"sessionId":op,"id":"vlan"}));
+    rpc.approve_both(&op, &ap, &rec);
+    rpc.marker("fail-postcheck");
+    let done = rpc.ok("gitops.execute", json!({"sessionId":admin,"id":"vlan"}));
+    assert_eq!(done["status"], "rolled_back", "{done}");
+    assert_eq!(done["scenario"]["state"], "rolled-back", "{done}");
+    assert_eq!(done["scenario"]["reservation"]["status"], "draft");
+    assert_eq!(done["scenario"]["rollback"]["vlanGone"], true, "{done}");
+    assert_eq!(done["pr"]["state"], "open", "{done}");
+    let vlans = rpc.ok("sot.vlan.list", json!({"sessionId":op,"limit":50}));
+    assert_eq!(vlans["items"][0]["status"], "draft", "{vlans}");
+    let ch = rpc.ok("itsm.change.get", json!({"sessionId":op,"id":done["itsmChangeId"]}));
+    assert_ne!(ch["lifecycleState"], "closed", "{ch}");
+}
+
+#[test]
+fn gitops_vlan_rollback_fail_recovery_required() {
+    let mut rpc = Rpc::new();
+    let admin = rpc.admin();
+    let op = rpc.user(&admin, "op1", "Network Engineer-Operator");
+    let ap = rpc.user(&admin, "ap1", "Approver");
+    let (ci_id, ep_id) = vlan_lab(&mut rpc, &admin, &op);
+    rpc.commit_intent(&admin, "vlan.json", json!({
+        "schemaVersion":1,"title":"Add user VLAN on switch01","kind":"add-user-vlan",
+        "device":"switch01","tag":"ull","vlanRange":[10,20],
+        "scheduledStart":rfc3339(-3600),"scheduledEnd":rfc3339(3600),
+        "ciId":ci_id,"endpointId":ep_id}));
+    rpc.ok("gitops.pipeline.create", json!({"sessionId":op,"name":"vlan",
+        "repo":"intent","path":"vlan.json","ref":"main"}));
+    let rec = rpc.ok("gitops.reconcile", json!({"sessionId":op,"id":"vlan"}));
+    rpc.approve_both(&op, &ap, &rec);
+    rpc.marker("fail-postcheck");
+    rpc.marker("fail-rollback");
+    let done = rpc.ok("gitops.execute", json!({"sessionId":admin,"id":"vlan"}));
+    assert_eq!(done["status"], "recovery_required", "{done}");
+    assert_eq!(done["scenario"]["rollback"]["state"], "unknown", "{done}");
+    assert_eq!(done["pr"]["state"], "open", "{done}");
+}
+
+#[test]
+fn gitops_vlan_precheck_fail_no_push() {
+    let mut rpc = Rpc::new();
+    let admin = rpc.admin();
+    let op = rpc.user(&admin, "op1", "Network Engineer-Operator");
+    let ap = rpc.user(&admin, "ap1", "Approver");
+    // No baseline running config on main -> pre-check must fail.
+    let (ci_id, ep_id) = vlan_lab_inner(&mut rpc, &admin, &op, false);
+    rpc.commit_intent(&admin, "vlan.json", json!({
+        "schemaVersion":1,"title":"Add user VLAN on switch01","kind":"add-user-vlan",
+        "device":"switch01","tag":"ull","vlanRange":[10,20],
+        "scheduledStart":rfc3339(-3600),"scheduledEnd":rfc3339(3600),
+        "ciId":ci_id,"endpointId":ep_id}));
+    rpc.ok("gitops.pipeline.create", json!({"sessionId":op,"name":"vlan",
+        "repo":"intent","path":"vlan.json","ref":"main"}));
+    let rec = rpc.ok("gitops.reconcile", json!({"sessionId":op,"id":"vlan"}));
+    rpc.approve_both(&op, &ap, &rec);
+    let done = rpc.ok("gitops.execute", json!({"sessionId":admin,"id":"vlan"}));
+    assert_eq!(done["status"], "precheck_failed", "{done}");
+    assert_eq!(done["scenario"]["checks"]["pre"]["passed"], false, "{done}");
+    assert_eq!(done["scenario"]["reservation"]["status"], "draft");
+    assert_eq!(done["pr"]["state"], "open", "{done}");
+    let vlans = rpc.ok("sot.vlan.list", json!({"sessionId":op,"limit":50}));
+    assert_eq!(vlans["items"][0]["status"], "draft", "{vlans}");
 }

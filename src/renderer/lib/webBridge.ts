@@ -468,6 +468,7 @@ const METHOD_MAP: Record<
   gitopsPipelineGet: "gitops.pipeline.get",
   gitopsReconcile: "gitops.reconcile",
   gitopsExecute: "gitops.execute",
+  gitopsFinalize: "gitops.finalize",
   gitopsStatus: "gitops.status",
   adapterTypeList: "adapter.type.list",
   adapterList: "adapter.list",

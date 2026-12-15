@@ -1702,7 +1702,7 @@ pub const WRITE_METHODS: &[&str] = &[
     "spine.run.start","spine.run.reconcile","spine.lease.release",
     "spine.reconcile",
     // GitOps #82 local writes (reconcile/execute govern changes).
-    "gitops.pipeline.create","gitops.reconcile","gitops.execute",
+    "gitops.pipeline.create","gitops.reconcile","gitops.execute","gitops.finalize",
     // Adapters #83 T3 writes (health/sync do outbound requests).
     "adapter.create","adapter.update","adapter.delete",
     "adapter.health.check","adapter.sync","adapter.conflict.resolve",

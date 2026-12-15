@@ -226,12 +226,14 @@ export function SpinePage() {
                       <td>{pl.name}<br /><small>{pl.repo}:{pl.path}@{pl.ref}</small>
                         {pl.lastError ? <><br /><small>{pl.lastError}</small></> : null}</td>
                       <td><Badge tone={tone(pl.effectiveStatus ?? pl.status)}>{pl.effectiveStatus ?? pl.status}</Badge>
-                        {pl.itsmChange ? <><br /><small>{pl.itsmChange.number} · {pl.itsmChange.approvalState}</small></> : null}</td>
+                        {pl.itsmChange ? <><br /><small>{pl.itsmChange.number} · {pl.itsmChange.lifecycleState} · {pl.itsmChange.approvalState}</small></> : null}
+                        {pl.scenario?.kind === "add-user-vlan" ? <><br /><small>VLAN {pl.scenario.vlanId} {pl.scenario.prefix} · reservation {pl.scenario.reservation?.status} · {pl.scenario.state}{pl.scenario.checks ? ` · pre ${pl.scenario.checks.pre?.passed ? "pass" : "fail"} post ${pl.scenario.checks.post ? (pl.scenario.checks.post.passed ? "pass" : "fail") : "pending"}` : ""}{pl.scenario.baseline?.commit ? ` · baseline ${pl.scenario.baseline.commit.slice(0,8)}…` : ""}{pl.pr ? ` · PR #${pl.pr.number} ${pl.pr.state} ${pl.pr.sourceBranch}` : ""}</small></> : null}</td>
                       <td>{pl.commit ? <code>{pl.commit.slice(0, 8)}…</code> : "—"}
                         {pl.runningConfig?.enabled ? <><br /><small>running-config: pre {pl.runningConfig.pre?.state ?? "pending"}{pl.runningConfig.pre?.commit ? ` ${pl.runningConfig.pre.commit.slice(0, 8)}…` : ""} · post {pl.runningConfig.post?.state ?? "pending"}{pl.runningConfig.post?.commit ? ` ${pl.runningConfig.post.commit.slice(0, 8)}…` : ""}<br />{pl.runningConfig.path}</small></> : null}</td>
                       <td>{canWrite ? <>
                         <Button loading={busy} onClick={() => gitopsAct("gitopsReconcile", { id: pl.id }, "Reconciled: awaiting approval")}>Reconcile</Button>{" "}
-                        <Button loading={busy} onClick={() => gitopsAct("gitopsExecute", { id: pl.id }, "Executed")}>Execute</Button>
+                        <Button loading={busy} onClick={() => gitopsAct("gitopsExecute", { id: pl.id }, "Executed")}>Execute</Button>{" "}
+                        {pl.scenario?.kind === "add-user-vlan" ? <Button loading={busy} onClick={() => gitopsAct("gitopsFinalize", { id: pl.id }, "Ticket verified + closed")}>Finalize</Button> : null}
                       </> : null}</td>
                     </tr>))}</tbody></table>}
               {canWrite ? <>

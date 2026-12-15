@@ -308,7 +308,7 @@ fn create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
                     "relay-apply payload.apply.ops must be 1..20 typed ops"))?;
             for op in ops {
                 let kind = op.get("op").and_then(|v| v.as_str()).unwrap_or_default();
-                if !matches!(kind, "set_hostname" | "set_interface_description" | "set_ntp_server") {
+                if !matches!(kind, "set_hostname" | "set_interface_description" | "set_ntp_server" | "add_vlan" | "remove_vlan") {
                     return Err(ApiError::validation(format!(
                         "relay-apply unknown typed op '{kind}'; arbitrary CLI is refused")));
                 }
@@ -1036,7 +1036,7 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
                  "description":"#83 T7 governed NetBox update-only single-object molecule_* custom fields; ETag CAS probe blocks unproven, 60m approval, durable outbox + read-back; lab-simulated without vault-ref credential"},
                 {"name":"relay-apply","available":true,"touchesDevices":true,
                  "simulated":false,"transport":"relay-config-apply",
-                 "description":"#82/#86 real device change via Relay config.apply typed ops only (set_hostname/set_interface_description/set_ntp_server), shadow|real canary, planRef=changeset, relayConfigApply flag + kill switch gated, max-fail 0; payload {ciId?,endpointId?,apply:{mode,canary,ops}}"},
+                 "description":"#82/#86 real device change via Relay config.apply typed ops only (set_hostname/set_interface_description/set_ntp_server/add_vlan/remove_vlan), shadow|real canary, planRef=changeset, relayConfigApply flag + kill switch gated, max-fail 0; payload {ciId?,endpointId?,apply:{mode,canary,ops}}"},
                 {"name":"awx-remote","available":true,"touchesDevices":true,
                  "simulated":false,"transport":"awx-adapter","readOnly":true,
                  "description":"#83 T6 external AWX read-only: job-template launch + poll via adapter connection, unknown on poll ambiguity"},

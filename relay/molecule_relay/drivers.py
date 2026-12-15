@@ -143,7 +143,31 @@ class FakeDriver(Driver):
         # Simulate device state: subsequent show running-config
         # returns prior canned config plus applied lines.
         prior = str(self.outputs.get("show running-config", ""))
-        self.outputs["show running-config"] = prior + "\n" + "\n".join(lines) + "\n"
+        for line in lines:
+            if line.startswith("no interface "):
+                target = line[len("no interface "):]
+                kept, skipping = [], False
+                for existing in prior.splitlines():
+                    if existing.strip() == f"interface {target}":
+                        skipping = True
+                        continue
+                    if skipping and existing.strip() in ("exit",) :
+                        skipping = False
+                        continue
+                    if skipping and (existing.startswith(("description", "ip address", "no shutdown"))
+                                     or existing.startswith(" ")):
+                        continue
+                    skipping = False
+                    kept.append(existing)
+                prior = "\n".join(kept) + "\n"
+            elif line.startswith("no vlan "):
+                vid = line[len("no vlan "):]
+                prior = "\n".join(
+                    l for l in prior.splitlines()
+                    if l.strip() not in (f"vlan {vid}",)) + "\n"
+            else:
+                prior = prior + line + "\n"
+        self.outputs["show running-config"] = prior
         return "configured"
 
     def close(self) -> None:

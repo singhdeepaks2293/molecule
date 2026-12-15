@@ -106,8 +106,8 @@ CAPABILITIES_BY_PLATFORM = {
     # as the Step 16 read-only capabilities, with planRef = the pack
     # version id (non-null) and a precheck payload of checks[] +
     # templates[] (see run_precheck below).
-    "ios-xe": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run"},
-    "eos": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run"},
+    "ios-xe": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run", "config.apply"},
+    "eos": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run", "config.apply"},
     "fortios": {"inventory.collect", "config.fetch", "config.backup", "config.diff", "precheck.run"},
 }
 
@@ -128,6 +128,22 @@ def advertisement():
             for platform, caps in sorted(CAPABILITIES_BY_PLATFORM.items())
         },
     }
+
+def _state_path():
+    return os.environ.get("FAKE_WORKER_STATE_FILE") or None
+
+def _applied_lines():
+    path = _state_path()
+    if path and os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+    return ""
+
+def _record_applied(text):
+    path = _state_path()
+    if path:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(text)
 
 FACTS = {
     "platform": "ios-xe",
@@ -1081,8 +1097,48 @@ def run_job(key, msg):
         kind = "output"
         facts = dict(pfacts)
     elif capability == "config.fetch":
-        content = f"config.fetch for {ci_id}\n! canned running-config (fake worker)\nhostname {sanitize(ci_id)}\n"
+        content = (f"hostname switch01\n! canned running-config (fake worker)\n"
+                   + _applied_lines())
         filename = f"config-{sanitize(ci_id)}.txt"
+        kind = "config"
+        facts = None
+    elif capability == "config.apply":
+        apply = msg.get("apply") or {}
+        ops = apply.get("ops") or []
+        rendered = []
+        for op in ops:
+            if op.get("op") == "remove_vlan":
+                rendered.append(f"no interface Vlan{op['vlanId']}")
+            elif op.get("op") == "add_vlan":
+                rendered += [f"interface Vlan{op['vlanId']}",
+                             f" description {op['name']}",
+                             f" ip address {op['gateway']}/24",
+                             f" ip address {op['gateway']} 255.255.255.0",
+                             " no shutdown"]
+            elif op.get("op") == "set_ntp_server":
+                rendered.append(f"ntp server {op['address']}")
+            elif op.get("op") == "set_hostname":
+                rendered.append(f"hostname {op['name']}")
+            else:
+                rendered.append(f"! typed op {op.get('op')}")
+        if apply.get("mode") == "real":
+            state = _state_path() or ""
+            ops_kinds = [o.get("op") for o in ops]
+            if "remove_vlan" in ops_kinds:
+                if not (state and os.path.exists(state + ".fail-rollback")):
+                    vid = ops[0]["vlanId"]
+                    kept = [l for l in _applied_lines().splitlines()
+                            if f"Vlan{vid}" not in l and "10.0.15.1" not in l
+                            and "user-vlan" not in l and "no shutdown" not in l]
+                    if state:
+                        with open(state, "w", encoding="utf-8") as fh:
+                            fh.write("\n".join(kept) + ("\n" if kept else ""))
+            elif "add_vlan" in ops_kinds and state and os.path.exists(state + ".fail-postcheck"):
+                _record_applied("interface Vlan15\n description wrong-name\n ip address 10.0.99.1/24\n")
+            else:
+                _record_applied("\n".join(rendered) + "\n")
+        content = "\n".join(rendered) + "\n"
+        filename = f"apply-{sanitize(ci_id)}.txt"
         kind = "output"
         facts = None
     elif capability == "config.backup":
@@ -1112,6 +1168,12 @@ def run_job(key, msg):
         "evidenceRefs": [ref],
         "summary": f"{capability} completed (fake worker, no device contacted)",
     }
+    if capability == "config.apply":
+        target_result["details"] = {
+            "applied": (msg.get("apply") or {}).get("mode") == "real",
+            "outcome": "applied", "postcheck": "passed",
+            "ops": (msg.get("apply") or {}).get("ops") or [],
+        }
     if capability in ("config.fetch", "config.backup"):
         # Mirror the real worker's _finish_config details (the
         # engine passes config details through to relay.job.get):

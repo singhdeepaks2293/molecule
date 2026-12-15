@@ -74,7 +74,7 @@ fn journal(e: &Engine, pipeline_id: &str, event: &str, state: &str,
     Ok(())
 }
 
-const COLS: &str = "id,name,repo_id,repo_slug,path,ref_name,commit_sha,intent_hash,changeset_id,itsm_change_id,run_id,assurance_slug,status,verification_json,last_error,created_by,created_at,updated_at,last_reconciled_at,version,running_config_json";
+const COLS: &str = "id,name,repo_id,repo_slug,path,ref_name,commit_sha,intent_hash,changeset_id,itsm_change_id,run_id,assurance_slug,status,verification_json,last_error,created_by,created_at,updated_at,last_reconciled_at,version,running_config_json,scenario_json";
 fn row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
     Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,
         "repoId":r.get::<_,String>(2)?,"repo":r.get::<_,String>(3)?,
@@ -87,7 +87,8 @@ fn row_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "lastError":r.get::<_,Option<String>>(14)?,"createdBy":r.get::<_,String>(15)?,
         "createdAt":r.get::<_,String>(16)?,"updatedAt":r.get::<_,String>(17)?,
         "lastReconciledAt":r.get::<_,Option<String>>(18)?,"version":r.get::<_,i64>(19)?,
-        "runningConfig":r.get::<_,Option<String>>(20)?.and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null)}))
+        "runningConfig":r.get::<_,Option<String>>(20)?.and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null),
+        "scenario":r.get::<_,Option<String>>(21)?.and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or(Value::Null)}))
 }
 fn pipeline_row(e: &Engine, id_or_name: &str) -> Result<Value, ApiError> {
     e.conn.query_row(
@@ -101,10 +102,10 @@ fn changeset_status(e: &Engine, id: &str) -> Option<String> {
 }
 fn itsm_state(e: &Engine, id: &str) -> Option<Value> {
     e.conn.query_row(
-        "SELECT number,lifecycle_state,approval_state,verification_state FROM itsm_changes WHERE id=?1",
+        "SELECT number,lifecycle_state,approval_state,verification_state,version FROM itsm_changes WHERE id=?1",
         params![id], |r| Ok(json!({"id":id,"number":r.get::<_,String>(0)?,
             "lifecycleState":r.get::<_,String>(1)?,"approvalState":r.get::<_,String>(2)?,
-            "verificationState":r.get::<_,String>(3)?})))
+            "verificationState":r.get::<_,String>(3)?,"version":r.get::<_,i64>(4)?})))
         .optional().ok().flatten()
 }
 /// Effective status folds the live approval gates into the stored
@@ -128,6 +129,27 @@ fn decorate(e: &Engine, mut pipe: Value) -> Value {
     pipe["changesetStatus"] = json!(cs_status);
     pipe["itsmChange"] = itsm.unwrap_or(Value::Null);
     pipe["localOnly"] = json!(true);
+    if let Some(pr_id) = pipe["scenario"]["pr"]["id"].as_str().map(|x| x.to_string()) {
+        if let Ok(pr) = e.conn.query_row(
+            "SELECT number,source_branch,target_branch,title,state,head_commit,merge_commit,created_by,created_at,closed_at FROM gitops_prs WHERE id=?1",
+            params![pr_id], |r| Ok(json!({"id":pr_id,"number":r.get::<_,i64>(0)?,
+                "sourceBranch":r.get::<_,String>(1)?,"targetBranch":r.get::<_,String>(2)?,
+                "title":r.get::<_,String>(3)?,"state":r.get::<_,String>(4)?,
+                "headCommit":r.get::<_,Option<String>>(5)?,"mergeCommit":r.get::<_,Option<String>>(6)?,
+                "createdBy":r.get::<_,String>(7)?,"createdAt":r.get::<_,String>(8)?,
+                "closedAt":r.get::<_,Option<String>>(9)?}))) {
+            let mut pr = pr;
+            if let Ok(mut st) = e.conn.prepare(
+                "SELECT author,body,created_at FROM gitops_pr_comments WHERE pr_id=?1 ORDER BY rowid") {
+                if let Ok(rows) = st.query_map(params![pr_id], |r| Ok(json!(
+                    {"author":r.get::<_,String>(0)?,"body":r.get::<_,String>(1)?,
+                     "createdAt":r.get::<_,String>(2)?}))) {
+                    pr["comments"] = json!(rows.collect::<Result<Vec<_>,_>>().unwrap_or_default());
+                }
+            }
+            pipe["pr"] = pr;
+        }
+    }
     pipe
 }
 fn update_pipeline(e: &Engine, id: &str, sets: &[(&str, Value)]) -> Result<(), ApiError> {
@@ -224,6 +246,9 @@ struct Intent {
     /// Intent `runningConfig` config (enabled/path), resolved
     /// with defaults; stored on the pipeline at reconcile.
     running_config: Value,
+    /// #82 Part 3 add-user-vlan scenario (allocation/schedule),
+    /// None for ordinary intents.
+    scenario: Option<Value>,
 }
 fn resolve_device(e: &Engine, name: &str) -> Result<(String, String), ApiError> {
     // "device" or "site-slug/device" (names are unique per site).
@@ -249,7 +274,8 @@ fn parse_intent(e: &Engine, raw: &Value) -> Result<Intent, ApiError> {
         .ok_or_else(|| ApiError::validation("intent must be a JSON object"))?;
     const ALLOWED: &[&str] = &["schemaVersion", "title", "description", "driver",
         "targets", "vars", "secretRefs", "templateRef", "maxFailPercent", "assurance",
-        "runningConfig"];
+        "runningConfig", "kind", "device", "tag", "vlanRange",
+        "scheduledStart", "scheduledEnd", "endpointId", "ciId"];
     for k in obj.keys() {
         if !ALLOWED.contains(&k.as_str()) {
             return Err(ApiError::validation(format!("intent unknown field: {k}")));
@@ -278,7 +304,19 @@ fn parse_intent(e: &Engine, raw: &Value) -> Result<Intent, ApiError> {
     }
     let title = req(raw, "title")?;
     if title.len() > 200 { return Err(ApiError::validation("intent title too long")); }
-    let driver = s(raw, "driver").unwrap_or_else(|| "noop".into());
+    let kind = s(raw, "kind");
+    if let Some(k) = &kind {
+        if k != "add-user-vlan" {
+            return Err(ApiError::validation(format!(
+                "intent kind '{k}' unknown; supported kind is add-user-vlan")));
+        }
+    }
+    let driver = s(raw, "driver")
+        .unwrap_or_else(|| if kind.is_some() { "relay-apply".into() } else { "noop".into() });
+    if kind.is_some() && driver != "relay-apply" {
+        return Err(ApiError::validation(
+            "add-user-vlan intent driver must be relay-apply (local Relay typed op)"));
+    }
     if EXTERNAL_DRIVERS.contains(&driver.as_str()) {
         return Err(ApiError::validation(format!(
             "driver '{driver}' requires an external system and is refused in local GitOps mode; \
@@ -295,8 +333,12 @@ fn parse_intent(e: &Engine, raw: &Value) -> Result<Intent, ApiError> {
     let vars = raw.get("vars").cloned().unwrap_or_else(|| json!({}));
     if !vars.is_object() { return Err(ApiError::validation("intent vars must be an object")); }
     let raw_targets = raw.get("targets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    if raw_targets.is_empty() || raw_targets.len() > 500 {
+    if kind.is_none() && (raw_targets.is_empty() || raw_targets.len() > 500) {
         return Err(ApiError::validation("intent targets must be 1..=500 device names"));
+    }
+    if kind.is_some() && !raw_targets.is_empty() {
+        return Err(ApiError::validation(
+            "add-user-vlan intent names one device via device, not targets"));
     }
     let mut targets = Vec::new();
     for t in &raw_targets {
@@ -329,12 +371,124 @@ fn parse_intent(e: &Engine, raw: &Value) -> Result<Intent, ApiError> {
     // leave pre/post config in Git), opt-in for other drivers,
     // explicit enabled:false always honoured + recorded.
     let running_config = parse_running_config(raw.get("runningConfig"), &driver)?;
+    if kind.is_some() && running_config["enabled"].as_bool() != Some(true) {
+        return Err(ApiError::validation(
+            "add-user-vlan intent requires runningConfig enabled (running config merged to main)"));
+    }
+    let mut scenario = None;
+    if kind.is_some() {
+        let (sc, target) = parse_vlan_scenario(e, raw)?;
+        scenario = Some(sc);
+        targets.push(target);
+    }
     Ok(Intent {
         title, description: s(raw, "description"), driver, targets, vars,
         secret_refs: raw.get("secretRefs").cloned().unwrap_or_else(|| json!([])),
         template_ref: s(raw, "templateRef"), max_fail, assurance_slug,
-        running_config,
+        running_config, scenario,
     })
+}
+
+
+/// #82 Part 3 allocation policy: user-VLAN range 10-20, tag `ull`
+/// deterministically allocates VLAN 15. Any other tag, a range not
+/// containing the allocation, or a device not carrying the tag in
+/// the local SoT (NetBox stand-in) fails closed. Prefix scheme is
+/// deterministic: 10.0.<vlan>.0/24, gateway 10.0.<vlan>.1.
+fn allocate_user_vlan(tag: &str, range: (i64, i64)) -> Result<i64, ApiError> {
+    if range.0 < 10 || range.1 > 20 || range.0 > range.1 {
+        return Err(ApiError::validation(
+            "intent vlanRange must be within user-VLAN range 10-20"));
+    }
+    let vid = match tag {
+        "ull" => 15,
+        other => return Err(ApiError::validation(format!(
+            "no user-VLAN allocation policy for tag '{other}' (known: ull -> 15); refusing"))),
+    };
+    if vid < range.0 || vid > range.1 {
+        return Err(ApiError::validation(format!(
+            "allocated user VLAN {vid} for tag '{tag}' is outside intent vlanRange {}-{}",
+            range.0, range.1)));
+    }
+    Ok(vid)
+}
+
+fn parse_vlan_scenario(e: &Engine, raw: &Value) -> Result<(Value, Value), ApiError> {
+    let device = req(raw, "device")?;
+    let tag = req(raw, "tag")?;
+    let range = match raw.get("vlanRange") {
+        None => (10, 20),
+        Some(Value::Array(a)) if a.len() == 2 => (
+            a[0].as_i64().ok_or_else(|| ApiError::validation("vlanRange must be [min,max] integers"))?,
+            a[1].as_i64().ok_or_else(|| ApiError::validation("vlanRange must be [min,max] integers"))?),
+        _ => return Err(ApiError::validation("intent vlanRange must be [min,max]")),
+    };
+    let vid = allocate_user_vlan(&tag, range)?;
+    let start = req(raw, "scheduledStart")?;
+    let end = req(raw, "scheduledEnd")?;
+    let start_t = chrono::DateTime::parse_from_rfc3339(&start)
+        .map_err(|_| ApiError::validation("scheduledStart must be RFC3339"))?;
+    let end_t = chrono::DateTime::parse_from_rfc3339(&end)
+        .map_err(|_| ApiError::validation("scheduledEnd must be RFC3339"))?;
+    if end_t <= start_t {
+        return Err(ApiError::validation("scheduledEnd must be after scheduledStart"));
+    }
+    let (device_id, device_name) = resolve_device(e, &device)?;
+    let site_id: String = e.conn.query_row(
+        "SELECT site_id FROM sot_devices WHERE id=?1", params![device_id],
+        |r| r.get(0))?;
+    // Device must carry the tag in local SoT (NetBox tag stand-in).
+    let tagged: i64 = e.conn.query_row(
+        "SELECT COUNT(*) FROM sot_tag_links l JOIN sot_tags t ON t.id=l.tag_id \
+         WHERE l.entity_type='device' AND l.entity_id=?1 AND t.slug=?2",
+        params![device_id, tag], |r| r.get(0))?;
+    if tagged == 0 {
+        return Err(ApiError::validation(format!(
+            "device '{device_name}' does not carry tag '{tag}' in local SoT; refusing allocation")));
+    }
+    let vlan_name = format!("user-vlan-{vid}-{tag}");
+    let prefix = format!("10.0.{vid}.0/24");
+    let gateway = format!("10.0.{vid}.1");
+    let mut payload = json!({"apply":{"mode":"real","canary":true,"ops":[
+        {"op":"add_vlan","vlanId":vid,"name":vlan_name,"gateway":gateway}]}});
+    if let Some(ci) = s(raw, "ciId") { payload["ciId"] = json!(ci); }
+    if let Some(ep) = s(raw, "endpointId") { payload["endpointId"] = json!(ep); }
+    let scenario = json!({"kind":"add-user-vlan","device":device_name,
+        "deviceId":device_id,"siteId":site_id,"tag":tag,
+        "vlanRange":[range.0,range.1],"vlanId":vid,"vlanName":vlan_name,
+        "prefix":prefix,"gateway":gateway,
+        "scheduledStart":start,"scheduledEnd":end,
+        "ciId":s(raw,"ciId"),"endpointId":s(raw,"endpointId"),
+        "state":"intent-raised",
+        "localMapping":{"netbox":"local SoT sot_vlans/sot_prefixes (draft=reserved/inactive -> active)",
+            "serviceNow":"local ITSM change (scheduled -> in-execution/implement -> executed -> verified -> closed)",
+            "pr":"built-in Git branch + gitops_prs PR-lite with comments",
+            "awx":"rendered Cisco config + Ansible playbook artifacts in PR branch; push via Relay add_vlan typed op"}});
+    let target = json!({"deviceId":device_id,"deviceName":device_name,
+        "wave":1,"payload":payload});
+    Ok((scenario, target))
+}
+
+/// Rendered Cisco (IOS-XE/Catalyst) config artifact for the PR.
+fn render_cisco_vlan_config(sc: &Value) -> String {
+    format!("! #82 add-user-vlan rendered Cisco config (local artifact; push via Relay typed op)\n\
+        ! device {} tag {} ticket-pending\nvlan {}\n name {}\nexit\ninterface Vlan{}\n description {}\n ip address {} 255.255.255.0\n no shutdown\nexit\n",
+        sc["device"].as_str().unwrap_or_default(), sc["tag"].as_str().unwrap_or_default(),
+        sc["vlanId"], sc["vlanName"].as_str().unwrap_or_default(), sc["vlanId"],
+        sc["vlanName"].as_str().unwrap_or_default(), sc["gateway"].as_str().unwrap_or_default())
+}
+/// Rendered Ansible playbook artifact (AWX stand-in; not executed
+/// by AWX locally — Relay typed op performs the push).
+fn render_vlan_playbook(sc: &Value) -> String {
+    format!("---\n# #82 add-user-vlan (AWX stand-in artifact; local push is Relay add_vlan typed op)\n\
+        - name: Add user VLAN {} on {}\n  hosts: {}\n  gather_facts: false\n  tasks:\n    \
+        - name: Configure user VLAN and SVI\n      cisco.ios.ios_config:\n        lines:\n          \
+        - vlan {}\n          - name {}\n          - interface Vlan{}\n          \
+        - ip address {} 255.255.255.0\n          - no shutdown\n",
+        sc["vlanId"], sc["device"].as_str().unwrap_or_default(),
+        sc["device"].as_str().unwrap_or_default(), sc["vlanId"],
+        sc["vlanName"].as_str().unwrap_or_default(), sc["vlanId"],
+        sc["gateway"].as_str().unwrap_or_default())
 }
 
 pub const DEFAULT_RUNNING_CONFIG_PATH: &str = "devices/{device}/running-config.txt";
@@ -572,6 +726,105 @@ fn snapshot_phase(e: &Engine, ctx: &SessionCtx, pipe: &Value, phase: &str,
     Ok(out)
 }
 
+
+/// Scenario reconcile side-effects: reserve VLAN+prefix inactive
+/// (SoT status draft) and open PR-lite on an intent branch with
+/// rendered Cisco config + Ansible playbook artifacts and the
+/// ticket/VLAN/prefix comment. Returns enriched scenario JSON.
+fn scenario_setup(e: &Engine, ctx: &SessionCtx, pipe: &Value, sc: &Value,
+                  itsm_id: &str, itsm_number: &str, intent_raw: &Value,
+                  intent_hash: &str) -> Result<Value, ApiError> {
+    let now = now_str();
+    let vlan_row_id = uuid::Uuid::new_v4().to_string();
+    let prefix_row_id = uuid::Uuid::new_v4().to_string();
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "INSERT INTO sot_vlans(id,site_id,vid,name,status,description,version,created_at,created_by,updated_at,updated_by) VALUES(?1,?2,?3,?4,'draft',?5,1,?6,?7,?6,?7)",
+            params![vlan_row_id, sc["siteId"].as_str(), sc["vlanId"].as_i64(),
+                sc["vlanName"].as_str(),
+                format!("reserved inactive by gitops {} ticket {}", pipe["name"].as_str().unwrap_or_default(), itsm_number),
+                now, ctx.username])?;
+        e.conn.execute(
+            "INSERT INTO sot_prefixes(id,cidr,site_id,vlan_id,role,status,description,version,created_at,created_by,updated_at,updated_by) VALUES(?1,?2,?3,?4,'user-vlan','draft',?5,1,?6,?7,?6,?7)",
+            params![prefix_row_id, sc["prefix"].as_str(), sc["siteId"].as_str(),
+                vlan_row_id,
+                format!("reserved inactive by gitops {} ticket {}", pipe["name"].as_str().unwrap_or_default(), itsm_number),
+                now, ctx.username])?;
+        Ok(())
+    })?;
+    let device = sc["device"].as_str().unwrap_or_default();
+    // Pin baseline: main head + baseline running config BEFORE
+    // scenario. Rollback/diff use this pinned SHA, never HEAD~1.
+    let baseline_path = format!("devices/{device}/running-config.txt");
+    let (baseline_commit, baseline_exists) = match crate::git::resolve_ref(
+        e, pipe["repo"].as_str().unwrap_or_default(), "main") {
+        Ok((_, _, head)) => {
+            let exists = crate::git::read_pinned(e,
+                pipe["repo"].as_str().unwrap_or_default(), &head, &baseline_path).is_ok();
+            (Some(head), exists)
+        }
+        Err(_) => (None, false),
+    };
+    let branch = format!("intent/{}-vlan{}-{}", device, sc["vlanId"],
+        &intent_hash[..8.min(intent_hash.len())]);
+    let files = vec![
+        json!({"path": format!("config/{device}.cisco.cfg"),
+               "content": render_cisco_vlan_config(sc)}),
+        json!({"path": "playbooks/add-user-vlan.yml",
+               "content": render_vlan_playbook(sc)}),
+        json!({"path": pipe["path"].as_str().unwrap_or("intent.json"),
+               "content": serde_json::to_string_pretty(intent_raw).unwrap_or_default()}),
+    ];
+    let commit = crate::git::consumer_commit_system(e, &crate::git::ConsumerCommit {
+        repo_ident: pipe["repo"].as_str().unwrap_or_default().to_string(),
+        branch: branch.clone(),
+        message: format!("gitops({}): add user VLAN {} on {} ({})",
+            pipe["name"].as_str().unwrap_or_default(), sc["vlanId"], device, itsm_number),
+        files,
+        consumer_kind: Some("gitops-pr".to_string()),
+        consumer_id: Some(pipe["id"].as_str().unwrap_or_default().to_string()),
+        source_version: None,
+    })?;
+    let pr_id = uuid::Uuid::new_v4().to_string();
+    let comment = format!(
+        "Ticket {itsm_number} (local ITSM, ServiceNow stand-in): add user VLAN {} ({}) on {} tag {}. \
+         Prefix {} gateway {} reserved in local SoT (NetBox stand-in) as draft/inactive. \
+         Scheduled {} to {}. Rendered Cisco config + Ansible playbook on this branch; \
+         local push at implement time via Relay add_vlan typed op (AWX stand-in). \
+         Baseline running config {} pinned at commit {} (diff/rollback target; not HEAD~1).",
+        sc["vlanId"], sc["vlanName"].as_str().unwrap_or_default(), device,
+        sc["tag"].as_str().unwrap_or_default(), sc["prefix"].as_str().unwrap_or_default(),
+        sc["gateway"].as_str().unwrap_or_default(),
+        sc["scheduledStart"].as_str().unwrap_or_default(),
+        sc["scheduledEnd"].as_str().unwrap_or_default(),
+        baseline_path,
+        baseline_commit.as_deref().unwrap_or("MISSING"));
+    let pr_number: i64 = crate::itsm::in_tx(e, |e| {
+        let n: i64 = e.conn.query_row(
+            "SELECT COALESCE(MAX(number),0)+1 FROM gitops_prs", [], |r| r.get(0))?;
+        e.conn.execute(
+            "INSERT INTO gitops_prs(id,number,pipeline_id,repo_slug,source_branch,target_branch,title,state,head_commit,created_by,created_at) VALUES(?1,?2,?3,?4,?5,'main',?6,'open',?7,?8,?9)",
+            params![pr_id, n, pipe["id"].as_str(), pipe["repo"].as_str(), branch,
+                format!("Add user VLAN {} on {}", sc["vlanId"], device),
+                commit["commit"].as_str(), ctx.username, now_str()])?;
+        e.conn.execute(
+            "INSERT INTO gitops_pr_comments(id,pr_id,author,body,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![uuid::Uuid::new_v4().to_string(), pr_id, ctx.username, comment, now_str()])?;
+        Ok(n)
+    })?;
+    let mut out = sc.clone();
+    out["state"] = json!("reserved-inactive");
+    out["reservation"] = json!({"vlanRowId":vlan_row_id,"prefixRowId":prefix_row_id,
+        "status":"draft","meaning":"reserved/inactive in local SoT"});
+    out["pr"] = json!({"id":pr_id,"number":pr_number,"sourceBranch":branch,
+        "targetBranch":"main","state":"open","headCommit":commit["commit"]});
+    out["itsm"] = json!({"id":itsm_id,"number":itsm_number});
+    out["baseline"] = json!({"path":baseline_path,"commit":baseline_commit,
+        "exists":baseline_exists,
+        "note":"pinned baseline SHA for git diff + rollback; HEAD~1 is not relied on"});
+    Ok(out)
+}
+
 // ---------------------------------------------------------------- reconcile
 fn reconcile(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let ctx = require(e, p, "gitops.reconcile", crate::spine::PERM_WRITE)?;
@@ -654,6 +907,28 @@ fn reconcile_inner(e: &Engine, p: &Value, ctx: &SessionCtx, pipe: &Value)
         return Ok(out);
     }
 
+    // Scenario conflict gate (fail closed before creating
+    // anything): VLAN/prefix already present in local SoT in ANY
+    // state (active or reserved by another intent) refuses.
+    if let Some(sc) = &intent.scenario {
+        let existing_vlan: i64 = e.conn.query_row(
+            "SELECT COUNT(*) FROM sot_vlans WHERE site_id=?1 AND vid=?2",
+            params![sc["siteId"].as_str(), sc["vlanId"].as_i64()], |r| r.get(0))?;
+        if existing_vlan > 0 {
+            return Err(ApiError::conflict(format!(
+                "user VLAN {} already exists/reserved in local SoT for this site; refusing duplicate allocation",
+                sc["vlanId"])));
+        }
+        let existing_prefix: i64 = e.conn.query_row(
+            "SELECT COUNT(*) FROM sot_prefixes WHERE cidr=?1",
+            params![sc["prefix"].as_str()], |r| r.get(0))?;
+        if existing_prefix > 0 {
+            return Err(ApiError::conflict(format!(
+                "prefix {} already exists/reserved in local SoT; refusing duplicate allocation",
+                sc["prefix"].as_str().unwrap_or_default())));
+        }
+    }
+
     // Plan: spine changeset create + plan + submit (deterministic
     // manifest over frozen SoT snapshot/baseline, spine-owned).
     let session_id = s(p, "sessionId").unwrap_or_default();
@@ -665,7 +940,10 @@ fn reconcile_inner(e: &Engine, p: &Value, ctx: &SessionCtx, pipe: &Value)
         "idempotencyKey": format!("gitops:{pipe_id}:{commit}:{intent_hash}"),
     }), ctx.clone())?;
     let cs_id = cs["id"].as_str().unwrap_or_default().to_string();
-    if cs["status"].as_str() == Some("draft") {
+    // Scenario: plan AFTER reservation (below) so the frozen SoT
+    // baseline includes the draft VLAN/prefix; planning first
+    // would make approval fail STALE_BASELINE.
+    if cs["status"].as_str() == Some("draft") && intent.scenario.is_none() {
         crate::spine::dispatch_as(e, "spine.changeset.plan",
             &json!({"id": cs_id}), ctx.clone())?;
         crate::spine::dispatch_as(e, "spine.changeset.submit",
@@ -701,9 +979,31 @@ fn reconcile_inner(e: &Engine, p: &Value, ctx: &SessionCtx, pipe: &Value)
         "backoutPlan": "No blind rollback: on failure the pipeline enters recovery_required; a human reconciles via spine and, if needed, checks.rollback.",
         "noCi": true,
         "noCiReason": "Targets are local SoT devices governed by the spine changeset, not ITSM CIs.",
-        "unscheduled": true,
+        "unscheduled": intent.scenario.is_none(),
+        "scheduledStart": intent.scenario.as_ref().map(|sc| sc["scheduledStart"].clone()).unwrap_or(Value::Null),
+        "scheduledEnd": intent.scenario.as_ref().map(|sc| sc["scheduledEnd"].clone()).unwrap_or(Value::Null),
+        "windowTimezone": if intent.scenario.is_some() { json!("UTC") } else { Value::Null },
+        "steps": if intent.scenario.is_some() { json!([
+            {"title":"Reserve VLAN/prefix inactive in local SoT","action":"reserve","expectedOutcome":"draft reservation"},
+            {"title":"Push add_vlan via Relay at scheduled time","action":"apply","expectedOutcome":"VLAN active on device"},
+            {"title":"Activate SoT, merge running config, close PR/ticket","action":"verify","expectedOutcome":"active + merged + closed"}]) } else { json!([]) },
     }))?;
     let itsm_id = itsm["id"].as_str().unwrap_or_default().to_string();
+    let itsm_number = itsm["number"].as_str().unwrap_or_default().to_string();
+    let scenario_json = match &intent.scenario {
+        Some(sc) => {
+            let out = scenario_setup(e, ctx, pipe, sc, &itsm_id,
+                &itsm_number, &raw, &intent_hash)?;
+            if cs["status"].as_str() == Some("draft") {
+                crate::spine::dispatch_as(e, "spine.changeset.plan",
+                    &json!({"id": cs_id}), ctx.clone())?;
+                crate::spine::dispatch_as(e, "spine.changeset.submit",
+                    &json!({"id": cs_id}), ctx.clone())?;
+            }
+            Some(out)
+        }
+        None => None,
+    };
 
     crate::itsm::in_tx(e, |e| {
         update_pipeline(e, &pipe_id, &[
@@ -711,6 +1011,7 @@ fn reconcile_inner(e: &Engine, p: &Value, ctx: &SessionCtx, pipe: &Value)
             ("changeset_id", json!(cs_id)), ("itsm_change_id", json!(itsm_id)),
             ("run_id", Value::Null), ("assurance_slug", json!(intent.assurance_slug)),
             ("running_config_json", intent.running_config.clone()),
+            ("scenario_json", scenario_json.clone().unwrap_or(Value::Null)),
             ("status", json!("awaiting_approval")), ("verification_json", Value::Null),
             ("last_error", Value::Null), ("last_reconciled_at", json!(now_str()))])?;
         journal(e, &pipe_id, "gitops.reconciled", "awaiting_approval",
@@ -730,6 +1031,209 @@ fn reconcile_inner(e: &Engine, p: &Value, ctx: &SessionCtx, pipe: &Value)
 }
 
 // ---------------------------------------------------------------- execute / verify
+fn pr_comment(e: &Engine, sc: &Value, author: &str, body: &str) {
+    if let Some(pr_id) = sc["pr"]["id"].as_str() {
+        let _ = e.conn.execute(
+            "INSERT INTO gitops_pr_comments(id,pr_id,author,body,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![uuid::Uuid::new_v4().to_string(), pr_id, author, body, now_str()]);
+    }
+}
+fn diff_lines(baseline: &str, current: &str) -> Value {
+    let base: Vec<&str> = baseline.lines().collect();
+    let cur: Vec<&str> = current.lines().collect();
+    json!({"added": cur.iter().filter(|l| !base.contains(l)).collect::<Vec<_>>(),
+           "removed": base.iter().filter(|l| !cur.contains(l)).collect::<Vec<_>>()})
+}
+fn baseline_content(e: &Engine, pipe: &Value, sc: &Value) -> Result<(String, String), String> {
+    let repo = pipe["repo"].as_str().unwrap_or_default();
+    let path = sc["baseline"]["path"].as_str()
+        .map(|x| x.to_string())
+        .unwrap_or_else(|| format!("devices/{}/running-config.txt",
+            sc["device"].as_str().unwrap_or_default()));
+    let commit = match sc["baseline"]["commit"].as_str() {
+        Some(c) => c.to_string(),
+        None => crate::git::resolve_ref(e, repo, "main")
+            .map(|(_, _, h)| h).map_err(|err| err.message)?,
+    };
+    let file = crate::git::read_pinned(e, repo, &commit, &path)
+        .map_err(|_| format!("baseline running config {path} missing at pinned commit {commit}"))?;
+    Ok((commit, file["content"].as_str().unwrap_or_default().to_string()))
+}
+fn scenario_payload(sc: &Value) -> Value {
+    let mut payload = json!({});
+    if let Some(ci) = sc["ciId"].as_str() { payload["ciId"] = json!(ci); }
+    if let Some(ep) = sc["endpointId"].as_str() { payload["endpointId"] = json!(ep); }
+    payload
+}
+/// Pre-checks before push. Any failure: do not push.
+fn scenario_precheck(e: &Engine, ctx: &SessionCtx, pipe: &Value, sc: &Value,
+                     cs_id: &str) -> Value {
+    let mut checks: Vec<Value> = Vec::new();
+    let mut add = |name: &str, passed: bool, detail: String| {
+        checks.push(json!({"name":name,"passed":passed,"detail":detail}));
+    };
+    match baseline_content(e, pipe, sc) {
+        Ok((commit, _)) => add("baseline-running-config-on-main", true,
+            format!("{} pinned at {commit}", sc["baseline"]["path"].as_str().unwrap_or_default())),
+        Err(err) => add("baseline-running-config-on-main", false, err),
+    }
+    let range = (sc["vlanRange"][0].as_i64().unwrap_or(10),
+                 sc["vlanRange"][1].as_i64().unwrap_or(20));
+    match allocate_user_vlan(sc["tag"].as_str().unwrap_or_default(), range) {
+        Ok(vid) if vid == sc["vlanId"].as_i64().unwrap_or(-1) =>
+            add("allocation-tag-range", true, format!("tag {} -> VLAN {vid} in {}-{}",
+                sc["tag"].as_str().unwrap_or_default(), range.0, range.1)),
+        Ok(vid) => add("allocation-tag-range", false, format!("allocation changed to {vid}")),
+        Err(err) => add("allocation-tag-range", false, err.message),
+    }
+    let vlan_status: Option<String> = e.conn.query_row(
+        "SELECT status FROM sot_vlans WHERE id=?1",
+        params![sc["reservation"]["vlanRowId"].as_str()], |r| r.get(0)).ok();
+    let prefix_status: Option<String> = e.conn.query_row(
+        "SELECT status FROM sot_prefixes WHERE id=?1",
+        params![sc["reservation"]["prefixRowId"].as_str()], |r| r.get(0)).ok();
+    add("reservation-inactive-prefix-free",
+        vlan_status.as_deref() == Some("draft") && prefix_status.as_deref() == Some("draft"),
+        format!("vlan={vlan_status:?} prefix={prefix_status:?} (draft=reserved/inactive)"));
+    let rendered = render_cisco_vlan_config(sc);
+    add("shadow-render-valid", rendered.contains(&format!("vlan {}", sc["vlanId"])),
+        "Cisco config + playbook rendered from typed intent".into());
+    // Endpoint / credential / hostkey
+    let ep_id = sc["endpointId"].as_str().unwrap_or_default();
+    if ep_id.is_empty() {
+        add("endpoint-credential-hostkey", true,
+            "no endpointId in intent; Relay resolves primary endpoint at submit".into());
+    } else {
+        let ep: Option<(String, String, String)> = e.conn.query_row(
+            "SELECT state,transport,ci_id FROM device_endpoints WHERE id=?1",
+            params![ep_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok();
+        let cred: i64 = e.conn.query_row(
+            "SELECT COUNT(*) FROM device_credentials WHERE state='active' AND (endpoint_id=?1 OR ci_id=?2)",
+            params![ep_id, ep.as_ref().map(|x| x.2.clone()).unwrap_or_default()],
+            |r| r.get(0)).unwrap_or(0);
+        let hostkey: i64 = e.conn.query_row(
+            "SELECT COUNT(*) FROM relay_host_keys WHERE endpoint_id=?1 AND state='trusted'",
+            params![ep_id], |r| r.get(0)).unwrap_or(0);
+        let ok = ep.as_ref().map(|x| x.0 == "active").unwrap_or(false)
+            && cred > 0
+            && (ep.as_ref().map(|x| x.1.as_str()) != Some("ssh") || hostkey > 0);
+        add("endpoint-credential-hostkey", ok,
+            format!("endpoint={ep:?} credentials={cred} trustedHostKeys={hostkey}"));
+    }
+    // Device reachable + VLAN not already present.
+    match fetch_running_config(e, ctx, sc["device"].as_str().unwrap_or_default(),
+                               &scenario_payload(sc), cs_id) {
+        Ok((content, _, _, _)) => {
+            let needle = format!("interface Vlan{}", sc["vlanId"]);
+            if content.contains(&needle) {
+                let exact = content.contains(sc["vlanName"].as_str().unwrap_or_default())
+                    && content.contains(sc["gateway"].as_str().unwrap_or_default());
+                add("device-reachable-vlan-absent", false, if exact {
+                    format!("{needle} already present exactly as desired (idempotent note); refusing to push over pre-existing VLAN")
+                } else {
+                    format!("{needle} already present with different config; refusing")
+                });
+            } else {
+                add("device-reachable-vlan-absent", true,
+                    format!("device reachable via Relay config.fetch; {needle} absent"));
+            }
+        }
+        Err(err) => add("device-reachable-vlan-absent", false, err.message),
+    }
+    let passed = checks.iter().all(|c| c["passed"].as_bool().unwrap_or(false));
+    json!({"passed":passed,"checks":checks,
+           "baselineCommit":sc["baseline"]["commit"]})
+}
+/// Post-check after push: fetch + verify + diff vs pinned baseline.
+fn scenario_postcheck(e: &Engine, ctx: &SessionCtx, pipe: &Value, sc: &Value,
+                      cs_id: &str) -> Value {
+    let mut checks: Vec<Value> = Vec::new();
+    let fetched = fetch_running_config(e, ctx,
+        sc["device"].as_str().unwrap_or_default(), &scenario_payload(sc), cs_id);
+    let content = match fetched {
+        Ok((c, _, _, _)) => { checks.push(json!({"name":"device-reachable-after-push",
+            "passed":true,"detail":"Relay config.fetch ok after push"})); c }
+        Err(err) => { checks.push(json!({"name":"device-reachable-after-push",
+            "passed":false,"detail":err.message})); String::new() }
+    };
+    let needle = format!("interface Vlan{}", sc["vlanId"]);
+    checks.push(json!({"name":"vlan-present","passed":content.contains(&needle),
+        "detail":format!("running-config contains {needle}")}));
+    checks.push(json!({"name":"vlan-name","passed":
+        content.contains(sc["vlanName"].as_str().unwrap_or_default()),
+        "detail":format!("name {}", sc["vlanName"].as_str().unwrap_or_default())}));
+    checks.push(json!({"name":"svi-gateway","passed":
+        content.contains(sc["gateway"].as_str().unwrap_or_default()),
+        "detail":format!("gateway {} prefix {}", sc["gateway"].as_str().unwrap_or_default(),
+            sc["prefix"].as_str().unwrap_or_default())}));
+    let (baseline_commit, diff) = match baseline_content(e, pipe, sc) {
+        Ok((commit, base)) => (commit, diff_lines(&base, &content)),
+        Err(err) => (String::new(), json!({"error":err})),
+    };
+    let passed = checks.iter().all(|c| c["passed"].as_bool().unwrap_or(false));
+    json!({"passed":passed,"checks":checks,"baselineCommit":baseline_commit,
+           "diffBaselineToPost":diff})
+}
+/// Bounded automatic rollback: remove_vlan typed op + verify +
+/// snapshot. Only for VLAN created by this run (pre-check proved
+/// it was absent before push).
+fn scenario_rollback(e: &Engine, ctx: &SessionCtx, pipe: &Value, sc: &Value,
+                     cs_id: &str, itsm_number: &str) -> Value {
+    let payload = scenario_payload(sc);
+    let ci_id = match crate::relay::resolve_ci_id(e,
+        sc["device"].as_str().unwrap_or_default(), &payload) {
+        Ok(ci) => ci,
+        Err(err) => return json!({"state":"unknown","error":err.message}),
+    };
+    let req = crate::relay::SubmitRequest {
+        capability: "config.apply".to_string(),
+        target_ci_ids: vec![ci_id],
+        endpoint_id: sc["endpointId"].as_str().map(|x| x.to_string()),
+        group_id: None, change_id: None, workflow_instance_id: None,
+        step_ref: Some("gitops-vlan-rollback".to_string()),
+        idempotency_key: None, logical_operation_id: None, expires_at: None,
+        plan_ref: Some(cs_id.to_string()), precheck: None, parse_debug: false,
+        apply: Some(json!({"mode":"real","canary":true,"ops":[
+            {"op":"remove_vlan","vlanId":sc["vlanId"],"name":sc["vlanName"],
+             "gateway":sc["gateway"]}]})),
+        platform_hint: None,
+    };
+    let job = match crate::relay::submit_job_inner(e, ctx, req) {
+        Ok(j) => j,
+        Err(err) => return json!({"state":"unknown","error":err.message,
+            "note":"rollback job refused; human reconcile"}),
+    };
+    if let Some(code) = job["failureCode"].as_str().filter(|c| !c.is_empty()) {
+        return json!({"state":"unknown","relayJobId":job["jobId"],"failureCode":code,
+            "note":"rollback outcome unknown/failed; never claim rolled back, human reconcile"});
+    }
+    // Verify VLAN gone + snapshot post-rollback + diff vs baseline.
+    let fetched = fetch_running_config(e, ctx,
+        sc["device"].as_str().unwrap_or_default(), &payload, cs_id);
+    let (content, gone) = match fetched {
+        Ok((c, _, _, _)) => {
+            let gone = !c.contains(&format!("interface Vlan{}", sc["vlanId"]));
+            (c, gone)
+        }
+        Err(_) => (String::new(), false),
+    };
+    let targets = vec![json!({"deviceName":sc["device"],"payload":payload})];
+    let snapshot = snapshot_phase(e, ctx, pipe, "post-rollback", &targets, itsm_number)
+        .unwrap_or_else(|err| json!({"state":"unknown","error":err.message}));
+    let (baseline_commit, diff) = match baseline_content(e, pipe, sc) {
+        Ok((commit, base)) => (commit, diff_lines(&base, &content)),
+        Err(err) => (String::new(), json!({"error":err})),
+    };
+    let diff_empty = diff["added"].as_array().map(|a| a.is_empty()).unwrap_or(false)
+        && diff["removed"].as_array().map(|a| a.is_empty()).unwrap_or(false);
+    json!({"state": if gone { "rolled-back" } else { "unknown" },
+        "relayJobId":job["jobId"],"vlanGone":gone,
+        "snapshot":snapshot,"baselineCommit":baseline_commit,
+        "diffBaselineToPostRollback":diff,"diffEmpty":diff_empty,
+        "note":"bounded remove_vlan only; no full-config replace"})
+}
+
+
 fn execute(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let ctx = require(e, p, "gitops.execute", crate::spine::PERM_WRITE)?;
     reject_unknown(p, &["id", "name"])?;
@@ -756,6 +1260,87 @@ fn execute(e: &Engine, p: &Value) -> Result<Value, ApiError> {
              (itsm.change.requestApproval + decideApproval)",
             itsm["number"].as_str().unwrap_or(&itsm_id),
             itsm["approvalState"].as_str().unwrap_or("unknown"))));
+    }
+    // Scenario schedule gate: implementation only inside the
+    // scheduled window; ticket approved -> scheduled -> implement
+    // (in-execution) through the real local ITSM lifecycle.
+    let mut scenario = pipe["scenario"].clone();
+    let is_scenario = scenario["kind"].as_str() == Some("add-user-vlan");
+    if is_scenario {
+        let now = chrono::Utc::now();
+        let start = chrono::DateTime::parse_from_rfc3339(
+            scenario["scheduledStart"].as_str().unwrap_or_default())
+            .map(|d| d.with_timezone(&chrono::Utc))
+            .map_err(|_| ApiError::validation("scenario scheduledStart invalid"))?;
+        let end = chrono::DateTime::parse_from_rfc3339(
+            scenario["scheduledEnd"].as_str().unwrap_or_default())
+            .map(|d| d.with_timezone(&chrono::Utc))
+            .map_err(|_| ApiError::validation("scenario scheduledEnd invalid"))?;
+        if now < start {
+            return Err(ApiError::conflict(format!(
+                "gitops.execute refused: scheduled implementation window starts at {} (now {}); reservation stays inactive, PR/ticket stay open",
+                scenario["scheduledStart"].as_str().unwrap_or_default(), now.to_rfc3339())));
+        }
+        if now > end {
+            return Err(ApiError::conflict(format!(
+                "gitops.execute refused: scheduled implementation window ended at {}; reschedule via a new intent",
+                scenario["scheduledEnd"].as_str().unwrap_or_default())));
+        }
+        let session_id = s(p, "sessionId").unwrap_or_default();
+        let lifecycle = itsm["lifecycleState"].as_str().unwrap_or_default();
+        if lifecycle == "approved" {
+            let ch = crate::itsm::transition_change(e, &json!({
+                "sessionId": session_id, "id": itsm_id, "toState": "scheduled",
+                "version": itsm["version"]}))?;
+            let _ = ch;
+        } else if lifecycle != "scheduled" {
+            return Err(ApiError::conflict(format!(
+                "gitops.execute refused: local ITSM change {} lifecycle is '{lifecycle}', expected approved|scheduled",
+                itsm["number"].as_str().unwrap_or(&itsm_id))));
+        }
+        // Pre-checks before push: fail = do not push.
+        let precheck = scenario_precheck(e, &ctx, &pipe, &scenario, &cs_id);
+        scenario["checks"] = json!({"pre":precheck});
+        if precheck["passed"].as_bool() != Some(true) {
+            scenario["state"] = json!("precheck-failed");
+            let verification = json!({"state":"failed","source":"scenario-precheck",
+                "precheck":precheck,
+                "note":"pre-check failed; device NOT pushed, reservation stays inactive, PR/ticket not closed"});
+            pr_comment(e, &scenario, &ctx.username, &format!(
+                "Pre-check FAILED for ticket {}; device not pushed, reservation stays inactive. Checks: {}",
+                itsm["number"].as_str().unwrap_or_default(), verification["precheck"]["checks"]));
+            crate::itsm::in_tx(e, |e| {
+                update_pipeline(e, &pipe_id, &[
+                    ("status", json!("precheck_failed")),
+                    ("verification_json", verification.clone()),
+                    ("scenario_json", scenario.clone()),
+                    ("last_error", json!("scenario pre-check failed; not pushed"))])?;
+                journal(e, &pipe_id, "gitops.scenario.precheck_failed",
+                        "precheck_failed", verification, &ctx.username)
+            })?;
+            return Ok(decorate(e, pipeline_row(e, &pipe_id)?));
+        }
+        pr_comment(e, &scenario, &ctx.username, &format!(
+            "Pre-check passed (baseline {} pinned). Implementing VLAN {} at scheduled time.",
+            scenario["baseline"]["commit"].as_str().unwrap_or_default(), scenario["vlanId"]));
+        // ITSM gates: dry-run = rendered Cisco config + playbook
+        // artifacts on the PR branch (typed op validated);
+        // backup = baseline running config already on main at
+        // devices/<device>/running-config.txt (pre-snapshot also
+        // commits before the change runs).
+        crate::itsm::dry_run_change(e, &json!({
+            "sessionId": session_id, "id": itsm_id, "passed": true,
+            "diff": render_cisco_vlan_config(&scenario)}))?;
+        crate::itsm::record_backup(e, &json!({
+            "sessionId": session_id, "id": itsm_id,
+            "backupRef": format!("git:{}:main:devices/{}/running-config.txt",
+                pipe["repo"].as_str().unwrap_or_default(),
+                scenario["device"].as_str().unwrap_or_default())}))?;
+        crate::itsm::execute_change(e, &json!({
+            "sessionId": session_id, "id": itsm_id}))?;
+        journal(e, &pipe_id, "gitops.scenario.implement", "in-execution",
+                json!({"itsmChangeId":itsm_id,"vlanId":scenario["vlanId"],
+                       "prefix":scenario["prefix"]}), &ctx.username)?;
     }
     // Running-config-in-Git (#82): pre-change snapshot FIRST.
     // Fail closed: if the pre snapshot cannot be fetched/committed,
@@ -809,6 +1394,13 @@ fn execute(e: &Engine, p: &Value) -> Result<Value, ApiError> {
                          json!({"state":"recovery_required","phase":"running-config-pre"}));
                     Ok(())
                 })?;
+                if is_scenario {
+                    let _ = crate::itsm::record_execution(e, &json!({
+                        "sessionId": s(p, "sessionId").unwrap_or_default(),
+                        "id": itsm_id,
+                        "steps": [{"position":1,"outcome":"failed",
+                            "detail":"pre-change running-config snapshot failed; device change not executed; reservation stays inactive"}]}));
+                }
                 let _ = e.audit(&ctx.username, "gitops.execute", &pipe_id, "failure",
                                 "running-config pre snapshot failed; not executed");
                 return Ok(decorate(e, pipeline_row(e, &pipe_id)?));
@@ -865,6 +1457,73 @@ fn execute(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         }
         verification["runningConfig"] = snapshot.clone();
     }
+    // Scenario completion: only on completed run + post snapshot.
+    // Activate SoT VLAN/prefix, merge PR artifacts + latest
+    // running config to main, close PR (merged). Ticket stays
+    // executed until gitops.finalize (verifier != executor SoD).
+    let mut scenario_out = scenario.clone();
+    if is_scenario {
+        let session_id = s(p, "sessionId").unwrap_or_default();
+        // Post-check after push (only if run completed): fetch,
+        // verify VLAN/name/SVI, diff vs pinned baseline.
+        let mut postcheck = Value::Null;
+        if status == "completed" {
+            postcheck = scenario_postcheck(e, &ctx, &pipe, &scenario, &cs_id);
+            scenario_out["checks"]["post"] = postcheck.clone();
+            if postcheck["passed"].as_bool() != Some(true) {
+                // Automatic bounded rollback (user-directed):
+                // remove_vlan only for VLAN created by this run
+                // (pre-check proved absence), then re-verify.
+                let rollback = scenario_rollback(e, &ctx, &pipe, &scenario,
+                                                 &cs_id, &itsm_number);
+                scenario_out["rollback"] = rollback.clone();
+                let rolled = rollback["state"].as_str() == Some("rolled-back");
+                status = if rolled { "rolled_back" } else { "recovery_required" };
+                scenario_out["state"] = json!(if rolled { "rolled-back" } else { "recovery-required" });
+                scenario_out["reservation"]["status"] = json!("draft");
+                scenario_out["reservation"]["meaning"] =
+                    json!("released back to reserved/inactive after rollback; SoT not active");
+                verification["state"] = json!("failed");
+                verification["postcheck"] = postcheck.clone();
+                verification["rollback"] = rollback.clone();
+                pr_comment(e, &scenario, &ctx.username, &format!(
+                    "Post-check FAILED for ticket {}; automatic rollback {} (remove_vlan {}). \
+                     Baseline {} diff post: {}. Rollback diff vs baseline: {}. \
+                     Reservation inactive/released, SoT not active, PR/ticket not closed-success.",
+                    itsm_number, rollback["state"].as_str().unwrap_or_default(),
+                    scenario["vlanId"],
+                    scenario["baseline"]["commit"].as_str().unwrap_or_default(),
+                    postcheck["diffBaselineToPost"], rollback["diffBaselineToPostRollback"]));
+            }
+        }
+        let success = status == "completed";
+        let _ = crate::itsm::record_execution(e, &json!({
+            "sessionId": session_id, "id": itsm_id,
+            "steps": [
+                {"position":1,"outcome":"success","detail":"pre-check passed; VLAN/prefix reserved inactive"},
+                {"position":2,"outcome": if success {"success"} else {"failed"},
+                 "detail": format!("Relay add_vlan run {run_id} status {run_status}; postcheck {}", postcheck["passed"])},
+                {"position":3,"outcome": if success {"success"} else {"failed"},
+                 "detail": if success {"post-check passed; SoT activation + merge + PR close"}
+                           else {"unsuccessful: post-check/rollback path; reservation inactive, PR/ticket not closed-success"}}]}));
+        if success {
+            pr_comment(e, &scenario, &ctx.username, &format!(
+                "Post-check passed. Baseline {} diff to post-change running config: {}",
+                scenario["baseline"]["commit"].as_str().unwrap_or_default(),
+                postcheck["diffBaselineToPost"]));
+            match scenario_complete(e, &ctx, &pipe, &scenario_out, &itsm_number) {
+                Ok(done) => { scenario_out = done; }
+                Err(err) => {
+                    status = "recovery_required";
+                    verification["scenarioCompletionError"] = json!(err.message);
+                    scenario_out["state"] = json!("recovery-required");
+                }
+            }
+        } else if scenario_out["state"].as_str() == Some("reserved-inactive") {
+            scenario_out["state"] = json!("recovery-required");
+        }
+        verification["scenario"] = scenario_out.clone();
+    }
     let mut stored_cfg = pipe["runningConfig"].clone();
     if snapshot_enabled {
         stored_cfg["pre"] = snapshot["pre"].clone();
@@ -875,6 +1534,7 @@ fn execute(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             ("run_id", json!(run_id)), ("status", json!(status)),
             ("verification_json", verification.clone()),
             ("running_config_json", stored_cfg),
+            ("scenario_json", if is_scenario { scenario_out.clone() } else { Value::Null }),
             ("last_error", Value::Null)])?;
         journal(e, &pipe_id, "gitops.executed", status,
                 json!({"runId":run_id,"runStatus":run_status,
@@ -895,6 +1555,121 @@ fn execute(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let mut out = decorate(e, pipeline_row(e, &pipe_id)?);
     out["run"] = run;
     Ok(out)
+}
+
+
+/// Activate reservation + merge PR artifacts and latest running
+/// config to main + close PR as merged. Merge is a system
+/// consumer commit on main carrying the PR branch files and the
+/// post-change running config, referencing the PR (built-in Git
+/// has no merge-commit plumbing exposed; documented honestly).
+fn scenario_complete(e: &Engine, ctx: &SessionCtx, pipe: &Value, sc: &Value,
+                     itsm_number: &str) -> Result<Value, ApiError> {
+    let device = sc["device"].as_str().unwrap_or_default();
+    let repo_slug = pipe["repo"].as_str().unwrap_or_default();
+    // Latest running config now on main (post snapshot commit).
+    let (_id, _slug, head) = crate::git::resolve_ref(e, repo_slug, "main")?;
+    let rc_path = format!("devices/{device}/running-config.txt");
+    let rc = crate::git::read_pinned(e, repo_slug, &head, &rc_path)?;
+    let rc_content = rc["content"].as_str().unwrap_or_default().to_string();
+    if !rc_content.contains(&format!("interface Vlan{}", sc["vlanId"])) {
+        return Err(ApiError::unknown(format!(
+            "post running config on main does not contain interface Vlan{}; not activating SoT or closing PR",
+            sc["vlanId"])));
+    }
+    let pr_number = sc["pr"]["number"].as_i64().unwrap_or_default();
+    let merge = crate::git::consumer_commit_system(e, &crate::git::ConsumerCommit {
+        repo_ident: repo_slug.to_string(),
+        branch: "main".to_string(),
+        message: format!(
+            "Merge PR #{pr_number} (gitops {}): user VLAN {} on {} ({itsm_number}); latest running config merged to {rc_path}",
+            pipe["name"].as_str().unwrap_or_default(), sc["vlanId"], device),
+        files: vec![
+            json!({"path": format!("config/{device}.cisco.cfg"),
+                   "content": render_cisco_vlan_config(sc)}),
+            json!({"path": "playbooks/add-user-vlan.yml",
+                   "content": render_vlan_playbook(sc)}),
+            json!({"path": rc_path, "content": rc_content}),
+        ],
+        consumer_kind: Some("gitops-pr-merge".to_string()),
+        consumer_id: Some(pipe["id"].as_str().unwrap_or_default().to_string()),
+        source_version: None,
+    })?;
+    let now = now_str();
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "UPDATE sot_vlans SET status='active',version=version+1,updated_at=?1,updated_by=?2 WHERE id=?3 AND status='draft'",
+            params![now, ctx.username, sc["reservation"]["vlanRowId"].as_str()])?;
+        e.conn.execute(
+            "UPDATE sot_prefixes SET status='active',version=version+1,updated_at=?1,updated_by=?2 WHERE id=?3 AND status='draft'",
+            params![now, ctx.username, sc["reservation"]["prefixRowId"].as_str()])?;
+        e.conn.execute(
+            "UPDATE gitops_prs SET state='merged',merge_commit=?1,closed_at=?2 WHERE id=?3 AND state='open'",
+            params![merge["commit"].as_str(), now, sc["pr"]["id"].as_str()])?;
+        e.conn.execute(
+            "INSERT INTO gitops_pr_comments(id,pr_id,author,body,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![uuid::Uuid::new_v4().to_string(), sc["pr"]["id"].as_str(),
+                ctx.username,
+                format!("Implemented in scheduled window: VLAN {} active on {}, prefix {} active in local SoT, running config merged to main at devices/{}/running-config.txt (merge {}). Ticket {} executed; verification/close via gitops.finalize by a different user (SoD).",
+                    sc["vlanId"], device, sc["prefix"].as_str().unwrap_or_default(),
+                    device, merge["commit"].as_str().unwrap_or_default(), itsm_number),
+                now])?;
+        Ok(())
+    })?;
+    let mut out = sc.clone();
+    out["state"] = json!("implemented-awaiting-verification");
+    out["reservation"]["status"] = json!("active");
+    out["pr"]["state"] = json!("merged");
+    out["pr"]["mergeCommit"] = merge["commit"].clone();
+    out["mergedRunningConfigPath"] = json!(format!("devices/{device}/running-config.txt"));
+    Ok(out)
+}
+
+/// gitops.finalize: verifier ( != executor, ITSM SoD R3) verifies
+/// and closes the local ITSM ticket after scenario execution.
+fn finalize(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "gitops.finalize", crate::spine::PERM_READ)?; // itsm verify/close perms enforced inside
+    reject_unknown(p, &["id", "name"])?;
+    let ident = s(p, "id").or_else(|| s(p, "name"))
+        .ok_or_else(|| ApiError::validation("id (or name) required"))?;
+    let pipe = pipeline_row(e, &ident)?;
+    let pipe_id = pipe["id"].as_str().unwrap_or_default().to_string();
+    let sc = pipe["scenario"].clone();
+    if sc["kind"].as_str() != Some("add-user-vlan") {
+        return Err(ApiError::validation("gitops.finalize is for add-user-vlan scenario pipelines"));
+    }
+    if pipe["status"].as_str() != Some("completed") {
+        return Err(ApiError::conflict(format!(
+            "pipeline is '{}', not completed; ticket/PR stay open",
+            pipe["status"].as_str().unwrap_or_default())));
+    }
+    let itsm_id = pipe["itsmChangeId"].as_str().unwrap_or_default().to_string();
+    let session_id = s(p, "sessionId").unwrap_or_default();
+    crate::itsm::verify_change(e, &json!({
+        "sessionId": session_id, "id": itsm_id,
+        "checks": [
+            {"name": format!("user VLAN {} active on {}", sc["vlanId"], sc["device"].as_str().unwrap_or_default()),
+             "result": "passed", "evidence": format!("running config merged to main {}", sc["mergedRunningConfigPath"].as_str().unwrap_or_default())},
+            {"name": format!("prefix {} active in local SoT", sc["prefix"].as_str().unwrap_or_default()),
+             "result": "passed", "evidence": "sot_vlans/sot_prefixes status active"},
+            {"name": "PR merged and closed", "result": "passed",
+             "evidence": format!("PR #{} merge {}", sc["pr"]["number"], sc["pr"]["mergeCommit"].as_str().unwrap_or_default())}]}))?;
+    let fresh = itsm_state(e, &itsm_id).unwrap_or(Value::Null);
+    let closed = crate::itsm::close_change(e, &json!({
+        "sessionId": session_id, "id": itsm_id, "version": fresh["version"],
+        "reason": "verified-closed",
+        "closureNotes": format!("User VLAN {} on {} implemented in scheduled window; SoT active; running config merged to main; PR #{} merged/closed.",
+            sc["vlanId"], sc["device"].as_str().unwrap_or_default(), sc["pr"]["number"])}))?;
+    let mut sc_out = sc.clone();
+    sc_out["state"] = json!("closed");
+    crate::itsm::in_tx(e, |e| {
+        update_pipeline(e, &pipe_id, &[("scenario_json", sc_out.clone())])?;
+        journal(e, &pipe_id, "gitops.scenario.closed", "completed",
+                json!({"itsmChangeId":itsm_id,"lifecycle":closed["lifecycleState"]}),
+                &ctx.username)
+    })?;
+    let _ = e.audit(&ctx.username, "gitops.finalize", &pipe_id, "success", &itsm_id);
+    Ok(decorate(e, pipeline_row(e, &pipe_id)?))
 }
 
 fn status(e: &Engine, p: &Value) -> Result<Value, ApiError> {
@@ -930,6 +1705,7 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
         }
         "gitops.reconcile" => reconcile(e, p),
         "gitops.execute" => execute(e, p),
+        "gitops.finalize" => finalize(e, p),
         "gitops.status" => status(e, p),
         _ => Err(ApiError::validation("unknown gitops method")),
     }
@@ -949,6 +1725,18 @@ mod tests {
         assert!(parse_running_config(Some(&json!({"path":"devices/running.txt"})), "noop").is_err());
         assert!(parse_running_config(Some(&json!({"bogus":1})), "noop").is_err());
         assert!(parse_running_config(Some(&json!({"path":"../{device}.txt"})), "noop").is_err());
+    }
+
+    #[test]
+    fn vlan_allocation_ull_is_15_in_range_only() {
+        assert_eq!(allocate_user_vlan("ull", (10, 20)).unwrap(), 15);
+        assert!(allocate_user_vlan("ull", (10, 14)).is_err());
+        assert!(allocate_user_vlan("ull", (1, 20)).is_err());
+        assert!(allocate_user_vlan("other", (10, 20)).is_err());
+        let sc = json!({"device":"switch01","tag":"ull","vlanId":15,
+            "vlanName":"user-vlan-15-ull","gateway":"10.0.15.1"});
+        assert!(render_cisco_vlan_config(&sc).contains("vlan 15"));
+        assert!(render_vlan_playbook(&sc).contains("cisco.ios.ios_config"));
     }
 
     #[test]

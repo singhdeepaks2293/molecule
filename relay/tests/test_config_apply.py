@@ -103,3 +103,38 @@ def test_malformed_apply_result_carries_target_not_missing():
     assert result["capabilityResults"][0]["ciId"] == "CI-100"
     assert result["capabilityResults"][0]["failureCode"] == "WORKER_ERROR"
     assert factory.built == []  # refused before device contact
+
+def test_add_vlan_eos_and_iosxe_render_and_postcheck():
+    op = {"op": "add_vlan", "vlanId": 15, "name": "user-vlan-15-ull",
+          "gateway": "10.0.15.1"}
+    eos = render_ops("eos", [op])
+    assert "interface Vlan15" in eos and "ip address 10.0.15.1/24" in eos
+    ios = render_ops("ios-xe", [op])
+    assert ios[:2] == ["vlan 15", "name user-vlan-15-ull"]
+    assert "ip address 10.0.15.1 255.255.255.0" in ios
+    d = FakeDriver({"show running-config": "hostname switch01\n"})
+    r = run_capability("config.apply", ctx(d, {"mode": "real", "canary": True, "ops": [op]}))
+    assert r["status"] == "completed", r
+    assert r["details"]["postcheck"] == "passed"
+
+def test_add_vlan_out_of_range_and_metachars_refused():
+    for bad in ({"op": "add_vlan", "vlanId": 9, "name": "x", "gateway": "10.0.9.1"},
+                {"op": "add_vlan", "vlanId": 21, "name": "x", "gateway": "10.0.21.1"},
+                {"op": "add_vlan", "vlanId": 15, "name": "x; reload", "gateway": "10.0.15.1"},
+                {"op": "add_vlan", "vlanId": 15, "name": "x", "gateway": "not-an-ip"}):
+        with pytest.raises(ApplyOpError):
+            render_ops("eos", [bad])
+
+def test_remove_vlan_rollback_render_and_absent_postcheck():
+    add = {"op": "add_vlan", "vlanId": 15, "name": "user-vlan-15-ull",
+           "gateway": "10.0.15.1"}
+    rem = {"op": "remove_vlan", "vlanId": 15, "name": "user-vlan-15-ull",
+           "gateway": "10.0.15.1"}
+    assert render_ops("eos", [rem]) == ["no interface Vlan15"]
+    assert render_ops("ios-xe", [rem]) == ["no interface Vlan15", "no vlan 15"]
+    d = FakeDriver({"show running-config": "hostname switch01\n"})
+    r = run_capability("config.apply", ctx(d, {"mode": "real", "canary": True, "ops": [add]}))
+    assert r["status"] == "completed", r
+    r = run_capability("config.apply", ctx(d, {"mode": "real", "canary": True, "ops": [rem]}))
+    assert r["status"] == "completed", r
+    assert r["details"]["postcheck"] == "passed"
