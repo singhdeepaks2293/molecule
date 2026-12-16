@@ -57,6 +57,7 @@ from molecule_relay.envelope import (
     validate_job_message,
 )
 from molecule_relay.evidence import EvidenceBuffer
+from molecule_relay.netsot_fetch import SotFetchError, run_sot_fetch
 from molecule_relay.protocol import (
     EVIDENCE_ACK_GRACE_SECONDS,
     HEARTBEAT_INTERVAL_SECONDS,
@@ -108,6 +109,7 @@ class Worker:
         self.validator = EnvelopeValidator(key, relay_group, CAPABILITIES_BY_PLATFORM)
         self._seq = 0
         self._cancelled_jobs: set[str] = set()
+        self._seen_sot_nonces: set[str] = set()
         # dispatchId of the job currently being handled (issue #16):
         # the per-attempt correlation id from the inbound envelope,
         # echoed into every result emitted for this dispatch
@@ -488,6 +490,45 @@ class Worker:
         self._current_dispatch_id = None
         return scanned
 
+    # ------------------------------------------------------------ #99 sot.fetch
+    def handle_sot_fetch(self, msg: dict[str, Any]) -> dict[str, Any]:
+        """Signed typed sot.fetch op; fail-closed, no device contact."""
+        started_at = utc_now_iso()
+        job_id = msg.get("jobId") if isinstance(msg.get("jobId"), str) else "unknown"
+        self._current_dispatch_id = msg.get("dispatchId") if isinstance(msg.get("dispatchId"), str) else None
+        self._seq = 1
+        result = self._new_result(job_id, started_at)
+        cred = (msg.get("op") or {}).get("credential") if isinstance(msg.get("op"), dict) else None
+        secrets = [cred] if isinstance(cred, str) and cred else []
+        try:
+            if not canonical.hmac_verify(self.key, canonical.strip_sig(msg), msg.get("sig")):
+                result.update(status="rejected", reason="bad-signature", details={})
+                return self._finish_result(result, secrets)
+            nonce = msg.get("nonce")
+            if not isinstance(nonce, str) or not nonce or nonce in self._seen_sot_nonces:
+                result.update(status="rejected", reason="nonce-replay", details={})
+                return self._finish_result(result, secrets)
+            self._seen_sot_nonces.add(nonce)
+            exp = _parse_expiry(msg.get("expiresAt"))
+            if exp is None or exp < time.time():
+                result.update(status="rejected", reason="expired", details={})
+                return self._finish_result(result, secrets)
+            self._emit({"protocol": PROTOCOL, "kind": "acknowledged",
+                        "jobId": job_id, "seq": self._next_seq(), "at": utc_now_iso()})
+            out = run_sot_fetch(msg.get("op"))
+            result.update(status="completed", summary="sot.fetch completed",
+                          capabilityResults=[{"ciId": "netsot", "status": "completed",
+                              "summary": "sot.fetch", "evidenceRefs": [],
+                              "facts": out}])
+        except SotFetchError as exc:
+            result.update(status="failed", failureKind="protocol-response",
+                          failureCode="WORKER_ERROR", summary=str(exc),
+                          capabilityResults=[{"ciId": "netsot", "status": "failed",
+                              "failureKind": "protocol-response",
+                              "failureCode": "WORKER_ERROR", "summary": str(exc),
+                              "evidenceRefs": [], "facts": None}])
+        return self._finish_result(result, secrets)
+
     # ------------------------------------------------------------ ack/cancel
     def handle_evidence_ack(self, msg: dict[str, Any]) -> None:
         """Core confirmed receipt: delete the per-job evidence buffer."""
@@ -538,6 +579,10 @@ class Worker:
         kind = msg.get("kind")
         if kind == "job":
             result = self.handle_job(msg)
+            self._emit_result(result)
+            return result
+        if kind == "sot-fetch":
+            result = self.handle_sot_fetch(msg)
             self._emit_result(result)
             return result
         if kind == "evidence-ack":

@@ -488,6 +488,7 @@ const METHOD_MAP: Record<
   adapterSync: "adapter.sync",
   adapterBindingList: "adapter.binding.list",
   adapterConflictList: "adapter.conflict.list",
+  adapterCustomFieldRegistryList: "adapter.customFieldRegistry.list",
   adapterConflictResolve: "adapter.conflict.resolve",
   adapterSyncRunList: "adapter.syncRun.list",
   configVarSetList: "config.varSet.list",

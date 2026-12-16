@@ -80,6 +80,8 @@ export function SotPage({ tab = "site" }: { tab?: string }) {
   const [extra, setExtra] = useState<Row[]>([]); // custom fields / tags / snapshots / conflicts
   const [extra2, setExtra2] = useState<Row[]>([]);
   const [sources, setSources] = useState<Row[]>([]); // #99 netsot/netbox sync sources
+  const [adapterConflicts, setAdapterConflicts] = useState<Row[]>([]);
+  const [cfRegistry, setCfRegistry] = useState<Row[]>([]);
   const loadSources = useCallback(async () => {
     const res = await call("adapterList", { limit: 100 });
     if (!res.ok) { setSources([]); return; }
@@ -103,6 +105,14 @@ export function SotPage({ tab = "site" }: { tab?: string }) {
     await loadSources(); await load(); await loadRefs();
   };
 
+  const resolveConflict = async (c: Row, resolution: "accept" | "keep") => {
+    setBusy(true);
+    const res = await call("adapterConflictResolve", { id: c.id, resolution });
+    setBusy(false);
+    if (!res.ok) { toast.error(safeError(res.error.code)); return; }
+    toast.success(resolution === "accept" ? "External value accepted" : "Desired value kept");
+    await load(); await loadSources();
+  };
   const cfg = useMemo(() => ENTITIES.find((e) => e.kind === active), [active]);
 
   const loadRefs = useCallback(async () => {
@@ -129,9 +139,14 @@ export function SotPage({ tab = "site" }: { tab?: string }) {
       const res = await call("sotSnapshotList");
       if (!res.ok) setError(safeError(res.error.code)); else setExtra(res.data.items);
     } else if (active === "conflicts") {
-      const [obs, prov] = await Promise.all([call("sotObservedList"), call("sotProvenanceList")]);
+      const [obs, prov, conf, reg] = await Promise.all([
+        call("sotObservedList"), call("sotProvenanceList"),
+        call("adapterConflictList", { status: "open", limit: 200 }),
+        call("adapterCustomFieldRegistryList", { limit: 200 })]);
       if (!obs.ok) setError(safeError(obs.error.code));
-      else { setExtra(obs.data.items); setExtra2(prov.ok ? prov.data.items : []); }
+      else { setExtra(obs.data.items); setExtra2(prov.ok ? prov.data.items : []);
+        setAdapterConflicts(conf.ok ? conf.data.items : []);
+        setCfRegistry(reg.ok ? reg.data.items : []); }
     }
     setLoading(false);
   }, [active, cfg]);
@@ -200,7 +215,7 @@ export function SotPage({ tab = "site" }: { tab?: string }) {
             </tr></thead><tbody>
               {sources.map((a) => { const c = a.lastRun?.counts ?? {}; return (
                 <tr key={a.id}>
-                  <td>{a.name}<br /><small>{a.type} · <code>{a.slug}</code></small></td>
+                  <td>{a.name}<br /><small>{a.type} · <code>{a.slug}</code> · transport {a.transport ?? "direct"}</small></td>
                   <td>{c.vendor ?? a.type}</td>
                   <td>{a.lastSyncAt ?? "never"}{a.lastSyncStatus ? <> <Badge tone={a.lastSyncStatus === "completed" ? "muted" : "warning"}>{a.lastSyncStatus}</Badge></> : null}</td>
                   <td>{a.lastRun ? `${c.seen ?? 0}/${c.createdDraft ?? 0}/${c.conflicts ?? 0}/${c.missing ?? 0}` : "—"}</td>
@@ -304,7 +319,22 @@ export function SotPage({ tab = "site" }: { tab?: string }) {
             <tbody>{extra.map((r) => <tr key={r.id}><td>{r.name}</td><td><code>{r.hash.slice(0, 16)}…</code></td><td>{r.createdAt}</td><td>{r.createdBy}</td></tr>)}</tbody></table>}
         </Card>
       ) : (
-        <Card><h2>Observed / external sidecar ({extra.length})</h2>
+        <Card><h2>Sync conflicts — accept / keep ({adapterConflicts.length} open)</h2>
+          <p>Drift from netsot/NetBox sync. Accept overwrites desired with external (version-checked); Keep retains desired. Nothing auto-resolves.</p>
+          {adapterConflicts.length === 0 ? <EmptyState title="No open conflicts" description="External drift will appear here after a sync." />
+          : <table className="data-table"><thead><tr><th>Entity</th><th>Field</th><th>Desired</th><th>External</th><th /></tr></thead>
+            <tbody>{adapterConflicts.map((c) => <tr key={c.id}>
+              <td>{c.entityType}</td><td>{c.field}</td>
+              <td>{JSON.stringify(c.desired)}</td><td>{JSON.stringify(c.external)}</td>
+              <td>{canWrite ? <><Button loading={busy} onClick={() => void resolveConflict(c, "accept")}>Accept external</Button>{" "}
+                <Button loading={busy} onClick={() => void resolveConflict(c, "keep")}>Keep desired</Button></> : null}</td>
+            </tr>)}</tbody></table>}
+          <h3>External custom-field registry (source-scoped, read-only)</h3>
+          {cfRegistry.length === 0 ? <p>No external custom fields observed yet (vendor custom_fields appear here after sync).</p>
+          : <table className="data-table"><thead><tr><th>Source</th><th>Entity</th><th>Key</th><th>Type</th><th>Values</th><th>Last seen</th></tr></thead>
+            <tbody>{cfRegistry.map((r, i) => <tr key={i}><td>{r.sourceSystem}</td><td>{r.entityType}</td>
+              <td>custom.{r.key}</td><td>{r.valueType}</td><td>{r.values}</td><td>{r.lastSeenAt}</td></tr>)}</tbody></table>}
+          <h2>Observed / external sidecar ({extra.length})</h2>
           <p>Observed values never overwrite desired state; field authority is explicit provenance config (sot:admin).</p>
           {extra.length === 0 ? <EmptyState title="Nothing observed yet" description="Discovery and adapters (later #83 slices) record observed values here." />
           : <table className="data-table"><thead><tr><th>Entity</th><th>Field</th><th>Observed</th><th>Source</th><th>Seen</th></tr></thead>

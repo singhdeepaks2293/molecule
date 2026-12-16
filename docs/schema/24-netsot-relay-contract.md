@@ -1,6 +1,6 @@
 # #99 M0 contract — netsot normalize into Molecule SoT (3/3 agree)
 
-Status: M0 contract + first slice. Honest transport note below.
+Status: M0 + Relay transport slice. Schema v58.
 
 ## Authority
 Molecule SoT is the governed desired-state authority. netsot/vendor
@@ -27,19 +27,22 @@ All entity kinds are fetched before any write. Any kind with
 `completeness != complete` (partial/unknown/failed) aborts the
 whole run: status `failed`, nothing imported, no missing-marking.
 
-## Relay placement (target) vs M0 transport (actual)
-Target: netsot runs on the Relay side (near vendor systems,
-vendor credentials stay there); Molecule talks canonical netsot
-API only. M0 slice as built: Molecule engine calls the netsot API
-directly over the adapter SSRF/auth policy (auth none|bearer|
-api-key via vaultRef) — this is the dev/lab transport, NOT yet
-Relay-mediated. Relay transport for netsot sync is the next
-gated slice; do not claim it until a Relay capability exists
-and is E2E-tested with packet capture.
+## Relay placement / transport (v58)
+Adapter `transport`: `direct` (engine -> netsot API, lab) or
+`relay` (netsot only). Relay = typed op `sot.fetch` over the
+signed worker channel (HMAC, nonce replay set, expiry): fixed
+GET /health or /entities/<kind>?limit=1000 only, SSRF policy in
+worker, redirects refused, 5MiB cap, credential per-job injected
+from vault, never logged/persisted/returned. Fail-closed: worker
+down/latched/refused => sync failed, NO direct fallback.
+Live Relay E2E + packet capture still owed before claiming
+production Relay transport.
 
 ## GUI
-SoT page: external sources card (source, vendor from /health,
-last sync + status, seen/new/conflicts/missing counts, Sync
-button). Conflicts tab shows observed incl. source-scoped
-`custom.*`. Adapters page: netsot type, health, Sync now,
-bindings/conflicts/runs.
+SoT page: external sources card (source, vendor, transport,
+counts, Sync). Conflicts tab: open sync conflicts with
+Accept external / Keep desired, external CF registry
+(source-scoped, read-only, inferred type, values, last seen),
+observed sidecar incl. `custom.*`. Adapters page: netsot
+transport select direct|relay, health, Sync now,
+bindings/conflicts/runs. RPC `adapter.customFieldRegistry.list`.

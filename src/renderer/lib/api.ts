@@ -853,6 +853,7 @@ export interface RendererApi {
   adapterSync(req?: any): Promise<ApiResult<any>>;
   adapterBindingList(req?: any): Promise<ApiResult<any>>;
   adapterConflictList(req?: any): Promise<ApiResult<any>>;
+  adapterCustomFieldRegistryList(req?: any): Promise<ApiResult<any>>;
   adapterConflictResolve(req?: any): Promise<ApiResult<any>>;
   adapterSyncRunList(req?: any): Promise<ApiResult<any>>;
   configVarSetList(req?: any): Promise<ApiResult<any>>;
@@ -3407,6 +3408,7 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     adapterSync: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterSync({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterBindingList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterBindingList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterConflictList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterConflictList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterCustomFieldRegistryList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterCustomFieldRegistryList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterConflictResolve: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterConflictResolve({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterSyncRunList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterSyncRunList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

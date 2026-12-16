@@ -1492,7 +1492,7 @@ pub const READ_METHODS: &[&str] = &[
     "gitops.pipeline.list","gitops.pipeline.get","gitops.status",
     // Adapters #83 T3 reads.
     "adapter.type.list","adapter.list","adapter.get",
-    "adapter.binding.list","adapter.conflict.list","adapter.syncRun.list",
+    "adapter.binding.list","adapter.conflict.list","adapter.customFieldRegistry.list","adapter.syncRun.list",
     // Config #83 T4 reads.
     "config.varSet.list","config.render.list","config.render.get",
     "config.drift.list","config.drift.get",

@@ -1970,6 +1970,79 @@ impl RelaySupervisor {
     /// the latest phase). The caller owns all DB state transitions
     /// — this only speaks the protocol.
     #[allow(clippy::too_many_arguments)]
+
+    /// #99 typed Relay op `sot.fetch`: signed, nonce+expiry,
+    /// fail-closed (ensure_ready; Down latch refuses, no direct
+    /// fallback). Returns worker facts {status, body}.
+    pub fn sot_fetch(&mut self, engine: &Engine, op: Value) -> Result<Value, ApiError> {
+        self.ensure_ready(engine)?;
+        let job_id = crypto::new_uuid();
+        let dispatch_id = crypto::new_uuid();
+        let exp = chrono::Utc::now() + chrono::Duration::seconds(120);
+        let mut msg = json!({"protocol": "molecule.relay/1", "kind": "sot-fetch",
+            "jobId": job_id, "dispatchId": dispatch_id,
+            "nonce": crypto::new_uuid(),
+            "expiresAt": exp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "op": op});
+        let key = self.child.as_ref().map(|c| c.key.clone())
+            .ok_or_else(|| ApiError::unsupported("relay-unavailable: worker gone"))?;
+        msg["sig"] = json!(sign_value(key.as_slice(), &msg));
+        let line = msg.to_string();
+        {
+            use std::io::Write;
+            let child = self.child.as_mut()
+                .ok_or_else(|| ApiError::unsupported("relay-unavailable: worker gone"))?;
+            writeln!(child.stdin, "{line}").and_then(|_| child.stdin.flush())
+                .map_err(|_| ApiError::unsupported("relay-unavailable: worker stdin closed"))?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if Instant::now() >= deadline {
+                return Err(ApiError::unsupported("relay sot.fetch timed out; nothing imported"));
+            }
+            let read = {
+                let child = self.child.as_mut()
+                    .ok_or_else(|| ApiError::unsupported("relay-unavailable: worker gone"))?;
+                child.reader.read_line(deadline)
+            };
+            let line = match read {
+                Ok(LineRead::Line(l)) => l,
+                Ok(LineRead::Timeout) => continue,
+                Ok(LineRead::Eof) => return Err(ApiError::unsupported(
+                    "relay-unavailable: worker died during sot.fetch; nothing imported")),
+                Err(e) => return Err(ApiError::unsupported(e.message)),
+            };
+            let v: Value = serde_json::from_str(&line).unwrap_or(json!({}));
+            match v.get("kind").and_then(|k| k.as_str()).unwrap_or("") {
+                "heartbeat" => self.note_heartbeat(Instant::now()),
+                "acknowledged" | "progress" => {}
+                "result" => {
+                    if v.get("dispatchId").and_then(|d| d.as_str()) != Some(dispatch_id.as_str()) {
+                        continue; // stale/foreign result: ignore, keep waiting
+                    }
+                    let sig = v.get("sig").and_then(|s| s.as_str()).unwrap_or("");
+                    let mut unsigned = v.clone();
+                    if let Some(o) = unsigned.as_object_mut() { o.remove("sig"); }
+                    if !verify_signature(key.as_slice(), &unsigned, sig) {
+                        return Err(ApiError::unsupported(
+                            "relay sot.fetch result signature verification failed"));
+                    }
+                    if v.get("status").and_then(|s| s.as_str()) != Some("completed") {
+                        let summary = v.get("summary").and_then(|s| s.as_str())
+                            .or_else(|| v.get("reason").and_then(|s| s.as_str()))
+                            .unwrap_or("rejected");
+                        return Err(ApiError::validation(format!(
+                            "relay sot.fetch refused/failed: {summary}")));
+                    }
+                    return v.pointer("/capabilityResults/0/facts").cloned()
+                        .ok_or_else(|| ApiError::validation(
+                            "relay sot.fetch result carried no facts"));
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn run_job(
         &mut self,
         engine: &Engine,

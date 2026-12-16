@@ -1153,6 +1153,7 @@ export type MoleculeMethod =
   | "adapter.sync"
   | "adapter.binding.list"
   | "adapter.conflict.list"
+  | "adapter.customFieldRegistry.list"
   | "adapter.conflict.resolve"
   | "adapter.syncRun.list"
   | "config.varSet.list"
@@ -1941,6 +1942,7 @@ export interface MoleculeApi {
   adapterSync(req: any): Promise<ApiResult<any>>;
   adapterBindingList(req: any): Promise<ApiResult<any>>;
   adapterConflictList(req: any): Promise<ApiResult<any>>;
+  adapterCustomFieldRegistryList(req: any): Promise<ApiResult<any>>;
   adapterConflictResolve(req: any): Promise<ApiResult<any>>;
   adapterSyncRunList(req: any): Promise<ApiResult<any>>;
   configVarSetList(req: any): Promise<ApiResult<any>>;

@@ -71,7 +71,7 @@ pub const TYPES: &[TypeInfo] = &[
         auth_schemes: &["token", "bearer"], default_auth: "token", sync_supported: false,
         description: "Source of truth; connection + health in T3, sync in a later slice." },
     TypeInfo { ty: "netsot", label: "netsot (any vendor SoT)", capability: "sot", health_path: "/health",
-        auth_schemes: &["none", "bearer", "api-key"], default_auth: "none", sync_supported: true,
+        auth_schemes: &["none", "bearer", "api-key", "basic"], default_auth: "none", sync_supported: true,
         description: "#99 netsot canonical API: any-vendor SoT normalized into local SoT (draft import, drift conflicts, provenance, partial-read abort, no writeback)." },
     TypeInfo { ty: "github", label: "GitHub", capability: "git", health_path: "/rate_limit",
         auth_schemes: &["bearer"], default_auth: "bearer", sync_supported: false,
@@ -318,7 +318,7 @@ fn validate_health_path(path: &str) -> Result<String, ApiError> {
 // ---------------------------------------------------------------- rows
 fn adapter_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
     e.conn.query_row(
-        "SELECT id,slug,name,type,capability,base_url,vault_ref,auth_scheme,health_path,allow_private,allow_insecure,enabled,health_status,health_checked_at,health_message,last_sync_at,last_sync_status,version,created_at,created_by,updated_at,updated_by FROM adapters WHERE id=?1 OR slug=?1",
+        "SELECT id,slug,name,type,capability,base_url,vault_ref,auth_scheme,health_path,allow_private,allow_insecure,enabled,transport,health_status,health_checked_at,health_message,last_sync_at,last_sync_status,version,created_at,created_by,updated_at,updated_by FROM adapters WHERE id=?1 OR slug=?1",
         params![id], |r| Ok(json!({
             "id":r.get::<_,String>(0)?,"slug":r.get::<_,String>(1)?,"name":r.get::<_,String>(2)?,
             "type":r.get::<_,String>(3)?,"capability":r.get::<_,String>(4)?,
@@ -327,20 +327,21 @@ fn adapter_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
             "allowPrivateNetwork":r.get::<_,i64>(9)? != 0,
             "allowInsecureHttp":r.get::<_,i64>(10)? != 0,
             "enabled":r.get::<_,i64>(11)? != 0,
-            "healthStatus":r.get::<_,String>(12)?,
-            "healthCheckedAt":r.get::<_,Option<String>>(13)?,
-            "healthMessage":r.get::<_,Option<String>>(14)?,
-            "lastSyncAt":r.get::<_,Option<String>>(15)?,
-            "lastSyncStatus":r.get::<_,Option<String>>(16)?,
-            "version":r.get::<_,i64>(17)?,"createdAt":r.get::<_,String>(18)?,
-            "createdBy":r.get::<_,String>(19)?,"updatedAt":r.get::<_,String>(20)?,
-            "updatedBy":r.get::<_,String>(21)?})))
+            "transport":r.get::<_,String>(12)?,
+            "healthStatus":r.get::<_,String>(13)?,
+            "healthCheckedAt":r.get::<_,Option<String>>(14)?,
+            "healthMessage":r.get::<_,Option<String>>(15)?,
+            "lastSyncAt":r.get::<_,Option<String>>(16)?,
+            "lastSyncStatus":r.get::<_,Option<String>>(17)?,
+            "version":r.get::<_,i64>(18)?,"createdAt":r.get::<_,String>(19)?,
+            "createdBy":r.get::<_,String>(20)?,"updatedAt":r.get::<_,String>(21)?,
+            "updatedBy":r.get::<_,String>(22)?})))
         .map_err(|_| ApiError::validation(format!("adapter not found: {id}")))
 }
 struct AdapterCfg {
     id: String, slug: String, ty: String, base: ParsedUrl,
     vault_ref: Option<String>, auth_scheme: String, health_path: Option<String>,
-    allow_private: bool, allow_insecure: bool, enabled: bool,
+    allow_private: bool, allow_insecure: bool, enabled: bool, transport: String,
 }
 fn adapter_cfg(e: &Engine, id: &str) -> Result<AdapterCfg, ApiError> {
     let row = adapter_row(e, id)?;
@@ -355,6 +356,7 @@ fn adapter_cfg(e: &Engine, id: &str) -> Result<AdapterCfg, ApiError> {
         allow_private: row["allowPrivateNetwork"].as_bool().unwrap_or(false),
         allow_insecure: row["allowInsecureHttp"].as_bool().unwrap_or(false),
         enabled: row["enabled"].as_bool().unwrap_or(false),
+        transport: row["transport"].as_str().unwrap_or("direct").into(),
     })
 }
 
@@ -557,12 +559,12 @@ pub fn awx_launch_poll(e: &Engine, adapter_id: &str, job_template_id: i64,
 
 // ---------------------------------------------------------------- CRUD
 const FIELDS: &[&str] = &["slug", "name", "type", "baseUrl", "vaultRef", "authScheme",
-    "healthPath", "allowPrivateNetwork", "allowInsecureHttp", "enabled", "proxyUrl", "method"];
+    "healthPath", "allowPrivateNetwork", "allowInsecureHttp", "enabled", "transport", "proxyUrl", "method"];
 
 struct Validated {
     slug: String, name: String, ty: &'static TypeInfo, base: ParsedUrl,
     vault_ref: Option<String>, auth_scheme: String, health_path: Option<String>,
-    allow_private: bool, allow_insecure: bool, enabled: bool,
+    allow_private: bool, allow_insecure: bool, enabled: bool, transport: String,
 }
 fn validate_input(e: &Engine, ctx: &SessionCtx, p: &Value,
                   existing: Option<&Value>) -> Result<Validated, ApiError> {
@@ -646,8 +648,17 @@ fn validate_input(e: &Engine, ctx: &SessionCtx, p: &Value,
         && (base.host.as_str(), base.port).to_socket_addrs().is_ok();
     check_url_policy(&base, allow_private, allow_insecure, resolve)?;
     let enabled = pick("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let transport = pick("transport").and_then(|v| v.as_str().map(|x| x.to_string()))
+        .unwrap_or_else(|| "direct".into());
+    if !matches!(transport.as_str(), "direct" | "relay") {
+        return Err(ApiError::validation("transport must be direct|relay"));
+    }
+    if transport == "relay" && ty.ty != "netsot" {
+        return Err(ApiError::validation(
+            "transport=relay is netsot only (#99 typed sot.fetch); other types stay direct"));
+    }
     Ok(Validated { slug, name, ty, base, vault_ref, auth_scheme, health_path,
-                   allow_private, allow_insecure, enabled })
+                   allow_private, allow_insecure, enabled, transport })
 }
 fn bind_vault(e: &Engine, ctx: &SessionCtx, adapter_id: &str,
               new_ref: Option<&str>, old_ref: Option<&str>) -> Result<(), ApiError> {
@@ -677,10 +688,10 @@ fn create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     bind_vault(e, &ctx, &id, v.vault_ref.as_deref(), None)?;
     let inserted = crate::itsm::in_tx(e, |e| {
         e.conn.execute(
-            "INSERT INTO adapters(id,slug,name,type,capability,base_url,vault_ref,auth_scheme,health_path,allow_private,allow_insecure,enabled,health_status,version,created_at,created_by,updated_at,updated_by) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'unknown',1,?13,?14,?13,?14)",
+            "INSERT INTO adapters(id,slug,name,type,capability,base_url,vault_ref,auth_scheme,health_path,allow_private,allow_insecure,enabled,transport,health_status,version,created_at,created_by,updated_at,updated_by) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'unknown',1,?14,?15,?14,?15)",
             params![id, v.slug, v.name, v.ty.ty, v.ty.capability, v.base.normalized,
                     v.vault_ref, v.auth_scheme, v.health_path,
-                    v.allow_private as i64, v.allow_insecure as i64, v.enabled as i64,
+                    v.allow_private as i64, v.allow_insecure as i64, v.enabled as i64, v.transport,
                     now_str(), ctx.username])
             .map_err(|err| if err.to_string().contains("UNIQUE") {
                 ApiError::conflict("adapter slug already exists")
@@ -718,10 +729,10 @@ fn update(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     bind_vault(e, &ctx, &real_id, v.vault_ref.as_deref(), None)?;
     let updated = crate::itsm::in_tx(e, |e| {
         let changed = e.conn.execute(
-            "UPDATE adapters SET name=?2,base_url=?3,vault_ref=?4,auth_scheme=?5,health_path=?6,allow_private=?7,allow_insecure=?8,enabled=?9,health_status='unknown',health_message=NULL,version=version+1,updated_at=?10,updated_by=?11 WHERE id=?1 AND version=?12",
+            "UPDATE adapters SET name=?2,base_url=?3,vault_ref=?4,auth_scheme=?5,health_path=?6,allow_private=?7,allow_insecure=?8,enabled=?9,transport=?10,health_status='unknown',health_message=NULL,version=version+1,updated_at=?11,updated_by=?12 WHERE id=?1 AND version=?13",
             params![real_id, v.name, v.base.normalized, v.vault_ref, v.auth_scheme,
                     v.health_path, v.allow_private as i64, v.allow_insecure as i64,
-                    v.enabled as i64, now_str(), ctx.username, cur["version"].as_i64()])?;
+                    v.enabled as i64, v.transport, now_str(), ctx.username, cur["version"].as_i64()])?;
         if changed == 0 {
             return Err(ApiError::conflict("VERSION_CONFLICT: adapter version conflict; re-read"));
         }
@@ -1112,6 +1123,44 @@ fn fetch_pages(e: &Engine, cfg: &AdapterCfg, first_path: &str)
     Err(ApiError::validation("NetBox pagination page cap exceeded (50)"))
 }
 
+
+/// #99 netsot GET via configured transport. relay = typed
+/// sot.fetch op (fail-closed, NO direct fallback); direct =
+/// existing engine HTTP (lab transport).
+fn netsot_get(e: &Engine, cfg: &AdapterCfg, path: &str, timeout: u64)
+    -> Result<(u16, Value), ApiError> {
+    if cfg.transport != "relay" {
+        return http_get(e, cfg, path, timeout);
+    }
+    check_url_policy(&cfg.base, cfg.allow_private, cfg.allow_insecure, true)?;
+    let credential = if cfg.auth_scheme == "none" { Value::Null } else {
+        let secret_id = cfg.vault_ref.as_deref().ok_or_else(|| ApiError::validation(
+            "adapter has no vaultRef credential configured"))?;
+        let bytes = crate::vault::resolve(e, &crate::vault::ResolveRequest {
+            principal: "system:adapter", consumer_type: "adapter",
+            consumer_id: &cfg.id, secret_ref: secret_id, by_name: false,
+            lease_id: None, production_integration: false,
+        }).map_err(|_| ApiError::validation(
+            "adapter credential could not be resolved from the vault"))?;
+        json!(String::from_utf8(bytes.to_vec())
+            .map_err(|_| ApiError::validation("adapter credential is not UTF-8"))?
+            .trim().to_string())
+    };
+    let op = json!({"op": "sot.fetch",
+        "baseUrl": format!("{}{}", cfg.base.origin(), cfg.base.base_path),
+        "path": path, "authScheme": cfg.auth_scheme,
+        "credential": credential,
+        "allowPrivateNetwork": cfg.allow_private,
+        "allowInsecureHttp": cfg.allow_insecure,
+        "timeoutS": timeout});
+    let facts = e.relay.lock()
+        .map_err(|_| ApiError::unsupported("relay supervisor lock poisoned"))?
+        .sot_fetch(e, op)?;
+    let status = facts.get("status").and_then(|v| v.as_u64())
+        .ok_or_else(|| ApiError::validation("relay sot.fetch facts missing status"))?;
+    Ok((status as u16, facts.get("body").cloned().unwrap_or(Value::Null)))
+}
+
 fn sync_adapter(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let ctx = require(e, p, "adapter.sync", PERM_WRITE)?;
     reject_unknown(p, &["id"])?;
@@ -1157,7 +1206,7 @@ fn sync_adapter(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         // fallback = "netsot"); entities fetched ALL before any
         // write, completeness != complete aborts (partial reads
         // never reconcile/import).
-        if let Ok((200, h)) = http_get(e, &cfg, "/health", 10) {
+        if let Ok((200, h)) = netsot_get(e, &cfg, "/health", 10) {
             for k in ["registry_id", "product", "vendor", "instance_id", "adapter"] {
                 if let Some(v) = h.get("adapter").and_then(|a| a.get(k))
                     .and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
@@ -1171,27 +1220,27 @@ fn sync_adapter(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         ];
         for (kind, entity) in NETSOT {
             let path = format!("/entities/{entity}?limit=1000");
-            match http_get(e, &cfg, &path, 30) {
+            match netsot_get(e, &cfg, &path, 30) {
                 Ok((200, body)) => {
                     let completeness = body.get("completeness")
                         .and_then(|v| v.as_str()).unwrap_or("unknown");
                     if completeness != "complete" {
                         return finish(e, "failed", &json!({"seen": 0,
-                            "source": "netsot", "vendor": vendor}),
+                            "source": "netsot", "transport": cfg.transport, "vendor": vendor}),
                             Some(&format!("netsot {entity} completeness={completeness}: partial read aborted, nothing imported")));
                     }
                     match body.get("items").and_then(|v| v.as_array()).cloned() {
                         Some(items) if items.len() <= 10_000 => fetched.push((kind, items)),
                         _ => return finish(e, "failed", &json!({"seen": 0,
-                            "source": "netsot", "vendor": vendor}),
+                            "source": "netsot", "transport": cfg.transport, "vendor": vendor}),
                             Some(&format!("netsot {entity}: items[] missing or over cap"))),
                     }
                 }
                 Ok((code, _)) => return finish(e, "failed", &json!({"seen": 0,
-                    "source": "netsot", "vendor": vendor}),
+                    "source": "netsot", "transport": cfg.transport, "vendor": vendor}),
                     Some(&format!("netsot GET {path} -> HTTP {code}"))),
                 Err(err) => return finish(e, "failed", &json!({"seen": 0,
-                    "source": "netsot", "vendor": vendor}), Some(&err.message)),
+                    "source": "netsot", "transport": cfg.transport, "vendor": vendor}), Some(&err.message)),
             }
         }
     } else {
@@ -1462,6 +1511,44 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
             Ok(json!({"items": rows.collect::<Result<Vec<_>, _>>()?}))
         }
         "adapter.conflict.resolve" => conflict_resolve(e, p),
+        "adapter.customFieldRegistry.list" => {
+            // #99 CF registry: source-scoped external CFs observed
+            // in sidecar (custom.*), grouped; never Molecule desired
+            // definitions. Type inferred from observed values.
+            require(e, p, method, PERM_READ)?;
+            reject_unknown(p, &["adapterId", "limit"])?;
+            let mut sql = "SELECT source_system,entity_type,field,value_json,seen_at FROM sot_observed_values WHERE field LIKE 'custom.%'".to_string();
+            let mut args: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(a) = s(p, "adapterId") {
+                let row = adapter_row(e, &a)?;
+                args.push(format!("adapter:{}", row["slug"].as_str().unwrap_or_default()).into());
+                sql += &format!(" AND source_system=?{}", args.len());
+            }
+            sql += " ORDER BY source_system,entity_type,field,seen_at";
+            let mut st = e.conn.prepare(&sql)?;
+            let rows = st.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?,
+                    r.get::<_,String>(3)?, r.get::<_,String>(4)?))
+            })?.collect::<Result<Vec<_>, _>>()?;
+            let mut groups: std::collections::BTreeMap<(String,String,String), Value> = Default::default();
+            for (src, kind, field, vj, seen) in rows {
+                let v: Value = serde_json::from_str(&vj).unwrap_or(Value::Null);
+                let ty = match &v { Value::Bool(_) => "boolean", Value::Number(_) => "number",
+                    Value::String(_) => "text", Value::Array(_) => "multi", _ => "json" };
+                let key = field.trim_start_matches("custom.").to_string();
+                let g = groups.entry((src.clone(), kind.clone(), key.clone())).or_insert_with(|| json!({
+                    "sourceSystem": src, "entityType": kind, "key": key,
+                    "field": field, "valueType": ty, "values": 0,
+                    "lastSeenAt": seen, "scope": "source", "editable": false}));
+                g["values"] = json!(g["values"].as_i64().unwrap_or(0) + 1);
+                if seen > g["lastSeenAt"].as_str().unwrap_or_default().to_string() {
+                    g["lastSeenAt"] = json!(seen);
+                }
+            }
+            let items: Vec<Value> = groups.into_values().take(limit(p)? as usize).collect();
+            Ok(json!({"items": items}))
+        }
+
         "adapter.syncRun.list" => {
             require(e, p, method, PERM_READ)?;
             reject_unknown(p, &["adapterId", "limit"])?;

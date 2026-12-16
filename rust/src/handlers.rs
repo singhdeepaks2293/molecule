@@ -720,7 +720,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     // Adapters #83 T3 (12 methods; docs/schema/13-adapters.md)
     "adapter.type.list","adapter.list","adapter.get","adapter.create",
     "adapter.update","adapter.delete","adapter.health.check","adapter.sync",
-    "adapter.binding.list","adapter.conflict.list","adapter.conflict.resolve",
+    "adapter.binding.list","adapter.conflict.list","adapter.customFieldRegistry.list","adapter.conflict.resolve",
     "adapter.syncRun.list",
     // Config #83 T4 (11 methods; docs/schema/14-config.md)
     "config.varSet.list","config.varSet.create","config.varSet.update",

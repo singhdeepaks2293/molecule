@@ -881,6 +881,7 @@ const api: MoleculeApi = {
   adapterSync: (req: any) => invoke<any>("adapter.sync", { ...req }),
   adapterBindingList: (req: any) => invoke<any>("adapter.binding.list", { ...req }),
   adapterConflictList: (req: any) => invoke<any>("adapter.conflict.list", { ...req }),
+  adapterCustomFieldRegistryList: (req: any) => invoke<any>("adapter.customFieldRegistry.list", { ...req }),
   adapterConflictResolve: (req: any) => invoke<any>("adapter.conflict.resolve", { ...req }),
   adapterSyncRunList: (req: any) => invoke<any>("adapter.syncRun.list", { ...req }),
   configVarSetList: (req: any) => invoke<any>("config.varSet.list", { ...req }),

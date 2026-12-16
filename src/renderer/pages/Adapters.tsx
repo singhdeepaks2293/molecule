@@ -45,13 +45,13 @@ const showVal = (v: any) =>
 interface Form {
   name: string; slug: string; baseUrl: string; vaultRef: string;
   authScheme: string; healthPath: string;
-  allowPrivateNetwork: boolean; allowInsecureHttp: boolean; enabled: boolean;
+  allowPrivateNetwork: boolean; allowInsecureHttp: boolean; enabled: boolean; transport: string;
 }
 const blankForm = (info?: Row): Form => ({
   name: "", slug: "", baseUrl: "", vaultRef: "",
   authScheme: info?.authSchemes?.[0] ?? "none",
   healthPath: info?.defaultHealthPath ?? "",
-  allowPrivateNetwork: false, allowInsecureHttp: false, enabled: true,
+  allowPrivateNetwork: false, allowInsecureHttp: false, enabled: true, transport: "direct",
 });
 
 export function AdaptersPage() {
@@ -70,6 +70,13 @@ export function AdaptersPage() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [pendingDelete, setPendingDelete] = useState(false);
+  // Credential entry (write-only): basic = username+password,
+  // bearer/token/api-key/private-token = token. On save these
+  // create a vault secret; adapter stores only vaultRef id.
+  const [credUser, setCredUser] = useState("");
+  const [credPass, setCredPass] = useState("");
+  const [credToken, setCredToken] = useState("");
+  const clearCred = () => { setCredUser(""); setCredPass(""); setCredToken(""); };
 
   const info = typeInfo.find((t) => t.type === type);
   const typeLabel = info?.label ?? TYPES.find((t) => t.id === type)?.label ?? type;
@@ -113,9 +120,9 @@ export function AdaptersPage() {
       vaultRef: a.vaultRef ?? "", authScheme: a.authScheme ?? "none",
       healthPath: a.healthPath ?? "",
       allowPrivateNetwork: !!a.allowPrivateNetwork,
-      allowInsecureHttp: !!a.allowInsecureHttp, enabled: !!a.enabled,
+      allowInsecureHttp: !!a.allowInsecureHttp, enabled: !!a.enabled, transport: a.transport ?? "direct",
     });
-    setBindings(items(bd)); setRuns(items(rn)); setConflicts(items(cf));
+    setBindings(items(bd)); setRuns(items(rn)); setConflicts(items(cf)); clearCred();
   }, [toast]);
 
   const switchType = (t: string) => {
@@ -156,10 +163,37 @@ export function AdaptersPage() {
       name: form.name.trim(), baseUrl: form.baseUrl.trim(),
       authScheme: form.authScheme, enabled: form.enabled,
       allowPrivateNetwork: form.allowPrivateNetwork,
-      allowInsecureHttp: form.allowInsecureHttp,
+      allowInsecureHttp: form.allowInsecureHttp, transport: type === "netsot" ? form.transport : "direct",
     };
     // Always send (empty clears on update; backend treats "" as unset).
     fields.vaultRef = form.vaultRef.trim();
+    const slugForSecret = (selected?.slug ?? form.slug).trim();
+    if (form.authScheme === "basic" && (credUser || credPass)) {
+      if (!credUser.trim() || !credPass) {
+        toast.error("Basic auth needs both username and password"); return;
+      }
+      const sec = await call("vaultCreateSecret", {
+        name: `adapter-${slugForSecret}-basic-${Date.now()}`,
+        kind: "password", value: `${credUser.trim()}:${credPass}` });
+      if (!sec.ok || !sec.data?.id) {
+        toast.error(sec.error?.message || "Vault secret creation failed (vault:admin required)"); return;
+      }
+      fields.vaultRef = sec.data.id;
+    } else if (["bearer", "token", "api-key", "private-token"].includes(form.authScheme) && credToken) {
+      const sec = await call("vaultCreateSecret", {
+        name: `adapter-${slugForSecret}-token-${Date.now()}`,
+        kind: "api-token", value: credToken });
+      if (!sec.ok || !sec.data?.id) {
+        toast.error(sec.error?.message || "Vault secret creation failed (vault:admin required)"); return;
+      }
+      fields.vaultRef = sec.data.id;
+    } else if (form.authScheme !== "none" && !fields.vaultRef) {
+      toast.error(form.authScheme === "basic"
+        ? "Enter username + password (stored in vault) or an existing vault secret reference"
+        : "Enter token (stored in vault) or an existing vault secret reference");
+      return;
+    }
+    clearCred();
     fields.healthPath = form.healthPath.trim();
     if (selected) {
       await act("adapterUpdate",
@@ -314,12 +348,29 @@ export function AdaptersPage() {
               disabled={!canWrite} onChange={set("authScheme")}>
               {authSchemes.map((s) => <option key={s} value={s}>{s}</option>)}
             </Select>
+            {form.authScheme === "basic" ? (<>
+              <TextField id="adapter-username" label="Username" value={credUser}
+                disabled={!canWrite} onChange={(e: any) => setCredUser(e.target.value)}
+                hint={selected?.vaultRef ? "Leave blank to keep existing vault credential" : "Stored in vault as user:password — never on the adapter"} />
+              <TextField id="adapter-password" label="Password" type="password" value={credPass}
+                disabled={!canWrite} onChange={(e: any) => setCredPass(e.target.value)} />
+            </>) : ["bearer", "token", "api-key", "private-token"].includes(form.authScheme) ? (
+              <TextField id="adapter-token" label="Token" type="password" value={credToken}
+                disabled={!canWrite} onChange={(e: any) => setCredToken(e.target.value)}
+                hint={selected?.vaultRef ? "Leave blank to keep existing vault credential" : "Stored in vault — adapter keeps only the secret reference"} />
+            ) : null}
             <TextField id="adapter-health-path" label="Health path" value={form.healthPath}
               disabled={!canWrite} onChange={set("healthPath")}
               placeholder={info?.defaultHealthPath ?? ""} />
             {check("allowPrivateNetwork", "Allow private network", !canAdmin)}
             {check("allowInsecureHttp", "Allow insecure HTTP", !canAdmin)}
             <p><small>Private-network and insecure-HTTP flags need adapter:admin; the engine enforces this.</small></p>
+            {type === "netsot" ? (
+              <Select id="adapter-transport" label="Transport (#99)" value={form.transport}
+                disabled={!canWrite} onChange={set("transport")}>
+                <option value="direct">direct (engine → netsot API, lab)</option>
+                <option value="relay">relay (typed sot.fetch, fail-closed)</option>
+              </Select>) : null}
             {check("enabled", "Enabled")}
             {canWrite ? (
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>

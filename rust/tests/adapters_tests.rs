@@ -332,6 +332,24 @@ fn adapters_t3_e2e() {
     assert_eq!(nrun3["status"], "failed", "{nrun3}");
     assert!(nrun3["error"].as_str().unwrap().contains("partial"), "{nrun3}");
     *fx.version.lock().unwrap() = 2;
+    // #99 CF registry: source-scoped, read-only
+    let reg = e.ok("adapter.customFieldRegistry.list",
+        json!({"sessionId":ro,"adapterId":ns_id}));
+    assert!(reg["items"].as_array().unwrap().iter().any(|r|
+        r["key"] == "owner" && r["sourceSystem"] == "adapter:ns1"
+        && r["editable"] == false), "{reg}");
+    // #99 relay transport: netsot-only, fail-closed when worker
+    // unavailable (no direct fallback, sync failed, nothing new)
+    e.err("adapter.create", json!({"sessionId":admin,"slug":"nb-relay","name":"x",
+        "type":"netbox","baseUrl":fx.base(),"authScheme":"none",
+        "allowPrivateNetwork":true,"transport":"relay"}));
+    let nsr = e.ok("adapter.create", json!({"sessionId":admin,"slug":"ns-relay",
+        "name":"netsot relay","type":"netsot","baseUrl":fx.base(),
+        "authScheme":"none","allowPrivateNetwork":true,"transport":"relay"}));
+    assert_eq!(nsr["transport"], "relay");
+    let rrun = e.ok("adapter.sync", json!({"sessionId":op,"id":nsr["id"]}));
+    assert_eq!(rrun["status"], "failed", "relay down must fail closed: {rrun}");
+    assert_eq!(rrun["counts"]["transport"], "relay", "{rrun}");
 
     // REST read-only scope
     e.ok("api.posture.set", json!({"sessionId":admin,"surface":"api","enabled":true}));
