@@ -1154,18 +1154,25 @@ def _finish_config(
     running_cmd = _running_config_command(ctx.platform)
     running = outputs.get(running_cmd, "")
     startup = outputs.get("show startup-config", "") if ctx.platform != "fortios" else ""
-    running_sha = hashlib.sha256(running.encode("utf-8")).hexdigest()
-    startup_sha = hashlib.sha256(startup.encode("utf-8")).hexdigest()
     kind = "backup" if is_backup else "config"
     # Evidence file name follows the command actually run, so a
     # FortiOS artifact is recognisably `full-configuration.txt`.
     running_name = "full-configuration.txt" if ctx.platform == "fortios" else "running-config.txt"
-    result["evidenceRefs"].append(ctx.evidence.write(kind, running_name, running.encode("utf-8")))
+    # Issue #20: details hashes are POST-redaction — the evidence
+    # ref's sha256 (hash of the scanned/stored bytes), so they
+    # match the stored artifact. Pre-redaction hashes matched
+    # nothing stored.
+    running_ref = ctx.evidence.write(kind, running_name, running.encode("utf-8"))
+    result["evidenceRefs"].append(running_ref)
+    running_sha = running_ref["sha256"]
+    startup_sha = None
     if startup:
-        result["evidenceRefs"].append(ctx.evidence.write(kind, "startup-config.txt", startup.encode("utf-8")))
+        startup_ref = ctx.evidence.write(kind, "startup-config.txt", startup.encode("utf-8"))
+        result["evidenceRefs"].append(startup_ref)
+        startup_sha = startup_ref["sha256"]
     result["details"] = {
         "runningSha256": running_sha,
-        "startupSha256": startup_sha if startup else None,
+        "startupSha256": startup_sha,
         "isBackup": is_backup,
     }
     if is_backup:

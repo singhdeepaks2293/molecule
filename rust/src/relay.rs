@@ -1948,6 +1948,13 @@ fn rebuild_job_line_with_dispatch_id(
     let mut msg: Value = serde_json::from_str(job_line).ok()?;
     let envelope = msg.get_mut("envelope")?.as_object_mut()?;
     envelope.insert("dispatchId".to_string(), json!(dispatch_id));
+    // Issue #24: re-dispatch also mints a fresh nonce — the first
+    // dispatch may have been received (and its nonce recorded)
+    // even though no ack arrived.
+    envelope.insert(
+        "nonce".to_string(),
+        json!(data_encoding::HEXLOWER.encode(&rand::rng().random::<[u8; 16]>())),
+    );
     // The signature covers the envelope sans `sig` (the worker
     // strips it before verifying) — remove the old one before
     // re-signing, then put the new one back.
@@ -2184,6 +2191,14 @@ impl RelaySupervisor {
                     }
                 }
                 "progress" => {
+                    // Issue #23: progress proves acceptance — count
+                    // it as ack so ack-timeout never re-dispatches
+                    // work already running (old workers sent
+                    // progress but no acknowledged).
+                    if v.get("jobId").and_then(|j| j.as_str()) == Some(job_id) && !acked {
+                        acked = true;
+                        on_ack();
+                    }
                     if let Some(phase) = v.get("phase").and_then(|p| p.as_str()) {
                         on_progress(phase);
                     }
@@ -2377,10 +2392,25 @@ fn scan_and_redact(content: &[u8], credential: Option<&[u8]>) -> (Vec<u8>, bool,
         let line_lower = line.to_ascii_lowercase();
         let mut earliest: Option<(usize, &'static str)> = None;
         for kw in KEYWORDS {
-            if let Some(off) = line_lower.find(kw) {
-                if earliest.map(|(e, _)| off < e).unwrap_or(true) {
-                    earliest = Some((off, kw));
+            // Issue #19: whole-token keyword only — substring
+            // match over-redacted benign lines such as
+            // `set force-password-change disable` and
+            // `service password-encryption`.
+            let mut from = 0;
+            while let Some(rel) = line_lower[from..].find(kw) {
+                let off = from + rel;
+                let before_ok = off == 0
+                    || !matches!(line_lower.as_bytes()[off - 1], b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_');
+                let after = off + kw.len();
+                let after_ok = after >= line_lower.len()
+                    || !matches!(line_lower.as_bytes()[after], b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_');
+                if before_ok && after_ok {
+                    if earliest.map(|(e, _)| off < e).unwrap_or(true) {
+                        earliest = Some((off, kw));
+                    }
+                    break;
                 }
+                from = off + kw.len();
             }
         }
         if let Some((off, kw)) = earliest {
@@ -3291,7 +3321,10 @@ fn build_job_message(
         "correlation": {"workflowInstanceId": job.workflow_instance_id, "changeId": job.change_id, "eventId": null},
         "authorizedBy": job.authorized_by,
         "expiresAt": job.expires_at,
-        "nonce": job.nonce,
+        // Issue #24: fresh nonce per dispatch (per target /
+        // attempt), not per job — reusing job.nonce made every
+        // second target trip worker nonce-replay.
+        "nonce": data_encoding::HEXLOWER.encode(&rand::rng().random::<[u8; 16]>()),
         "connectTimeoutSeconds": CONNECT_TIMEOUT_SECS,
         "perCommandReadSeconds": PER_COMMAND_READ_SECS,
         // Per-attempt correlation (issue #16, plan §3.4): a fresh
@@ -8741,5 +8774,20 @@ mod verify_loop_tests {
         assert!(test["collections"][0].get("rawText").is_none());
         assert_eq!(test["collections"][0]["parseDebug"], json!({"x": 1}));
         assert_eq!(test["collections"][1]["parseDebug"], json!({"y": 2}));
+    }
+
+    #[test]
+    fn scan_and_redact_whole_token_keyword_issue19() {
+        // Benign lines survive; real assignments still redact.
+        let (out, redacted, _) = scan_and_redact(
+            b"set force-password-change disable\nservice password-encryption\npassword hunter2\nsnmp-server community public RO\n",
+            None,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(redacted);
+        assert!(text.contains("set force-password-change disable"), "{text}");
+        assert!(text.contains("service password-encryption"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("public"), "{text}");
     }
 }

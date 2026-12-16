@@ -62,7 +62,7 @@ export async function verifyBackupFile(file, { sqliteBin = 'sqlite3', runner = r
     throw new Error(`backup foreign_key_check failed: ${fk.stdout.trim()} ${fk.stderr.trim()}`);
   }
   const schema = await runner([sqliteBin, '-readonly', uri,
-    'SELECT COALESCE(MAX(version),0) FROM schema_migrations;'], { timeoutMs: 30000 });
+    'SELECT COALESCE(MAX(version),0) FROM schema_migrations;'], { timeoutMs: 120000 });
   const schemaVersion = schema.code === 0 ? Number(schema.stdout.trim()) : null;
   // Durability before the journal calls this backup verified: the
   // helper fsyncs on create, but the sidecar re-fsyncs file + dir

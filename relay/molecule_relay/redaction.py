@@ -66,13 +66,13 @@ SECRET_PATTERNS: list[tuple[str, "re.Pattern[str]"]] = [
         "enable-secret",
         # IOS forms: "enable secret <hash>", "enable secret 5 <hash>",
         # "enable password <value>".
-        re.compile(r"(?i)enable\s+(secret|password)(\s+\d+)?\s+\S+"),
+        re.compile(r"(?i)enable\s+(secret|password)(\s+(?:\d+|sha(?:1|256|512)|md5|enc))?\s+\S+"),
     ),
     (
         "username-password",
         # IOS forms: "username <name> password <value>",
         # "username <name> secret 5 <hash>".
-        re.compile(r"(?i)username\s+\S+\s+(password|secret)(\s+\d+)?\s+\S+"),
+        re.compile(r"(?i)username\s+\S+(?:\s+(?:privilege\s+\d+|role\s+\S+))*\s+(password|secret)(\s+(?:\d+|sha(?:1|256|512)|md5|enc))?\s+\S+"),
     ),
     (
         "snmp-community",
@@ -88,13 +88,13 @@ SECRET_PATTERNS: list[tuple[str, "re.Pattern[str]"]] = [
         # keyword "password-encryption" — which Step 17 puts in result
         # fields (check names, template ids) where redaction corrupts
         # the protocol instead of protecting a secret.
-        re.compile(r"(?i)(password|passwd|pwd)[\s=:]+(\d+\s+)?\S+"),
+        re.compile(r"(?i)(password|passwd|pwd)[\s=:]+((?:\d+|sha(?:1|256|512)|md5|enc)\s+)?\S+"),
     ),
     (
         "secret-assignment",
         # Same separator rule as password-assignment: a bare word
         # such as the check name "all-secrets-type-6-or-9" must survive.
-        re.compile(r"(?i)(secret|api[_-]?key|apikey|token|auth[_-]?token)[\s=:]+(\d+\s+)?\S+"),
+        re.compile(r"(?i)(secret|api[_-]?key|apikey|token|auth[_-]?token)[\s=:]+((?:\d+|sha(?:1|256|512)|md5|enc)\s+)?\S+"),
     ),
     (
         "key-assignment",

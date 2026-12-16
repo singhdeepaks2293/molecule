@@ -254,7 +254,8 @@ def test_config_fetch_fortios_uses_full_configuration():
     result = run_capability("config.fetch", ctx)
     assert result["status"] == "completed"
     assert driver.commands_run == ["show full-configuration"]
-    assert result["details"]["runningSha256"] == hashlib.sha256(FORTIOS_CONFIG.encode()).hexdigest()
+    # Issue #20: post-redaction hash = stored evidence ref hash
+    assert result["details"]["runningSha256"] == result["evidenceRefs"][0]["sha256"]
     assert result["details"]["startupSha256"] is None
     assert result["details"]["isBackup"] is False
 
@@ -265,7 +266,7 @@ def test_config_backup_fortios_device_file_details():
     assert result["status"] == "completed"
     assert driver.commands_run == [FORTIOS_BACKUP_COMMAND, "show full-configuration"]
     assert result["details"]["isBackup"] is True
-    assert result["details"]["backupSha256"] == hashlib.sha256(FORTIOS_CONFIG.encode()).hexdigest()
+    assert result["details"]["backupSha256"] == result["evidenceRefs"][0]["sha256"]  # #20 post-redaction
     assert result["details"]["deviceBackupFile"] == FORTIOS_BACKUP_FILENAME
     assert result["details"]["deviceBackupConfirmation"] == (
         "Configuration saved to flash:%s." % FORTIOS_BACKUP_FILENAME

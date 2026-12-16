@@ -3702,13 +3702,11 @@ fn stale_wrong_job_id_ignored() {
 }
 
 #[test]
-fn ack_timeout_redispatch_nonce_replay() {
-    // §9.2 item 10 (~25 s): the first dispatch stays silent past
-    // the 20 s ack timeout, so the engine re-dispatches with a
-    // FRESH dispatchId; the worker — same process, so its
-    // per-process seen-set still holds the nonce — rejects the
-    // replay with nonce-replay, and the accepted rejection
-    // carries redispatched: true.
+fn ack_timeout_redispatch_fresh_nonce_completes_issue24() {
+    // Issue #24 (~25 s): first dispatch silent past 20 s ack
+    // timeout; re-dispatch carries fresh dispatchId AND fresh
+    // nonce, so worker nonce-replay does not reject it; job
+    // completes.
     let log = dispatch_log_path();
     let mut rpc = Rpc::new_with_extra_env(vec![
         (
@@ -3725,25 +3723,9 @@ fn ack_timeout_redispatch_nonce_replay() {
     let (admin, op, _appr, _ro) = rpc.users();
     let lab = lab_target(&mut rpc, &admin, &op, "sw-redispatch", "10.0.99.81");
     let job = submit_inventory(&mut rpc, &admin, &lab, "redispatch");
-    assert_eq!(job["state"], "closed");
-    assert_eq!(job["failureKind"], "protocol-response");
-    assert_eq!(job["failureCode"], "ENVELOPE_NONCE_REPLAY");
+    assert_eq!(job["state"], "closed", "{job}");
+    assert!(job["failureCode"].is_null(), "{job}");
     let job_id = job["jobId"].as_str().unwrap().to_string();
-    let detail = rpc.ok(
-        "relay.job.get",
-        json!({"sessionId": admin, "jobId": job_id}),
-    );
-    let rej = &detail["job"]["rejection"];
-    assert_eq!(rej["reasonKey"], "nonce-replay");
-    assert_eq!(rej["checkId"], "envelope_check_3");
-    assert_eq!(rej["redispatched"], true);
-    let db = rpc.db();
-    let audit = audit_failed_reason(&db, &job_id);
-    assert!(
-        audit.contains("(rejected: nonce-replay check: envelope_check_3 redispatched)"),
-        "audit: {audit}"
-    );
-    drop(db);
     // The dispatch log proves the re-dispatch carried a fresh id.
     let lines = std::fs::read_to_string(&log).unwrap();
     let mut rows: Vec<(&str, &str)> = lines.lines().filter_map(|l| l.split_once(' ')).collect();
@@ -3754,13 +3736,9 @@ fn ack_timeout_redispatch_nonce_replay() {
 }
 
 #[test]
-fn rejection_multi_target_nonce_replay_second_target() {
-    // §9.3 item 5: with nonce tracking on, a two-target job
-    // replays the SAME nonce on both dispatches (nonce is
-    // per-job), so the second target is rejected nonce-replay
-    // while the first completes — the job fails with the
-    // rejection code. (The multi-target nonce scope itself is
-    // issue #24/G14; this test pins the CURRENT behaviour.)
+fn multi_target_fresh_nonce_both_complete_issue24() {
+    // Issue #24: per-dispatch nonce — second target no longer
+    // rejected nonce-replay; both complete.
     let mut rpc = Rpc::new_with_extra_env(vec![(
         "FAKE_WORKER_NONCE_REPLAY".to_string(),
         "1".to_string(),
@@ -3779,9 +3757,8 @@ fn rejection_multi_target_nonce_replay_second_target() {
         "relay.job.submit",
         json!({"sessionId": admin, "capability": "inventory.collect", "targetCiIds": [a.ci_id, b.ci_id], "groupId": a.group_id, "idempotencyKey": "nr-two"}),
     );
-    assert_eq!(job["state"], "closed");
-    assert_eq!(job["failureKind"], "protocol-response");
-    assert_eq!(job["failureCode"], "ENVELOPE_NONCE_REPLAY");
+    assert_eq!(job["state"], "closed", "{job}");
+    assert!(job["failureCode"].is_null(), "{job}");
     let job_id = job["jobId"].as_str().unwrap().to_string();
     let detail = rpc.ok(
         "relay.job.get",
@@ -3789,10 +3766,8 @@ fn rejection_multi_target_nonce_replay_second_target() {
     );
     let targets = detail["targets"].as_array().unwrap();
     assert_eq!(targets.len(), 2);
-    assert_eq!(targets[0]["status"], "completed");
-    assert_eq!(targets[1]["status"], "rejected");
-    assert_eq!(targets[1]["failureCode"], "ENVELOPE_NONCE_REPLAY");
-    assert_eq!(detail["job"]["rejection"]["reasonKey"], "nonce-replay");
+    assert_eq!(targets[0]["status"], "completed", "{detail}");
+    assert_eq!(targets[1]["status"], "completed", "{detail}");
 }
 
 #[test]

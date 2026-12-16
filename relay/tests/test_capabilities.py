@@ -272,3 +272,13 @@ def test_command_rejection_in_output_fails_the_target():
     assert result["status"] == "failed"
     assert result["failureCode"] == "COMMAND_REJECTED"
     assert result["failureKind"] == "command-acceptance"
+
+
+def test_running_sha256_is_post_redaction_issue20():
+    ctx, driver, evidence = _ctx("config.fetch")
+    secret_cfg = RUNNING_CONFIG + "username admin secret sha512 deadbeefhash\n"
+    driver.outputs["show running-config"] = secret_cfg
+    result = run_capability("config.fetch", ctx)
+    ref = result["evidenceRefs"][0]
+    assert result["details"]["runningSha256"] == ref["sha256"]
+    assert result["details"]["runningSha256"] != hashlib.sha256(secret_cfg.encode()).hexdigest()

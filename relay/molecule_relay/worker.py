@@ -314,6 +314,11 @@ class Worker:
                 rejected_secrets,
             )
 
+        # Issue #23: acknowledge acceptance (fake worker always
+        # did; real worker never did, so engine ack-timeout could
+        # re-dispatch work already running).
+        self._emit({"protocol": PROTOCOL, "kind": "acknowledged",
+                    "jobId": job_id, "seq": self._next_seq(), "at": utc_now_iso()})
         capability = str(envelope["capability"])
         credential = msg["credential"]
         REGISTRY.set_secrets([str(credential.get("password", ""))])

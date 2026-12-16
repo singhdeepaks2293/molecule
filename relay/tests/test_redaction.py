@@ -154,3 +154,17 @@ def test_separated_assignments_still_scrubbed():
         scrubbed, hits = scrub_text(text)
         assert "[REDACTED]" in scrubbed, text
         assert hits, text
+
+
+def test_eos_secret_sha512_hash_scrubbed_issue18():
+    # EOS: type token between keyword and hash must not leave hash.
+    for text in (
+        "username admin privilege 15 role network-admin secret sha512 sha256$admin$8b1b049e",
+        "secret sha512 $6$rounds=5000$hashvalue",
+        "enable secret sha256 abc123hash",
+        "password enc ENCvalue123",
+    ):
+        scrubbed, hits = scrub_text(text)
+        assert "8b1b049e" not in scrubbed and "hashvalue" not in scrubbed, text
+        assert "abc123hash" not in scrubbed and "ENCvalue123" not in scrubbed, text
+        assert "[REDACTED]" in scrubbed and hits, text

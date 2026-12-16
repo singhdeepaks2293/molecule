@@ -1214,3 +1214,30 @@ test('promotion record failure after final health: recovery, never rollback heal
   assert.equal(parseManaged(fs.readFileSync(s.envPath, 'utf8')).MOLECULE_IMAGE, commitTag(CANDIDATE));
   assert.ok(!s.docker.helperRuns.some((r) => r.cmd.join(' ').includes('restore.mjs')));
 });
+
+// #80: final health expired at 60s (single 30s RPC stalls ate the
+// window) and stranded a healthy promotion in operator recovery.
+// Health polls now get a 180s deadline; each idempotent probe is
+// capped at 30s/remaining and retried inside the window.
+test('healthDeadline is 180s and pollHealth retries timed-out probes', async () => {
+  const s = setup();
+  const before = Date.now();
+  const deadline = s.orchestrator.healthDeadline();
+  assert.ok(deadline.getTime() - before >= 179000);
+  assert.ok(s.orchestrator.healthDeadline(true).getTime() - before >= 179000);
+  s.orchestrator.opState = 'validating';
+  let calls = 0; const attemptTimeouts = [];
+  s.engine.health = async (opId, commit, expectedState, opts) => {
+    attemptTimeouts.push(opts?.timeoutMs);
+    if (++calls <= 2) throw new Error('engine RPC timed out after 30000ms');
+    return { passed: true, commit, schemaVersion: 29, layers: [] };
+  };
+  const health = await s.orchestrator.pollHealth('op1', CANDIDATE,
+    s.orchestrator.healthDeadline(),
+    { containerId: s.docker.containerId, imageId: undefined, requireCommit: true });
+  // Container image binding: fake returns deployed image, so pass
+  // requires imageId unset above; health itself must have retried.
+  assert.equal(calls, 3);
+  assert.ok(attemptTimeouts.every((ms) => ms > 0 && ms <= 30000));
+  assert.equal(health.passed, true);
+});

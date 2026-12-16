@@ -317,3 +317,13 @@ def test_rejected_results_carry_no_retryable():
         result, _factory = _rejection_for(build)
         assert result["status"] == "rejected", _name
         assert "retryable" not in result, _name
+
+
+def test_worker_emits_acknowledged_before_result_issue23():
+    from tests.helpers import FakeDriverFactory, fake_outputs_for, make_job, make_worker, run_job_through_worker
+    factory = FakeDriverFactory(fake_outputs_for("config.fetch"))
+    worker, _stdin, stdout, _stderr = make_worker(factory)
+    _result, messages = run_job_through_worker(worker, stdout, make_job())
+    kinds = [m.get("kind") for m in messages]
+    assert "acknowledged" in kinds, kinds
+    assert kinds.index("acknowledged") < kinds.index("result"), kinds

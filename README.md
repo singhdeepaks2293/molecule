@@ -2854,3 +2854,10 @@ fixed and re-verified by screenshot.
   (`mfaSetupRequired: true` in the login response) — see
   `rust/ENGINE_READY.md`; a hard block would lock out any
   Admin/Approver created without MFA.
+
+## Contributors
+
+- **Deepak Singh** — owner, creator
+- **Muse (Meta AI)** — contributor
+
+See [CONTRIBUTORS.md](CONTRIBUTORS.md).
