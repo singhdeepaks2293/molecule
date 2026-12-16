@@ -113,6 +113,26 @@ before push — local `cargo test` passing is not enough (see Gotchas).
   are documented in `docs/schema/` in the same change.
 - Keep README status/architecture current when behaviour changes.
 
+## Deterministic hooks
+
+Rules that must never break are enforced by `scripts/hooks/check.py`
+(stdlib only, no network), not left to prose:
+
+- `--staged` — blocks staged credential material (private keys, tokens,
+  hardcoded password/secret assignments) and forbidden files
+  (`.env`, `*.pass`, `*.pem`, `*.key`).
+- `--docker-copy` — every `include_str!`/`include_bytes!` file must be
+  in the COPY set of every Dockerfile that copies `rust/`; every COPY
+  source must exist.
+- `--agents` — this file stays ≤200 lines; `CLAUDE.md` imports it.
+- `--pretooluse` — Claude Code hook (`.claude/settings.json`): blocks
+  commands that echo credentials or write `credential.helper` into
+  `.git/config`; after edits it re-runs the COPY/AGENTS checks.
+
+Install the git hook once per clone:
+`git config core.hooksPath scripts/hooks`. Run manually any time:
+`python3 scripts/hooks/check.py --all`.
+
 ## Gotchas
 
 - Embedded files (`include_str!`, fixtures, examples, OpenAPI) must be in
