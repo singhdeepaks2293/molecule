@@ -600,6 +600,21 @@ export async function periodicReconcileTick(sc, { via = 'periodic' } = {}) {
       .catch((e) => ({ completed: false, reason: e.message }));
     if (!sc.orchestrator?.runningOperationId) {
       out.prune = await pruneAfterPromotion(sc).catch((e) => ({ pruned: false, reason: e.message }));
+      // #98 periodic: ungated + adopted + web gone = operator.
+      if (sc.adoption && sc.gate && !sc.gate.gatePresent()) {
+        out.web = await checkWebContainer(sc);
+        if (!out.web.ok && sc.needsOperatorCause !== out.web.reason) {
+          sc.needsOperator = true;
+          sc.needsOperatorOrigin = 'reconcile';
+          sc.needsOperatorCause = out.web.reason;
+          if (sc.orchestrator) {
+            sc.orchestrator.needsOperator = true;
+            sc.orchestrator.needsOperatorOrigin = 'reconcile';
+            sc.orchestrator.needsOperatorCause = out.web.reason;
+          }
+          sc.journal?.observation?.('web-container-missing', { reason: out.web.reason, via });
+        }
+      }
     }
     return out;
   } finally {
@@ -854,6 +869,29 @@ export async function reconcileLegacyDanglingIntents(sc) {
     } catch { /* unproven: stays dangling, reported below */ }
   }
   return resolved;
+}
+
+
+// #98: gate/attestation agreement is not app liveness. On
+// 2026-12-16 reconcile reported consistent-ungated while
+// molecule-web was completely absent. Verify the app container
+// exists, is running, and is not health-unhealthy; anything else
+// (including unproven) is needsOperator, never consistent.
+export async function checkWebContainer(sc) {
+  if (!sc.docker?.findAppContainer) return { ok: true, skipped: 'docker unavailable in this context' };
+  const service = sc.cfg?.service || 'molecule-web';
+  try {
+    const c = await sc.docker.findAppContainer(sc.cfg?.projectName ?? null, service);
+    if (!c) return { ok: false, reason: `web container missing: no ${service} container for project ${sc.cfg?.projectName ?? '(none)'} while state is promoted/ungated` };
+    const running = c.State?.Running === true || c.State === 'running';
+    if (!running) return { ok: false, containerId: c.Id ?? null, reason: `web container ${service} exists but is not running (state ${c.State?.Status ?? c.State ?? 'unknown'})` };
+    const health = c.State?.Health?.Status;
+    if (health && health !== 'healthy' && health !== 'starting')
+      return { ok: false, containerId: c.Id ?? null, reason: `web container ${service} health is ${health}` };
+    return { ok: true, containerId: c.Id ?? null, health: health ?? null };
+  } catch (e) {
+    return { ok: false, reason: `web container check unproven: ${e.message}` };
+  }
 }
 
 export async function reconcileOnStartup(sc) {
@@ -1207,6 +1245,19 @@ export async function reconcileOnStartup(sc) {
     } catch (e) {
       needsOperator = true;
       report.steps.push({ step: 'latest-operation-check', ok: false, error: e.message });
+    }
+  }
+
+  // #98: ungated/consistent must also mean the web container is
+  // actually there and healthy.
+  if (['consistent-ungated', 'completed-clear-issued-b'].includes(gateResult.action)) {
+    const web = await checkWebContainer(sc);
+    report.steps.push({ step: 'web-container-check', ...web });
+    if (!web.ok) {
+      needsOperator = true;
+      sc.needsOperatorCause = web.reason;
+      sc.needsOperatorOrigin = 'reconcile';
+      sc.journal.observation('web-container-missing', { reason: web.reason });
     }
   }
 

@@ -966,9 +966,11 @@ fn new_id(prefix: &str) -> String {
 // Supervisor (D4): the engine owns the worker child process.
 // ---------------------------------------------------------------------------
 
-/// Supervisor status. `Down` is honest and sticky within the
-/// process: a later `relay.job.submit` refuses rather than
-/// silently re-spawning (the one auto-restart was already spent).
+/// Supervisor status. `Down` is honest and sticky for dispatch:
+/// a later `relay.job.submit` refuses rather than silently
+/// re-spawning (the one auto-restart was already spent). An
+/// explicit operator `relay.worker.start` (#98) clears the latch
+/// (audited); dispatch never does.
 /// `runtime_missing` distinguishes "the runtime is not installed"
 /// (NotConfigured) from "the worker died" (relay-unavailable).
 #[derive(Clone, Debug)]
@@ -1665,6 +1667,35 @@ impl RelaySupervisor {
     /// (relay-runtime-not-installed when the runtime is missing,
     /// relay-unavailable when the worker is down after its one
     /// restart was spent).
+    /// Operator start (#98): explicit, permission-checked
+    /// `relay.worker.start` clears a Down latch (audited with the
+    /// previous reason) and retries with a fresh one-auto-restart
+    /// budget. Dispatch (`ensure_ready`) stays fail-closed.
+    /// Runtime-missing is NOT cleared: it returns NotConfigured,
+    /// never a spawn loop.
+    pub fn operator_start(&mut self, engine: &Engine, actor: &str) -> Result<(), ApiError> {
+        if let SupervisorStatus::Down { reason, runtime_missing } = &self.status {
+            if *runtime_missing {
+                return Err(ApiError::new(
+                    crate::error::ErrorCode::NotConfigured,
+                    reason.clone(),
+                ));
+            }
+            let previous = reason.clone();
+            self.status = SupervisorStatus::NotStarted;
+            self.restarts_used = 0;
+            self.healthy_since = None;
+            let _ = engine.audit(
+                actor,
+                "relay.worker.operator_reset",
+                "local",
+                "success",
+                &format!("operator cleared relay Down latch; previous reason: {previous}"),
+            );
+        }
+        self.ensure_ready(engine)
+    }
+
     pub fn ensure_ready(&mut self, engine: &Engine) -> Result<(), ApiError> {
         // At most two spawn attempts per call: the first start (or
         // the live worker) plus ONE auto-restart.
@@ -1838,11 +1869,11 @@ impl RelaySupervisor {
                         continue;
                     }
                     self.status = SupervisorStatus::Down {
-                        reason: "relay worker died during startup twice (one auto-restart spent); refusing new jobs until the engine restarts".to_string(),
+                        reason: "relay worker died during startup twice (one auto-restart spent); refusing new jobs until an operator runs relay.worker.start".to_string(),
                         runtime_missing: false,
                     };
                     return Err(ApiError::unsupported(
-                        "relay-unavailable: relay worker died during startup twice (one auto-restart spent); refusing new jobs until the engine restarts",
+                        "relay-unavailable: relay worker died during startup twice (one auto-restart spent); refusing new jobs until an operator runs relay.worker.start",
                     ));
                 }
             }
@@ -5181,13 +5212,14 @@ fn job_public_json(engine: &Engine, row: &JobRow) -> Value {
 /// a system python there is no venv to report on, so the field is
 /// omitted rather than misreported.
 /// `relay.worker.start` — operator start/restart (relay:manage).
+/// Operator start clears a Down latch (#98, audited);
 /// ensure_ready applies watchdog + one-auto-restart discipline;
-/// honest error if runtime missing/down. Returns health.
+/// honest error if runtime missing. Returns health.
 pub fn rpc_worker_start(engine: &Engine, params: &Value) -> Result<Value, ApiError> {
     let ctx = engine.require_session(params, "relay.worker.start", Some(PERM_RELAY_MANAGE))?;
     {
         let mut sup = match engine.relay.lock() { Ok(g)=>g, Err(p)=>p.into_inner() };
-        sup.ensure_ready(engine)?;
+        sup.operator_start(engine, &ctx.username)?;
     }
     let _ = engine.audit(&ctx.username, "relay.worker.start", "local", "success", "relay worker start requested from GUI");
     rpc_health(engine, params)

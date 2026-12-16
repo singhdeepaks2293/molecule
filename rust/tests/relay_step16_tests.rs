@@ -4107,3 +4107,96 @@ fn rejection_config_fetch_creates_no_evidence() {
     }
     assert_eq!(files, 0, "no evidence files must exist on disk");
 }
+
+/// #98 regression: worker dies twice -> Down latch. (b) dispatch
+/// stays refused fail-closed; (a) explicit operator
+/// relay.worker.start clears the latch (audited) and a now-healthy
+/// worker starts; dispatch then succeeds.
+#[test]
+fn relay_operator_start_clears_down_latch_dispatch_stays_fail_closed() {
+    let counter = std::env::temp_dir().join(format!(
+        "molecule-flaky-counter-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+    let _ = std::fs::remove_file(&counter);
+    let flaky = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("flaky_relay_worker.py");
+    let mut rpc = Rpc::new_with_extra_env(vec![
+        (
+            "MOLECULE_RELAY_WORKER".to_string(),
+            flaky.to_string_lossy().to_string(),
+        ),
+        (
+            "RELAY_FLAKY_COUNTER".to_string(),
+            counter.to_string_lossy().to_string(),
+        ),
+        ("RELAY_FLAKY_DIE_TIMES".to_string(), "2".to_string()),
+    ]);
+    let (admin, op, _appr, _ro) = rpc.users();
+    let lab = lab_target(&mut rpc, &admin, &op, "sw-flaky-01", "10.0.99.2");
+
+    // First dispatch: spawn + one auto-restart both die early.
+    let (_code, msg) = rpc.err(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "inventory.collect", "targetCiId": lab.ci_id, "groupId": lab.group_id, "idempotencyKey": "flaky-1"}),
+    );
+    assert!(msg.contains("relay-unavailable"), "first dispatch: {msg}");
+    assert!(msg.contains("died during startup twice"), "{msg}");
+
+    // (b) Dispatch still refused while latched — no silent respawn
+    // even though the worker would now be healthy (spawn 3).
+    let (_code, msg) = rpc.err(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "inventory.collect", "targetCiId": lab.ci_id, "groupId": lab.group_id, "idempotencyKey": "flaky-2"}),
+    );
+    assert!(msg.contains("relay-unavailable"), "latched dispatch: {msg}");
+    let spawns: i64 = std::fs::read_to_string(&counter)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(spawns, 2, "latched dispatch must not respawn");
+
+    // (a) Operator start clears the latch; healthy worker starts.
+    let health = rpc.ok("relay.worker.start", json!({"sessionId": admin}));
+    assert_eq!(health["worker"]["state"], "running", "{health}");
+    // Audit row for the operator reset with previous reason.
+    let db = rpc.db();
+    let resets: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM audit WHERE action = 'relay.worker.operator_reset'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(resets, 1, "operator_reset audit row");
+    drop(db);
+
+    // Dispatch succeeds after operator recovery.
+    let job = rpc.ok(
+        "relay.job.submit",
+        json!({"sessionId": admin, "capability": "inventory.collect", "targetCiId": lab.ci_id, "groupId": lab.group_id, "idempotencyKey": "flaky-3"}),
+    );
+    assert_eq!(job["state"], "closed", "{job}");
+    let _ = std::fs::remove_file(&counter);
+}
+
+/// #98 (c): runtime-missing stays NotConfigured on operator start —
+/// latch is not cleared into a spawn loop.
+#[test]
+fn relay_operator_start_runtime_missing_not_configured() {
+    let mut rpc = Rpc::new_with_extra_env(vec![(
+        "MOLECULE_RELAY_WORKER".to_string(),
+        "/nonexistent/relay-worker.py".to_string(),
+    )]);
+    let admin = rpc.first_admin();
+    for _ in 0..2 {
+        let (code, msg) = rpc.err("relay.worker.start", json!({"sessionId": admin}));
+        assert!(
+            msg.contains("relay-runtime-not-installed"),
+            "code={code} msg={msg}"
+        );
+    }
+}
