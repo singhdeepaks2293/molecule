@@ -73,6 +73,9 @@ pub const TYPES: &[TypeInfo] = &[
     TypeInfo { ty: "netsot", label: "netsot (any vendor SoT)", capability: "sot", health_path: "/health",
         auth_schemes: &["none", "bearer", "api-key", "basic"], default_auth: "none", sync_supported: true,
         description: "#99 netsot canonical API: any-vendor SoT normalized into local SoT (draft import, drift conflicts, provenance, partial-read abort, no writeback)." },
+    TypeInfo { ty: "itsm", label: "itsm-bridge (any vendor ITSM)", capability: "ticket", health_path: "/healthz",
+        auth_schemes: &["none", "api-key", "bearer", "basic", "token"], default_auth: "api-key", sync_supported: true,
+        description: "#100 itsm-bridge canonical API (e.g. http://host:18090, instanceId required): incident/change/approval normalized into external tickets GUI, staged approvals with SoD, gated comment/transition/approval writeback (approval-decide not live-verified). Bridge itself checks X-API-Key." },
     TypeInfo { ty: "github", label: "GitHub", capability: "git", health_path: "/rate_limit",
         auth_schemes: &["bearer"], default_auth: "bearer", sync_supported: false,
         description: "Git provider; connection + health in T3 (mirror/remote later)." },
@@ -318,7 +321,7 @@ fn validate_health_path(path: &str) -> Result<String, ApiError> {
 // ---------------------------------------------------------------- rows
 fn adapter_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
     e.conn.query_row(
-        "SELECT id,slug,name,type,capability,base_url,vault_ref,auth_scheme,health_path,allow_private,allow_insecure,enabled,transport,health_status,health_checked_at,health_message,last_sync_at,last_sync_status,version,created_at,created_by,updated_at,updated_by FROM adapters WHERE id=?1 OR slug=?1",
+        "SELECT id,slug,name,type,capability,base_url,vault_ref,auth_scheme,health_path,allow_private,allow_insecure,enabled,transport,instance_id,health_status,health_checked_at,health_message,last_sync_at,last_sync_status,version,created_at,created_by,updated_at,updated_by FROM adapters WHERE id=?1 OR slug=?1",
         params![id], |r| Ok(json!({
             "id":r.get::<_,String>(0)?,"slug":r.get::<_,String>(1)?,"name":r.get::<_,String>(2)?,
             "type":r.get::<_,String>(3)?,"capability":r.get::<_,String>(4)?,
@@ -328,20 +331,22 @@ fn adapter_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
             "allowInsecureHttp":r.get::<_,i64>(10)? != 0,
             "enabled":r.get::<_,i64>(11)? != 0,
             "transport":r.get::<_,String>(12)?,
-            "healthStatus":r.get::<_,String>(13)?,
-            "healthCheckedAt":r.get::<_,Option<String>>(14)?,
-            "healthMessage":r.get::<_,Option<String>>(15)?,
-            "lastSyncAt":r.get::<_,Option<String>>(16)?,
-            "lastSyncStatus":r.get::<_,Option<String>>(17)?,
-            "version":r.get::<_,i64>(18)?,"createdAt":r.get::<_,String>(19)?,
-            "createdBy":r.get::<_,String>(20)?,"updatedAt":r.get::<_,String>(21)?,
-            "updatedBy":r.get::<_,String>(22)?})))
+            "instanceId":r.get::<_,Option<String>>(13)?,
+            "healthStatus":r.get::<_,String>(14)?,
+            "healthCheckedAt":r.get::<_,Option<String>>(15)?,
+            "healthMessage":r.get::<_,Option<String>>(16)?,
+            "lastSyncAt":r.get::<_,Option<String>>(17)?,
+            "lastSyncStatus":r.get::<_,Option<String>>(18)?,
+            "version":r.get::<_,i64>(19)?,"createdAt":r.get::<_,String>(20)?,
+            "createdBy":r.get::<_,String>(21)?,"updatedAt":r.get::<_,String>(22)?,
+            "updatedBy":r.get::<_,String>(23)?})))
         .map_err(|_| ApiError::validation(format!("adapter not found: {id}")))
 }
 struct AdapterCfg {
     id: String, slug: String, ty: String, base: ParsedUrl,
     vault_ref: Option<String>, auth_scheme: String, health_path: Option<String>,
     allow_private: bool, allow_insecure: bool, enabled: bool, transport: String,
+    instance_id: Option<String>,
 }
 fn adapter_cfg(e: &Engine, id: &str) -> Result<AdapterCfg, ApiError> {
     let row = adapter_row(e, id)?;
@@ -357,6 +362,7 @@ fn adapter_cfg(e: &Engine, id: &str) -> Result<AdapterCfg, ApiError> {
         allow_insecure: row["allowInsecureHttp"].as_bool().unwrap_or(false),
         enabled: row["enabled"].as_bool().unwrap_or(false),
         transport: row["transport"].as_str().unwrap_or("direct").into(),
+        instance_id: row["instanceId"].as_str().map(|x| x.to_string()),
     })
 }
 
@@ -559,12 +565,13 @@ pub fn awx_launch_poll(e: &Engine, adapter_id: &str, job_template_id: i64,
 
 // ---------------------------------------------------------------- CRUD
 const FIELDS: &[&str] = &["slug", "name", "type", "baseUrl", "vaultRef", "authScheme",
-    "healthPath", "allowPrivateNetwork", "allowInsecureHttp", "enabled", "transport", "proxyUrl", "method"];
+    "healthPath", "allowPrivateNetwork", "allowInsecureHttp", "enabled", "transport", "instanceId", "proxyUrl", "method"];
 
 struct Validated {
     slug: String, name: String, ty: &'static TypeInfo, base: ParsedUrl,
     vault_ref: Option<String>, auth_scheme: String, health_path: Option<String>,
     allow_private: bool, allow_insecure: bool, enabled: bool, transport: String,
+    instance_id: Option<String>,
 }
 fn validate_input(e: &Engine, ctx: &SessionCtx, p: &Value,
                   existing: Option<&Value>) -> Result<Validated, ApiError> {
@@ -657,8 +664,19 @@ fn validate_input(e: &Engine, ctx: &SessionCtx, p: &Value,
         return Err(ApiError::validation(
             "transport=relay is netsot only (#99 typed sot.fetch); other types stay direct"));
     }
+    let instance_id = pick("instanceId").and_then(|v| v.as_str().map(|x| x.trim().to_string()))
+        .filter(|x| !x.is_empty());
+    if ty.ty == "itsm" {
+        match &instance_id {
+            Some(i) if valid_slug(i) => {}
+            _ => return Err(ApiError::validation(
+                "instanceId required for itsm (itsm-bridge instance, e.g. pdi-servicenow; lowercase slug)")),
+        }
+    } else if instance_id.is_some() {
+        return Err(ApiError::validation("instanceId is itsm only (#100)"));
+    }
     Ok(Validated { slug, name, ty, base, vault_ref, auth_scheme, health_path,
-                   allow_private, allow_insecure, enabled, transport })
+                   allow_private, allow_insecure, enabled, transport, instance_id })
 }
 fn bind_vault(e: &Engine, ctx: &SessionCtx, adapter_id: &str,
               new_ref: Option<&str>, old_ref: Option<&str>) -> Result<(), ApiError> {
@@ -688,10 +706,10 @@ fn create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     bind_vault(e, &ctx, &id, v.vault_ref.as_deref(), None)?;
     let inserted = crate::itsm::in_tx(e, |e| {
         e.conn.execute(
-            "INSERT INTO adapters(id,slug,name,type,capability,base_url,vault_ref,auth_scheme,health_path,allow_private,allow_insecure,enabled,transport,health_status,version,created_at,created_by,updated_at,updated_by) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'unknown',1,?14,?15,?14,?15)",
+            "INSERT INTO adapters(id,slug,name,type,capability,base_url,vault_ref,auth_scheme,health_path,allow_private,allow_insecure,enabled,transport,instance_id,health_status,version,created_at,created_by,updated_at,updated_by) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'unknown',1,?15,?16,?15,?16)",
             params![id, v.slug, v.name, v.ty.ty, v.ty.capability, v.base.normalized,
                     v.vault_ref, v.auth_scheme, v.health_path,
-                    v.allow_private as i64, v.allow_insecure as i64, v.enabled as i64, v.transport,
+                    v.allow_private as i64, v.allow_insecure as i64, v.enabled as i64, v.transport, v.instance_id,
                     now_str(), ctx.username])
             .map_err(|err| if err.to_string().contains("UNIQUE") {
                 ApiError::conflict("adapter slug already exists")
@@ -729,10 +747,10 @@ fn update(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     bind_vault(e, &ctx, &real_id, v.vault_ref.as_deref(), None)?;
     let updated = crate::itsm::in_tx(e, |e| {
         let changed = e.conn.execute(
-            "UPDATE adapters SET name=?2,base_url=?3,vault_ref=?4,auth_scheme=?5,health_path=?6,allow_private=?7,allow_insecure=?8,enabled=?9,transport=?10,health_status='unknown',health_message=NULL,version=version+1,updated_at=?11,updated_by=?12 WHERE id=?1 AND version=?13",
+            "UPDATE adapters SET name=?2,base_url=?3,vault_ref=?4,auth_scheme=?5,health_path=?6,allow_private=?7,allow_insecure=?8,enabled=?9,transport=?10,instance_id=?11,health_status='unknown',health_message=NULL,version=version+1,updated_at=?12,updated_by=?13 WHERE id=?1 AND version=?14",
             params![real_id, v.name, v.base.normalized, v.vault_ref, v.auth_scheme,
                     v.health_path, v.allow_private as i64, v.allow_insecure as i64,
-                    v.enabled as i64, v.transport, now_str(), ctx.username, cur["version"].as_i64()])?;
+                    v.enabled as i64, v.transport, v.instance_id, now_str(), ctx.username, cur["version"].as_i64()])?;
         if changed == 0 {
             return Err(ApiError::conflict("VERSION_CONFLICT: adapter version conflict; re-read"));
         }
@@ -764,6 +782,9 @@ fn delete(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let id = cur["id"].as_str().unwrap_or_default().to_string();
     let old_ref = cur["vaultRef"].as_str().map(|x| x.to_string());
     crate::itsm::in_tx(e, |e| {
+        e.conn.execute("DELETE FROM adapter_itsm_activities WHERE adapter_id=?1", params![id])?;
+        e.conn.execute("DELETE FROM adapter_itsm_approvals WHERE adapter_id=?1", params![id])?;
+        e.conn.execute("DELETE FROM adapter_itsm_tickets WHERE adapter_id=?1", params![id])?;
         e.conn.execute("DELETE FROM adapter_conflicts WHERE adapter_id=?1", params![id])?;
         e.conn.execute("DELETE FROM adapter_bindings WHERE adapter_id=?1", params![id])?;
         e.conn.execute("DELETE FROM adapter_sync_runs WHERE adapter_id=?1", params![id])?;
@@ -1164,16 +1185,19 @@ fn netsot_get(e: &Engine, cfg: &AdapterCfg, path: &str, timeout: u64)
 fn sync_adapter(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let ctx = require(e, p, "adapter.sync", PERM_WRITE)?;
     reject_unknown(p, &["id"])?;
-    if !ctx.has("sot:write") {
-        return Err(ApiError::denied("adapter.sync requires sot:write (draft import)"));
-    }
     let cfg = adapter_cfg(e, &req(p, "id")?)?;
-    if cfg.ty != "netbox" && cfg.ty != "netsot" {
+    if cfg.ty != "netbox" && cfg.ty != "netsot" && cfg.ty != "itsm" {
         return Err(ApiError::validation(format!(
-            "sync is not supported for {} (NetBox + netsot read sync only; health/connection only for other types)", cfg.ty)));
+            "sync is not supported for {} (NetBox + netsot SoT sync, itsm-bridge ticket sync; health/connection only for other types)", cfg.ty)));
+    }
+    if cfg.ty != "itsm" && !ctx.has("sot:write") {
+        return Err(ApiError::denied("adapter.sync requires sot:write (draft import)"));
     }
     if !cfg.enabled {
         return Err(ApiError::validation("adapter is disabled; enable it before sync"));
+    }
+    if cfg.ty == "itsm" {
+        return sync_itsm(e, &ctx, &cfg);
     }
     let run_id = uuid::Uuid::new_v4().to_string();
     e.conn.execute(
@@ -1386,6 +1410,400 @@ fn sync_adapter(e: &Engine, p: &Value) -> Result<Value, ApiError> {
         "skipped": skipped, "errors": errors}), None)
 }
 
+
+// ---------------------------------------------------------------- #100 itsm-bridge
+/// External ITSM mirror. Molecule is authority for local staged
+/// approvals (SoD + audit); itsm-bridge/vendor stays authority
+/// for the external ticket. Sync never creates/overwrites native
+/// ITSM records. Writeback is gated: explicit writeback=true +
+/// enabled adapter + vault credential; dryRun previews via the
+/// bridge. Approval-decide writeback is NOT live-verified.
+fn itsm_instance(cfg: &AdapterCfg) -> Result<String, ApiError> {
+    cfg.instance_id.clone().filter(|x| valid_slug(x))
+        .ok_or_else(|| ApiError::validation("itsm adapter has no valid instanceId"))
+}
+fn person_str(v: &Value, k: &str) -> Option<String> {
+    let o = v.get(k)?;
+    if let Some(t) = o.as_str() { return Some(t.to_string()); }
+    ["display", "username", "email", "account_id", "sys_id"].iter()
+        .find_map(|f| ext_str(o, &[f]))
+}
+fn rich_str(v: &Value, k: &str) -> Option<String> {
+    let o = v.get(k)?;
+    o.as_str().map(|x| x.to_string())
+        .or_else(|| ext_str(o, &["body"]))
+}
+fn itsm_ticket_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
+    e.conn.query_row(
+        "SELECT id,adapter_id,entity_type,external_id,number,title,description,status,vendor_status,priority,impact,urgency,category,requester,assignee,assignment_group,approval_state,stage,subject_external_id,subject_entity,planned_start,planned_end,risk,change_type,custom_fields_json,state,version,first_seen_at,last_seen_at,updated_at FROM adapter_itsm_tickets WHERE id=?1",
+        params![id], |r| Ok(json!({
+            "id":r.get::<_,String>(0)?,"adapterId":r.get::<_,String>(1)?,
+            "entityType":r.get::<_,String>(2)?,"externalId":r.get::<_,String>(3)?,
+            "number":r.get::<_,Option<String>>(4)?,"title":r.get::<_,Option<String>>(5)?,
+            "description":r.get::<_,Option<String>>(6)?,"status":r.get::<_,Option<String>>(7)?,
+            "vendorStatus":r.get::<_,Option<String>>(8)?,"priority":r.get::<_,Option<i64>>(9)?,
+            "impact":r.get::<_,Option<i64>>(10)?,"urgency":r.get::<_,Option<i64>>(11)?,
+            "category":r.get::<_,Option<String>>(12)?,"requester":r.get::<_,Option<String>>(13)?,
+            "assignee":r.get::<_,Option<String>>(14)?,"assignmentGroup":r.get::<_,Option<String>>(15)?,
+            "approvalState":r.get::<_,Option<String>>(16)?,"stage":r.get::<_,Option<String>>(17)?,
+            "subjectExternalId":r.get::<_,Option<String>>(18)?,"subjectEntity":r.get::<_,Option<String>>(19)?,
+            "plannedStart":r.get::<_,Option<String>>(20)?,"plannedEnd":r.get::<_,Option<String>>(21)?,
+            "risk":r.get::<_,Option<String>>(22)?,"changeType":r.get::<_,Option<String>>(23)?,
+            "customFields":serde_json::from_str::<Value>(&r.get::<_,String>(24)?).unwrap_or(json!({})),
+            "state":r.get::<_,String>(25)?,"version":r.get::<_,i64>(26)?,
+            "firstSeenAt":r.get::<_,String>(27)?,"lastSeenAt":r.get::<_,String>(28)?,
+            "updatedAt":r.get::<_,String>(29)?,
+            "source":"itsm-bridge","verificationState":"approval-decide-not-live-verified"})))
+        .map_err(|_| ApiError::validation(format!("itsm ticket not found: {id}")))
+}
+fn sync_itsm(e: &Engine, ctx: &SessionCtx, cfg: &AdapterCfg) -> Result<Value, ApiError> {
+    let instance = itsm_instance(cfg)?;
+    let run_id = uuid::Uuid::new_v4().to_string();
+    e.conn.execute(
+        "INSERT INTO adapter_sync_runs(id,adapter_id,status,counts_json,started_by,started_at) VALUES(?1,?2,'running','{}',?3,?4)",
+        params![run_id, cfg.id, ctx.username, now_str()])?;
+    let finish = |e: &Engine, status: &str, counts: &Value, error: Option<&str>|
+        -> Result<Value, ApiError> {
+        crate::itsm::in_tx(e, |e| {
+            e.conn.execute("UPDATE adapter_sync_runs SET status=?2,counts_json=?3,error=?4,finished_at=?5 WHERE id=?1",
+                params![run_id, status, counts.to_string(), error, now_str()])?;
+            e.conn.execute("UPDATE adapters SET last_sync_at=?2,last_sync_status=?3,version=version+1,updated_at=?2,updated_by=?4 WHERE id=?1",
+                params![cfg.id, now_str(), status, ctx.username])?;
+            emit(e, ctx, if status == "completed" { "adapter.sync.completed" } else { "adapter.sync.failed" },
+                 &cfg.id, json!({"adapterType": cfg.ty, "slug": cfg.slug, "state": status}));
+            Ok(())
+        })?;
+        audit(e, ctx, "adapter.sync", &cfg.id);
+        Ok(json!({"id": run_id, "adapterId": cfg.id, "status": status,
+                  "counts": counts, "error": error}))
+    };
+    // Fetch ALL entities before any write: partial read aborts,
+    // nothing imported, nothing marked missing (netsot rule).
+    let mut fetched: Vec<(&str, Vec<Value>)> = Vec::new();
+    for entity in ["incident", "change", "approval"] {
+        let path = format!("/v1/instances/{instance}/{entity}?limit=200&offset=0");
+        match http_get(e, cfg, &path, 30) {
+            Ok((200, body)) => match body.get("records").and_then(|v| v.as_array()).cloned() {
+                Some(items) if items.len() <= 10_000 => fetched.push((entity, items)),
+                _ => return finish(e, "failed", &json!({"seen":0,"source":"itsm-bridge","instance":instance}),
+                    Some(&format!("itsm-bridge {entity}: records[] missing or over cap"))),
+            },
+            Ok((code, _)) => return finish(e, "failed",
+                &json!({"seen":0,"source":"itsm-bridge","instance":instance}),
+                Some(&format!("itsm-bridge GET {entity} -> HTTP {code}"))),
+            Err(err) => return finish(e, "failed",
+                &json!({"seen":0,"source":"itsm-bridge","instance":instance}), Some(&err.message)),
+        }
+    }
+    let (mut seen, mut created, mut updated, mut skipped) = (0, 0, 0, 0);
+    let mut seen_ids: Vec<String> = Vec::new();
+    for (entity, items) in &fetched {
+        for item in items {
+            seen += 1;
+            let Some(external_id) = ext_id(item, &["external_id"])
+                .or_else(|| ext_id(item, &["number"])) else { skipped += 1; continue; };
+            let hash = crate::sot::canonical_hash(item);
+            let existing: Option<(String, Option<String>)> = e.conn.query_row(
+                "SELECT id,external_hash FROM adapter_itsm_tickets WHERE adapter_id=?1 AND entity_type=?2 AND external_id=?3",
+                params![cfg.id, entity, external_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            let tid = existing.as_ref().map(|x| x.0.clone())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            if existing.is_none() { created += 1; }
+            else if existing.as_ref().and_then(|x| x.1.clone()).as_deref() != Some(hash.as_str()) { updated += 1; }
+            seen_ids.push(tid.clone());
+            let cf = item.get("custom_fields").cloned().unwrap_or_else(|| json!({}));
+            crate::itsm::in_tx(e, |e| {
+                e.conn.execute(
+                    "INSERT INTO adapter_itsm_tickets(id,adapter_id,entity_type,external_id,number,title,description,status,vendor_status,priority,impact,urgency,category,requester,assignee,assignment_group,approval_state,stage,subject_external_id,subject_entity,planned_start,planned_end,risk,change_type,custom_fields_json,canonical_json,external_hash,state,version,first_seen_at,last_seen_at,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,'active',1,?28,?28,?28,?28) \
+                     ON CONFLICT(adapter_id,entity_type,external_id) DO UPDATE SET number=excluded.number,title=excluded.title,description=excluded.description,status=excluded.status,vendor_status=excluded.vendor_status,priority=excluded.priority,impact=excluded.impact,urgency=excluded.urgency,category=excluded.category,requester=excluded.requester,assignee=excluded.assignee,assignment_group=excluded.assignment_group,approval_state=excluded.approval_state,stage=excluded.stage,subject_external_id=excluded.subject_external_id,subject_entity=excluded.subject_entity,planned_start=excluded.planned_start,planned_end=excluded.planned_end,risk=excluded.risk,change_type=excluded.change_type,custom_fields_json=excluded.custom_fields_json,canonical_json=excluded.canonical_json,external_hash=excluded.external_hash,state='active',version=version+1,last_seen_at=excluded.last_seen_at,updated_at=excluded.updated_at",
+                    params![tid, cfg.id, entity, external_id,
+                        ext_str(item, &["number"]), ext_str(item, &["title"]),
+                        rich_str(item, "description"), ext_str(item, &["status"]),
+                        ext_str(item, &["vendor_status"]),
+                        item.get("priority").and_then(|v| v.as_i64()),
+                        item.get("impact").and_then(|v| v.as_i64()),
+                        item.get("urgency").and_then(|v| v.as_i64()),
+                        ext_str(item, &["category"]), person_str(item, "requester"),
+                        person_str(item, "assignee"),
+                        item.get("assignment_group").and_then(|g| ext_str(g, &["name"])
+                            .or_else(|| g.as_str().map(|x| x.to_string()))),
+                        ext_str(item, &["approval_state"]), ext_str(item, &["stage"]),
+                        ext_str(item, &["subject_external_id"]), ext_str(item, &["subject_entity"]),
+                        ext_str(item, &["planned_start"]), ext_str(item, &["planned_end"]),
+                        ext_str(item, &["risk"]), ext_str(item, &["change_type"]),
+                        cf.to_string(), item.to_string(), hash, now_str()])?;
+                Ok(())
+            })?;
+        }
+    }
+    let mut missing = 0;
+    {
+        let mut st = e.conn.prepare(
+            "SELECT id FROM adapter_itsm_tickets WHERE adapter_id=?1 AND state='active'")?;
+        let ids: Vec<String> = st.query_map(params![cfg.id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(st);
+        for tid in ids {
+            if !seen_ids.contains(&tid) {
+                e.conn.execute("UPDATE adapter_itsm_tickets SET state='missing',updated_at=?2 WHERE id=?1",
+                    params![tid, now_str()])?;
+                missing += 1;
+            }
+        }
+    }
+    finish(e, "completed", &json!({"source":"itsm-bridge","instance":instance,
+        "seen":seen,"created":created,"updated":updated,"missing":missing,"skipped":skipped}), None)
+}
+
+/// Stage map: local staged-approval stage -> bridge canonical
+/// target_status. Change: assess/authorize/scheduled (+implement/
+/// review/closed/cancelled). Incident: ack->assigned,
+/// in-progress->in_progress, resolve->resolved (+on_hold/closed/
+/// cancelled). Unknown stage/entity fails closed.
+fn itsm_stage_target(entity: &str, stage: &str) -> Option<&'static str> {
+    Some(match (entity, stage) {
+        ("change", "assess") => "assess",
+        ("change", "authorize") => "authorize",
+        ("change", "scheduled") => "scheduled",
+        ("change", "implement") => "implement",
+        ("change", "review") => "review",
+        ("change", "closed") => "closed",
+        ("change", "cancelled") => "cancelled",
+        ("incident", "ack") => "assigned",
+        ("incident", "in-progress") | ("incident", "in_progress") => "in_progress",
+        ("incident", "resolve") => "resolved",
+        ("incident", "on-hold") | ("incident", "on_hold") => "on_hold",
+        ("incident", "closed") => "closed",
+        ("incident", "cancelled") => "cancelled",
+        _ => return None,
+    })
+}
+fn itsm_writeback_gate(cfg: &AdapterCfg) -> Result<(), ApiError> {
+    if !cfg.enabled {
+        return Err(ApiError::validation("writeback refused: adapter disabled"));
+    }
+    if cfg.auth_scheme == "none" || cfg.vault_ref.as_deref().unwrap_or("").is_empty() {
+        return Err(ApiError::validation(
+            "writeback refused: no vault credential (authScheme none / no vaultRef)"));
+    }
+    Ok(())
+}
+fn itsm_post(e: &Engine, cfg: &AdapterCfg, path: &str, body: &Value)
+    -> (String, String) {
+    // (writeback_state, detail); transport error = unknown (may
+    // have landed, never blind-retry), HTTP refusal = failed.
+    match http_request(e, cfg, "POST", path, Some(body), 30) {
+        Ok((code, _)) if (200..300).contains(&(code as i64)) =>
+            (if body.get("dry_run").and_then(|v| v.as_bool()) == Some(true)
+                { "dry-run".into() } else { "sent".into() },
+             format!("itsm-bridge POST {path} -> {code}")),
+        Ok((code, _)) => ("failed".into(), format!("itsm-bridge POST {path} -> HTTP {code}")),
+        Err(err) => ("unknown".into(),
+            format!("itsm-bridge POST {path} transport error, may have landed: {}", err.message)),
+    }
+}
+fn itsm_stage_request(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.itsm.stage.request", PERM_WRITE)?;
+    reject_unknown(p, &["ticketId", "stage", "reason"])?;
+    crate::secret_scan::scan_json(p, "adapter.itsm.stage.request")?;
+    let ticket = itsm_ticket_row(e, &req(p, "ticketId")?)?;
+    let stage = req(p, "stage")?;
+    let entity = ticket["entityType"].as_str().unwrap_or_default();
+    let target = itsm_stage_target(entity, &stage).ok_or_else(|| ApiError::validation(
+        format!("stage '{stage}' not allowed for {entity} (change: assess|authorize|scheduled|implement|review|closed|cancelled; incident: ack|in-progress|resolve|on-hold|closed|cancelled)")))?;
+    if ticket["state"].as_str() != Some("active") {
+        return Err(ApiError::conflict("ticket is missing externally; re-sync before staging"));
+    }
+    let pending: i64 = e.conn.query_row(
+        "SELECT COUNT(*) FROM adapter_itsm_approvals WHERE ticket_id=?1 AND state='pending'",
+        params![ticket["id"].as_str()], |r| r.get(0))?;
+    if pending > 0 {
+        return Err(ApiError::conflict("a staged approval is already pending for this ticket"));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let reason = s(p, "reason").unwrap_or_default();
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "INSERT INTO adapter_itsm_approvals(id,adapter_id,ticket_id,stage,state,requested_by,requested_at,reason,created_at,updated_at) VALUES(?1,?2,?3,?4,'pending',?5,?6,?7,?6,?6)",
+            params![id, ticket["adapterId"].as_str(), ticket["id"].as_str(), stage,
+                    ctx.username, now_str(), reason])?;
+        emit(e, &ctx, "adapter.itsm.stage.requested", ticket["adapterId"].as_str().unwrap_or_default(),
+             json!({"state":"pending","stage":stage,"targetStatus":target,
+                    "entityType":entity,"number":ticket["number"]}));
+        Ok(())
+    })?;
+    audit(e, &ctx, "adapter.itsm.stage.request", ticket["adapterId"].as_str().unwrap_or_default());
+    Ok(json!({"id":id,"ticketId":ticket["id"],"stage":stage,"targetStatus":target,
+              "state":"pending","requestedBy":ctx.username}))
+}
+fn itsm_stage_decide(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.itsm.stage.decide", PERM_READ)?;
+    if !ctx.has("spine:approve") && !ctx.has(PERM_ADMIN) {
+        return Err(ApiError::denied(
+            "adapter.itsm.stage.decide requires spine:approve or adapter:admin"));
+    }
+    reject_unknown(p, &["approvalId", "decision", "reason", "writeback", "dryRun"])?;
+    crate::secret_scan::scan_json(p, "adapter.itsm.stage.decide")?;
+    let decision = req(p, "decision")?;
+    if !matches!(decision.as_str(), "approved" | "rejected") {
+        return Err(ApiError::validation("decision must be approved|rejected"));
+    }
+    let approval_id = req(p, "approvalId")?;
+    let row: Option<(String, String, String, String, String)> = e.conn.query_row(
+        "SELECT adapter_id,ticket_id,stage,state,requested_by FROM adapter_itsm_approvals WHERE id=?1",
+        params![approval_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .optional()?;
+    let Some((adapter_id, ticket_id, stage, state, requested_by)) = row else {
+        return Err(ApiError::validation(format!("staged approval not found: {approval_id}")));
+    };
+    if state != "pending" {
+        return Err(ApiError::conflict(format!("staged approval is {state}")));
+    }
+    if requested_by == ctx.username {
+        return Err(ApiError::denied(
+            "separation of duties: requester cannot decide their own staged approval"));
+    }
+    let ticket = itsm_ticket_row(e, &ticket_id)?;
+    let entity = ticket["entityType"].as_str().unwrap_or_default().to_string();
+    let target = itsm_stage_target(&entity, &stage)
+        .ok_or_else(|| ApiError::validation("staged stage no longer valid"))?;
+    let writeback = p.get("writeback").and_then(|v| v.as_bool()).unwrap_or(false);
+    let dry_run = p.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
+    let (mut wb_state, mut wb_detail) = ("local-only".to_string(),
+        "recorded locally only; external status unchanged until writeback/sync".to_string());
+    if decision == "approved" && writeback {
+        let cfg = adapter_cfg(e, &adapter_id)?;
+        itsm_writeback_gate(&cfg)?;
+        let instance = itsm_instance(&cfg)?;
+        let path = format!("/v1/instances/{instance}/{entity}/{}/transition",
+            ticket["externalId"].as_str().unwrap_or_default());
+        let (st, detail) = itsm_post(e, &cfg, &path,
+            &json!({"target_status": target, "dry_run": dry_run}));
+        wb_state = st; wb_detail = detail;
+    }
+    let reason = s(p, "reason").unwrap_or_default();
+    crate::itsm::in_tx(e, |e| {
+        let changed = e.conn.execute(
+            "UPDATE adapter_itsm_approvals SET state=?2,decided_by=?3,decided_at=?4,decision_reason=?5,writeback_state=?6,writeback_detail=?7,updated_at=?4 WHERE id=?1 AND state='pending'",
+            params![approval_id, decision, ctx.username, now_str(), reason, wb_state, wb_detail])?;
+        if changed == 0 {
+            return Err(ApiError::conflict("staged approval already decided"));
+        }
+        if decision == "approved" && wb_state == "sent" {
+            e.conn.execute(
+                "UPDATE adapter_itsm_tickets SET status=?2,version=version+1,updated_at=?3 WHERE id=?1",
+                params![ticket_id, target, now_str()])?;
+        }
+        emit(e, &ctx, "adapter.itsm.stage.decided", &adapter_id,
+             json!({"state":decision,"stage":stage,"targetStatus":target,
+                    "writebackState":wb_state,"entityType":entity,"number":ticket["number"]}));
+        if wb_state != "local-only" {
+            emit(e, &ctx, "adapter.itsm.writeback", &adapter_id,
+                 json!({"state":wb_state,"kind":"transition","stage":stage}));
+        }
+        Ok(())
+    })?;
+    audit(e, &ctx, "adapter.itsm.stage.decide", &adapter_id);
+    Ok(json!({"id":approval_id,"ticketId":ticket_id,"stage":stage,"targetStatus":target,
+              "state":decision,"decidedBy":ctx.username,
+              "writebackState":wb_state,"writebackDetail":wb_detail}))
+}
+fn itsm_comment(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.itsm.comment", PERM_WRITE)?;
+    reject_unknown(p, &["ticketId", "body", "visibility", "writeback", "dryRun"])?;
+    crate::secret_scan::scan_json(p, "adapter.itsm.comment")?;
+    let body = req(p, "body")?;
+    if body.len() > 8000 {
+        return Err(ApiError::validation("comment body max 8000 chars"));
+    }
+    let visibility = s(p, "visibility").unwrap_or_else(|| "internal".into());
+    if !matches!(visibility.as_str(), "internal" | "public") {
+        return Err(ApiError::validation("visibility must be internal|public"));
+    }
+    let ticket = itsm_ticket_row(e, &req(p, "ticketId")?)?;
+    let adapter_id = ticket["adapterId"].as_str().unwrap_or_default().to_string();
+    let writeback = p.get("writeback").and_then(|v| v.as_bool()).unwrap_or(false);
+    let dry_run = p.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
+    let (mut wb_state, mut wb_detail) = ("local-only".to_string(),
+        "recorded locally only".to_string());
+    if writeback {
+        let cfg = adapter_cfg(e, &adapter_id)?;
+        itsm_writeback_gate(&cfg)?;
+        let instance = itsm_instance(&cfg)?;
+        let path = format!("/v1/instances/{instance}/{}/{}/comments",
+            ticket["entityType"].as_str().unwrap_or_default(),
+            ticket["externalId"].as_str().unwrap_or_default());
+        let (st, detail) = itsm_post(e, &cfg, &path,
+            &json!({"body": body, "visibility": visibility, "dry_run": dry_run}));
+        wb_state = st; wb_detail = detail;
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "INSERT INTO adapter_itsm_activities(id,adapter_id,ticket_id,kind,actor,body,visibility,writeback_state,writeback_detail,created_at) VALUES(?1,?2,?3,'comment',?4,?5,?6,?7,?8,?9)",
+            params![id, adapter_id, ticket["id"].as_str(), ctx.username, body,
+                    visibility, wb_state, wb_detail, now_str()])?;
+        if wb_state != "local-only" {
+            emit(e, &ctx, "adapter.itsm.writeback", &adapter_id,
+                 json!({"state":wb_state,"kind":"comment"}));
+        }
+        Ok(())
+    })?;
+    audit(e, &ctx, "adapter.itsm.comment", &adapter_id);
+    Ok(json!({"id":id,"ticketId":ticket["id"],"writebackState":wb_state,
+              "writebackDetail":wb_detail}))
+}
+fn itsm_approval_decide(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    // External approval decide via itsm-bridge. NOT live-verified:
+    // labelled in response, GUI and docs; dryRun previews first.
+    let ctx = require(e, p, "adapter.itsm.approval.decide", PERM_READ)?;
+    if !ctx.has("spine:approve") && !ctx.has(PERM_ADMIN) {
+        return Err(ApiError::denied(
+            "adapter.itsm.approval.decide requires spine:approve or adapter:admin"));
+    }
+    reject_unknown(p, &["ticketId", "decision", "comments", "dryRun"])?;
+    crate::secret_scan::scan_json(p, "adapter.itsm.approval.decide")?;
+    let decision = req(p, "decision")?;
+    if !matches!(decision.as_str(), "approved" | "rejected") {
+        return Err(ApiError::validation("decision must be approved|rejected"));
+    }
+    let ticket = itsm_ticket_row(e, &req(p, "ticketId")?)?;
+    if ticket["entityType"].as_str() != Some("approval") {
+        return Err(ApiError::validation("ticketId must be an imported approval record"));
+    }
+    let subject_entity = ticket["subjectEntity"].as_str().unwrap_or("change").to_string();
+    let subject_id = ticket["subjectExternalId"].as_str()
+        .ok_or_else(|| ApiError::validation(
+            "approval record has no subject_external_id; cannot decide via bridge"))?
+        .to_string();
+    let adapter_id = ticket["adapterId"].as_str().unwrap_or_default().to_string();
+    let cfg = adapter_cfg(e, &adapter_id)?;
+    itsm_writeback_gate(&cfg)?;
+    let instance = itsm_instance(&cfg)?;
+    let dry_run = p.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
+    let path = format!("/v1/instances/{instance}/{subject_entity}/{subject_id}/approvals/{}/decide",
+        ticket["externalId"].as_str().unwrap_or_default());
+    let (wb_state, wb_detail) = itsm_post(e, &cfg, &path,
+        &json!({"decision": decision, "comments": s(p, "comments"), "dry_run": dry_run}));
+    let id = uuid::Uuid::new_v4().to_string();
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "INSERT INTO adapter_itsm_activities(id,adapter_id,ticket_id,kind,actor,body,visibility,writeback_state,writeback_detail,created_at) VALUES(?1,?2,?3,'approval-decide',?4,?5,'internal',?6,?7,?8)",
+            params![id, adapter_id, ticket["id"].as_str(), ctx.username,
+                    format!("{decision}: {}", s(p, "comments").unwrap_or_default()),
+                    wb_state, wb_detail, now_str()])?;
+        emit(e, &ctx, "adapter.itsm.writeback", &adapter_id,
+             json!({"state":wb_state,"kind":"approval-decide",
+                    "verificationState":"not-live-verified"}));
+        Ok(())
+    })?;
+    audit(e, &ctx, "adapter.itsm.approval.decide", &adapter_id);
+    Ok(json!({"id":id,"ticketId":ticket["id"],"decision":decision,
+              "writebackState":wb_state,"writebackDetail":wb_detail,
+              "verificationState":"approval-decide-not-live-verified"}))
+}
+
 fn conflict_resolve(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let ctx = require(e, p, "adapter.conflict.resolve", PERM_WRITE)?;
     reject_unknown(p, &["id", "resolution"])?;
@@ -1549,6 +1967,81 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
             Ok(json!({"items": items}))
         }
 
+        "adapter.itsm.ticket.list" => {
+            require(e, p, method, PERM_READ)?;
+            reject_unknown(p, &["adapterId", "entityType", "limit"])?;
+            let adapter = adapter_row(e, &req(p, "adapterId")?)?;
+            let mut sql = "SELECT id FROM adapter_itsm_tickets WHERE adapter_id=?1".to_string();
+            let mut args: Vec<rusqlite::types::Value> =
+                vec![adapter["id"].as_str().unwrap_or_default().to_string().into()];
+            if let Some(et) = s(p, "entityType") {
+                if !matches!(et.as_str(), "incident" | "change" | "approval") {
+                    return Err(ApiError::validation("entityType must be incident|change|approval"));
+                }
+                args.push(et.into());
+                sql += &format!(" AND entity_type=?{}", args.len());
+            }
+            sql += &format!(" ORDER BY entity_type,number,external_id LIMIT {}", limit(p)?);
+            let mut st = e.conn.prepare(&sql)?;
+            let ids: Vec<String> = st.query_map(
+                rusqlite::params_from_iter(args.iter()), |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(st);
+            let items = ids.iter().map(|id| itsm_ticket_row(e, id))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(json!({"items": items}))
+        }
+        "adapter.itsm.ticket.get" => {
+            require(e, p, method, PERM_READ)?;
+            reject_unknown(p, &["id"])?;
+            itsm_ticket_row(e, &req(p, "id")?)
+        }
+        "adapter.itsm.approval.list" => {
+            require(e, p, method, PERM_READ)?;
+            reject_unknown(p, &["adapterId", "ticketId", "limit"])?;
+            let mut sql = "SELECT id,adapter_id,ticket_id,stage,state,requested_by,requested_at,reason,decided_by,decided_at,decision_reason,writeback_state,writeback_detail FROM adapter_itsm_approvals WHERE 1=1".to_string();
+            let mut args: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(a) = s(p, "adapterId") {
+                let row = adapter_row(e, &a)?;
+                args.push(row["id"].as_str().unwrap_or_default().to_string().into());
+                sql += &format!(" AND adapter_id=?{}", args.len());
+            }
+            if let Some(t) = s(p, "ticketId") {
+                args.push(t.into());
+                sql += &format!(" AND ticket_id=?{}", args.len());
+            }
+            sql += &format!(" ORDER BY requested_at DESC,id DESC LIMIT {}", limit(p)?);
+            let mut st = e.conn.prepare(&sql)?;
+            let rows = st.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                Ok(json!({"id":r.get::<_,String>(0)?,"adapterId":r.get::<_,String>(1)?,
+                    "ticketId":r.get::<_,String>(2)?,"stage":r.get::<_,String>(3)?,
+                    "state":r.get::<_,String>(4)?,"requestedBy":r.get::<_,String>(5)?,
+                    "requestedAt":r.get::<_,String>(6)?,"reason":r.get::<_,String>(7)?,
+                    "decidedBy":r.get::<_,Option<String>>(8)?,"decidedAt":r.get::<_,Option<String>>(9)?,
+                    "decisionReason":r.get::<_,String>(10)?,"writebackState":r.get::<_,String>(11)?,
+                    "writebackDetail":r.get::<_,String>(12)?}))
+            })?;
+            Ok(json!({"items": rows.collect::<Result<Vec<_>, _>>()?}))
+        }
+        "adapter.itsm.activity.list" => {
+            require(e, p, method, PERM_READ)?;
+            reject_unknown(p, &["ticketId", "limit"])?;
+            let mut st = e.conn.prepare(&format!(
+                "SELECT id,ticket_id,kind,actor,body,visibility,writeback_state,writeback_detail,created_at FROM adapter_itsm_activities WHERE ticket_id=?1 ORDER BY created_at DESC,id DESC LIMIT {}",
+                limit(p)?))?;
+            let rows = st.query_map(params![req(p, "ticketId")?], |r| {
+                Ok(json!({"id":r.get::<_,String>(0)?,"ticketId":r.get::<_,String>(1)?,
+                    "kind":r.get::<_,String>(2)?,"actor":r.get::<_,String>(3)?,
+                    "body":r.get::<_,String>(4)?,"visibility":r.get::<_,String>(5)?,
+                    "writebackState":r.get::<_,String>(6)?,"writebackDetail":r.get::<_,String>(7)?,
+                    "createdAt":r.get::<_,String>(8)?}))
+            })?;
+            Ok(json!({"items": rows.collect::<Result<Vec<_>, _>>()?}))
+        }
+        "adapter.itsm.stage.request" => itsm_stage_request(e, p),
+        "adapter.itsm.stage.decide" => itsm_stage_decide(e, p),
+        "adapter.itsm.comment" => itsm_comment(e, p),
+        "adapter.itsm.approval.decide" => itsm_approval_decide(e, p),
         "adapter.syncRun.list" => {
             require(e, p, method, PERM_READ)?;
             reject_unknown(p, &["adapterId", "limit"])?;
@@ -1605,5 +2098,14 @@ mod tests {
         assert_eq!(netsot_external_id("site", &json!({"slug":"pune"})).unwrap(), "site:pune");
         assert_eq!(netsot_external_id("device", &json!({"external_id":"d1"})).unwrap(), "d1");
         assert!(netsot_external_id("prefix", &json!({})).is_none());
+        // #100 itsm stage map
+        assert_eq!(itsm_stage_target("change", "assess"), Some("assess"));
+        assert_eq!(itsm_stage_target("change", "authorize"), Some("authorize"));
+        assert_eq!(itsm_stage_target("change", "scheduled"), Some("scheduled"));
+        assert_eq!(itsm_stage_target("incident", "ack"), Some("assigned"));
+        assert_eq!(itsm_stage_target("incident", "in-progress"), Some("in_progress"));
+        assert_eq!(itsm_stage_target("incident", "resolve"), Some("resolved"));
+        assert!(itsm_stage_target("incident", "assess").is_none());
+        assert!(itsm_stage_target("approval", "approved").is_none());
     }
 }

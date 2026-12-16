@@ -1,7 +1,8 @@
 # Adapters (#83 T3)
 
 Typed adapter connections — not a generic iPaaS. Nav **Adapters**
-with a tab per type: NetBox, Nautobot, GitHub, GitLab, Jira,
+with a tab per type: NetBox, Nautobot, netsot (#99), itsm-bridge
+(#100, see 25-itsm-bridge-contract.md), GitHub, GitLab, Jira,
 ServiceNow, AWX, Custom API. Each tab: connection fields
 (baseUrl, vaultRef, authScheme, healthPath, allowPrivateNetwork,
 allowInsecureHttp, enabled), authenticated health check, last
@@ -16,7 +17,7 @@ insecure-http flags). Token scope: `adapter:read` only —
 write/admin are never token-grantable, so a token can never
 trigger outbound requests. REST: `GET /api/v1/adapters`,
 `GET /api/v1/adapters/{id}` (adapter:read). Schema v44,
-79 permissions, 12 `adapter.*` RPC methods.
+79 permissions, 12 `adapter.*` RPC methods (+8 `adapter.itsm.*`, #100).
 
 ## Credentials (vault refs only)
 

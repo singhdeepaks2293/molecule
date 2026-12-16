@@ -1156,6 +1156,14 @@ export type MoleculeMethod =
   | "adapter.customFieldRegistry.list"
   | "adapter.conflict.resolve"
   | "adapter.syncRun.list"
+  | "adapter.itsm.ticket.list"
+  | "adapter.itsm.ticket.get"
+  | "adapter.itsm.approval.list"
+  | "adapter.itsm.activity.list"
+  | "adapter.itsm.stage.request"
+  | "adapter.itsm.stage.decide"
+  | "adapter.itsm.comment"
+  | "adapter.itsm.approval.decide"
   | "config.varSet.list"
   | "config.varSet.create"
   | "config.varSet.update"
@@ -1945,6 +1953,14 @@ export interface MoleculeApi {
   adapterCustomFieldRegistryList(req: any): Promise<ApiResult<any>>;
   adapterConflictResolve(req: any): Promise<ApiResult<any>>;
   adapterSyncRunList(req: any): Promise<ApiResult<any>>;
+  adapterItsmTicketList(req: any): Promise<ApiResult<any>>;
+  adapterItsmTicketGet(req: any): Promise<ApiResult<any>>;
+  adapterItsmApprovalList(req: any): Promise<ApiResult<any>>;
+  adapterItsmActivityList(req: any): Promise<ApiResult<any>>;
+  adapterItsmStageRequest(req: any): Promise<ApiResult<any>>;
+  adapterItsmStageDecide(req: any): Promise<ApiResult<any>>;
+  adapterItsmComment(req: any): Promise<ApiResult<any>>;
+  adapterItsmApprovalDecide(req: any): Promise<ApiResult<any>>;
   configVarSetList(req: any): Promise<ApiResult<any>>;
   configVarSetCreate(req: any): Promise<ApiResult<any>>;
   configVarSetUpdate(req: any): Promise<ApiResult<any>>;

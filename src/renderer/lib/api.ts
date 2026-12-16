@@ -856,6 +856,14 @@ export interface RendererApi {
   adapterCustomFieldRegistryList(req?: any): Promise<ApiResult<any>>;
   adapterConflictResolve(req?: any): Promise<ApiResult<any>>;
   adapterSyncRunList(req?: any): Promise<ApiResult<any>>;
+  adapterItsmTicketList(req?: any): Promise<ApiResult<any>>;
+  adapterItsmTicketGet(req?: any): Promise<ApiResult<any>>;
+  adapterItsmApprovalList(req?: any): Promise<ApiResult<any>>;
+  adapterItsmActivityList(req?: any): Promise<ApiResult<any>>;
+  adapterItsmStageRequest(req?: any): Promise<ApiResult<any>>;
+  adapterItsmStageDecide(req?: any): Promise<ApiResult<any>>;
+  adapterItsmComment(req?: any): Promise<ApiResult<any>>;
+  adapterItsmApprovalDecide(req?: any): Promise<ApiResult<any>>;
   configVarSetList(req?: any): Promise<ApiResult<any>>;
   configVarSetCreate(req?: any): Promise<ApiResult<any>>;
   configVarSetUpdate(req?: any): Promise<ApiResult<any>>;
@@ -3411,6 +3419,14 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     adapterCustomFieldRegistryList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterCustomFieldRegistryList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterConflictResolve: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterConflictResolve({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterSyncRunList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterSyncRunList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterItsmTicketList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmTicketList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterItsmTicketGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmTicketGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterItsmApprovalList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmApprovalList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterItsmActivityList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmActivityList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterItsmStageRequest: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmStageRequest({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterItsmStageDecide: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmStageDecide({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterItsmComment: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmComment({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterItsmApprovalDecide: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmApprovalDecide({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

@@ -722,6 +722,9 @@ pub const KNOWN_METHODS: &[&str] = &[
     "adapter.update","adapter.delete","adapter.health.check","adapter.sync",
     "adapter.binding.list","adapter.conflict.list","adapter.customFieldRegistry.list","adapter.conflict.resolve",
     "adapter.syncRun.list",
+    "adapter.itsm.ticket.list","adapter.itsm.ticket.get","adapter.itsm.approval.list",
+    "adapter.itsm.activity.list","adapter.itsm.stage.request","adapter.itsm.stage.decide",
+    "adapter.itsm.comment","adapter.itsm.approval.decide",
     // Config #83 T4 (11 methods; docs/schema/14-config.md)
     "config.varSet.list","config.varSet.create","config.varSet.update",
     "config.varSet.delete","config.render.create","config.render.list",

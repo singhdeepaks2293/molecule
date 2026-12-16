@@ -23,6 +23,7 @@ const items = (res: any): Row[] => (res?.ok ? (res.data?.items ?? res.data ?? []
 const TYPES = [
   { id: "netbox", label: "NetBox" }, { id: "nautobot", label: "Nautobot" }, { id: "netsot", label: "netsot" },
   { id: "github", label: "GitHub" }, { id: "gitlab", label: "GitLab" },
+  { id: "itsm", label: "itsm-bridge" },
   { id: "jira", label: "Jira" }, { id: "servicenow", label: "ServiceNow" },
   { id: "awx", label: "AWX" }, { id: "custom", label: "Custom" },
 ];
@@ -45,13 +46,13 @@ const showVal = (v: any) =>
 interface Form {
   name: string; slug: string; baseUrl: string; vaultRef: string;
   authScheme: string; healthPath: string;
-  allowPrivateNetwork: boolean; allowInsecureHttp: boolean; enabled: boolean; transport: string;
+  allowPrivateNetwork: boolean; allowInsecureHttp: boolean; enabled: boolean; transport: string; instanceId: string;
 }
 const blankForm = (info?: Row): Form => ({
   name: "", slug: "", baseUrl: "", vaultRef: "",
   authScheme: info?.authSchemes?.[0] ?? "none",
   healthPath: info?.defaultHealthPath ?? "",
-  allowPrivateNetwork: false, allowInsecureHttp: false, enabled: true, transport: "direct",
+  allowPrivateNetwork: false, allowInsecureHttp: false, enabled: true, transport: "direct", instanceId: "",
 });
 
 export function AdaptersPage() {
@@ -66,6 +67,10 @@ export function AdaptersPage() {
   const [bindings, setBindings] = useState<Row[]>([]);
   const [runs, setRuns] = useState<Row[]>([]);
   const [conflicts, setConflicts] = useState<Row[]>([]);
+  const [tickets, setTickets] = useState<Row[]>([]);
+  const [staged, setStaged] = useState<Row[]>([]);
+  const [commentBody, setCommentBody] = useState("");
+  const [writeback, setWriteback] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -106,11 +111,13 @@ export function AdaptersPage() {
   }, [info, selected]);
 
   const open = useCallback(async (id: string) => {
-    const [ad, bd, rn, cf] = await Promise.all([
+    const [ad, bd, rn, cf, tk, st] = await Promise.all([
       call("adapterGet", { id }),
       call("adapterBindingList", { adapterId: id }),
       call("adapterSyncRunList", { adapterId: id }),
       call("adapterConflictList", { adapterId: id }),
+      call("adapterItsmTicketList", { adapterId: id, limit: 200 }),
+      call("adapterItsmApprovalList", { adapterId: id }),
     ]);
     if (!ad.ok) { toast.error("Could not load adapter"); return; }
     const a = ad.data;
@@ -120,18 +127,19 @@ export function AdaptersPage() {
       vaultRef: a.vaultRef ?? "", authScheme: a.authScheme ?? "none",
       healthPath: a.healthPath ?? "",
       allowPrivateNetwork: !!a.allowPrivateNetwork,
-      allowInsecureHttp: !!a.allowInsecureHttp, enabled: !!a.enabled, transport: a.transport ?? "direct",
+      allowInsecureHttp: !!a.allowInsecureHttp, enabled: !!a.enabled, transport: a.transport ?? "direct", instanceId: a.instanceId ?? "",
     });
-    setBindings(items(bd)); setRuns(items(rn)); setConflicts(items(cf)); clearCred();
+    setBindings(items(bd)); setRuns(items(rn)); setConflicts(items(cf));
+    setTickets(items(tk)); setStaged(items(st)); clearCred();
   }, [toast]);
 
   const switchType = (t: string) => {
     setType(t); setSelected(null);
-    setBindings([]); setRuns([]); setConflicts([]);
+    setBindings([]); setRuns([]); setConflicts([]); setTickets([]); setStaged([]);
     setForm(blankForm(typeInfo.find((x) => x.type === t)));
   };
   const newAdapter = () => {
-    setSelected(null); setBindings([]); setRuns([]); setConflicts([]);
+    setSelected(null); setBindings([]); setRuns([]); setConflicts([]); setTickets([]); setStaged([]);
     setForm(blankForm(info));
   };
 
@@ -164,6 +172,7 @@ export function AdaptersPage() {
       authScheme: form.authScheme, enabled: form.enabled,
       allowPrivateNetwork: form.allowPrivateNetwork,
       allowInsecureHttp: form.allowInsecureHttp, transport: type === "netsot" ? form.transport : "direct",
+      ...(type === "itsm" ? { instanceId: form.instanceId.trim() } : {}),
     };
     // Always send (empty clears on update; backend treats "" as unset).
     fields.vaultRef = form.vaultRef.trim();
@@ -233,11 +242,11 @@ export function AdaptersPage() {
   return (
     <div>
       <PageHeader title="Adapters"
-        description="Typed connections to external systems. Credentials are vault secret references only — never values. NetBox and netsot (any-vendor canonical SoT) sync into local SoT; other types report health until their sync slice. Custom is health-only: no generic request execution." />
+        description="Typed connections to external systems. Credentials are vault secret references only — never values. NetBox/netsot sync into local SoT; itsm-bridge syncs incident/change/approval into external tickets with staged approvals (SoD) and gated writeback. Custom is health-only." />
       <Tabs tabs={TYPES} active={type} onChange={switchType} ariaLabel="Adapter types" />
       {info?.description ? <p><small>{info.description}
         {info.capability ? <> · Capability: {info.capability}</> : null}
-        {" "}· Sync: {(type === "netbox" || type === "netsot") ? "supported" : "later slice"}</small></p> : null}
+        {" "}· Sync: {(type === "netbox" || type === "netsot" || type === "itsm") ? "supported" : "later slice"}</small></p> : null}
       {error ? <ErrorState title="Could not load" description={error} />
         : loading ? <LoadingState /> : (
         <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", gap: 16, alignItems: "start" }}>
@@ -262,7 +271,7 @@ export function AdaptersPage() {
                       <td>{a.enabled ? "yes" : "no"}</td>
                       <td onClick={(e) => e.stopPropagation()}>
                         {canWrite ? <Button loading={busy} onClick={() => void healthCheck(a)}>Health check</Button> : null}{" "}
-                        {(type === "netbox" || type === "netsot")
+                        {(type === "netbox" || type === "netsot" || type === "itsm")
                           ? (canWrite ? <Button loading={busy} onClick={() => void syncNow(a)}>Sync now</Button> : null)
                           : <small>sync later slice</small>}
                       </td>
@@ -275,7 +284,7 @@ export function AdaptersPage() {
               <>
                 <Card>
                   <h2>Bindings ({bindings.length})</h2>
-                  {bindings.length === 0 ? <p>No external bindings yet{(type === "netbox" || type === "netsot") ? " — run Sync now." : "."}</p>
+                  {bindings.length === 0 ? <p>No external bindings yet{(type === "netbox" || type === "netsot" || type === "itsm") ? " — run Sync now." : "."}</p>
                     : <table className="data-table"><thead><tr>
                         <th>External</th><th>SoT record</th><th>Status</th><th>Last seen</th>
                       </tr></thead>
@@ -308,6 +317,88 @@ export function AdaptersPage() {
                           </tr>);
                       })}</tbody></table>}
                 </Card>
+                {type === "itsm" ? (
+                <Card>
+                  <h2>External tickets ({tickets.length})</h2>
+                  <p><small>itsm-bridge mirror — native Molecule tickets are not overwritten.
+                    Stage a change (assess/authorize/scheduled) or incident (ack/in-progress/resolve);
+                    a second user decides (SoD). Writeback to the bridge only when ticked below.
+                    Approval-decide writeback is <b>not live-verified</b>.</small></p>
+                  <label style={{ display: "block", marginBottom: 8 }}>
+                    <input type="checkbox" checked={writeback} disabled={!canWrite}
+                      onChange={(e) => setWriteback(e.target.checked)} />{" "}
+                    Write back to itsm-bridge on decide/comment (gated: enabled adapter + vault credential)
+                  </label>
+                  <TextField id="itsm-comment" label="Comment (applies to ticket button clicked)"
+                    value={commentBody} disabled={!canWrite}
+                    onChange={(e: any) => setCommentBody(e.target.value)} />
+                  {tickets.length === 0 ? <p>No tickets yet — run Sync now.</p>
+                    : <table className="data-table"><thead><tr>
+                        <th>Ticket</th><th>Status</th><th>Priority</th><th>Assignee</th><th>Stage / actions</th>
+                      </tr></thead>
+                      <tbody>{tickets.map((t) => (
+                        <tr key={t.id}>
+                          <td>{show(t.entityType)} <code>{show(t.number ?? t.externalId)}</code><br />
+                            <small>{show(t.title)}{t.state === "missing" ? " · missing externally" : ""}</small></td>
+                          <td><Badge tone={statusTone(t.status ?? "")}>{t.status ?? "unknown"}</Badge>
+                            {t.approvalState ? <><br /><small>approval: {t.approvalState}</small></> : null}</td>
+                          <td>{show(t.priority)}</td>
+                          <td>{show(t.assignee)}</td>
+                          <td>{canWrite ? <>
+                            {(t.entityType === "change"
+                              ? ["assess", "authorize", "scheduled"]
+                              : t.entityType === "incident"
+                                ? ["ack", "in-progress", "resolve"] : []).map((stage) => (
+                              <Button key={stage} loading={busy} onClick={() => void act(
+                                "adapterItsmStageRequest", { ticketId: t.id, stage },
+                                `Staged ${stage} — awaiting second-user decision`, selected?.id)}>
+                                {stage}</Button>))}{" "}
+                            {t.entityType === "approval" ? <>
+                              <Button loading={busy} onClick={() => void act(
+                                "adapterItsmApprovalDecide",
+                                { ticketId: t.id, decision: "approved", dryRun: !writeback },
+                                writeback ? "Approval decide sent (not live-verified)" : "Approval decide dry-run (not live-verified)",
+                                selected?.id)}>Approve (ext)</Button>{" "}
+                              <Button loading={busy} onClick={() => void act(
+                                "adapterItsmApprovalDecide",
+                                { ticketId: t.id, decision: "rejected", dryRun: !writeback },
+                                writeback ? "Approval reject sent (not live-verified)" : "Approval reject dry-run (not live-verified)",
+                                selected?.id)}>Reject (ext)</Button>{" "}
+                            </> : null}
+                            <Button loading={busy} onClick={() => {
+                              if (!commentBody.trim()) { toast.error("Enter a comment first"); return; }
+                              void act("adapterItsmComment",
+                                { ticketId: t.id, body: commentBody.trim(), writeback },
+                                writeback ? "Comment sent to itsm-bridge" : "Comment recorded locally",
+                                selected?.id).then(() => setCommentBody(""));
+                            }}>Comment</Button>
+                          </> : null}</td>
+                        </tr>))}</tbody></table>}
+                  <h3>Staged approvals ({staged.length})</h3>
+                  {staged.length === 0 ? <p>None staged.</p>
+                    : <table className="data-table"><thead><tr>
+                        <th>Stage</th><th>State</th><th>Requested by</th><th>Decided by</th><th>Writeback</th><th />
+                      </tr></thead>
+                      <tbody>{staged.map((a) => (
+                        <tr key={a.id}>
+                          <td>{show(a.stage)}</td>
+                          <td><Badge tone={statusTone(a.state)}>{a.state}</Badge></td>
+                          <td>{show(a.requestedBy)}</td>
+                          <td>{show(a.decidedBy)}</td>
+                          <td>{show(a.writebackState)}<br /><small>{show(a.writebackDetail)}</small></td>
+                          <td>{canWrite && a.state === "pending" ? <>
+                            <Button loading={busy} onClick={() => void act(
+                              "adapterItsmStageDecide",
+                              { approvalId: a.id, decision: "approved", writeback },
+                              writeback ? "Approved + transition sent" : "Approved (local only)",
+                              selected?.id)}>Approve</Button>{" "}
+                            <Button loading={busy} onClick={() => void act(
+                              "adapterItsmStageDecide",
+                              { approvalId: a.id, decision: "rejected", writeback: false },
+                              "Rejected", selected?.id)}>Reject</Button>
+                          </> : null}</td>
+                        </tr>))}</tbody></table>}
+                </Card>) : null}
                 <Card>
                   <h2>Sync runs ({runs.length})</h2>
                   {runs.length === 0 ? <p>No sync runs yet.</p>
@@ -341,6 +432,10 @@ export function AdaptersPage() {
                   {selected.capability ? <> · {selected.capability}</> : null}</small></p>}
             <TextField id="adapter-base-url" label="Base URL" required value={form.baseUrl}
               disabled={!canWrite} onChange={set("baseUrl")} placeholder="https://…" />
+            {type === "itsm" ? <TextField id="adapter-instance-id" label="itsm-bridge instanceId" required
+              value={form.instanceId} disabled={!canWrite} onChange={set("instanceId")}
+              placeholder="pdi-servicenow"
+              hint="Base URL is the bridge, e.g. http://192.168.1.18:18090. Bridge checks X-API-Key (api-key scheme)." /> : null}
             <TextField id="adapter-vault-ref" label="Vault secret reference" value={form.vaultRef}
               disabled={!canWrite} onChange={set("vaultRef")}
               hint="Secret id reference only — never paste the secret value here." />
@@ -377,7 +472,7 @@ export function AdaptersPage() {
                 <Button variant="primary" loading={busy} onClick={() => void save()}>
                   {selected ? "Save changes" : "Create adapter"}</Button>
                 {selected ? <Button loading={busy} onClick={() => void healthCheck(selected)}>Health check</Button> : null}
-                {selected && (type === "netbox" || type === "netsot")
+                {selected && (type === "netbox" || type === "netsot" || type === "itsm")
                   ? <Button loading={busy} onClick={() => void syncNow(selected)}>Sync now</Button> : null}
                 {selected && canAdmin
                   ? <Button variant="danger" loading={busy}

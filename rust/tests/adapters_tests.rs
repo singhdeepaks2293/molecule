@@ -84,29 +84,51 @@ impl Drop for E {
 
 
 // Local NetBox-shaped fixture server (real HTTP on loopback).
-struct Fixture { port: u16, version: std::sync::Arc<std::sync::Mutex<i64>> }
+struct Fixture { port: u16, version: std::sync::Arc<std::sync::Mutex<i64>>,
+    posts: std::sync::Arc<std::sync::Mutex<Vec<String>>> }
 impl Fixture {
     fn new() -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let version = std::sync::Arc::new(std::sync::Mutex::new(1i64));
         let v = version.clone();
+        let posts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let posts2 = posts.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut s) = stream else { continue };
                 let mut reader = BufReader::new(s.try_clone().unwrap());
                 let mut req = String::new();
                 let mut auth_ok = false;
+                let mut api_key_ok = false;
+                let mut content_len = 0usize;
                 loop {
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or(0) == 0 { break; }
                     if line.to_lowercase().starts_with("authorization: token fixture-key") {
                         auth_ok = true;
                     }
+                    if line.to_lowercase().starts_with("x-api-key: fixture-key") {
+                        api_key_ok = true;
+                    }
+                    if line.to_lowercase().starts_with("content-length:") {
+                        content_len = line.split(':').nth(1)
+                            .and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+                    }
                     req.push_str(&line);
                     if line == "\r\n" { break; }
                 }
+                let method = req.split_whitespace().next().unwrap_or("GET").to_string();
                 let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let mut body_bytes = vec![0u8; content_len];
+                if content_len > 0 {
+                    use std::io::Read as _;
+                    let _ = reader.read_exact(&mut body_bytes);
+                }
+                let req_body = String::from_utf8_lossy(&body_bytes).to_string();
+                if method == "POST" {
+                    posts2.lock().unwrap().push(format!("{path} {req_body}"));
+                }
                 let ver = *v.lock().unwrap();
                 let (code, body) = if path == "/health" {
                     (200, json!({"status":"ok","adapter":{"registry_id":"nautobot","instance_id":"fx"},"model_version":"0.1.0"}))
@@ -134,6 +156,30 @@ impl Fixture {
                             "assigned_interface":{"entity_type":"interface","external_id":"i1","natural_key":"Gi2"}}])
                     } else { json!([]) };
                     (200, json!({"items":items,"completeness":comp,"total_count":1}))
+                } else if path == "/healthz" {
+                    (200, json!({"status":"ok","version":"0.1.0"}))
+                } else if path.starts_with("/v1/instances/pdi-servicenow/") {
+                    if !api_key_ok {
+                        (401, json!({"detail":"missing or invalid X-API-Key"}))
+                    } else if method == "POST" {
+                        (200, json!({"record":null,"records":[],"dry_run":false}))
+                    } else if path.contains("/incident") {
+                        (200, json!({"records":[
+                            {"external_id":"inc1","number":"INC0010003","title":"Link down",
+                             "status":"new","priority":2,"impact":2,"urgency":2,
+                             "assignee":{"display":"netops"},"custom_fields":{"site":"pune"}}],
+                            "meta":{"instance":"pdi-servicenow"}}))
+                    } else if path.contains("/change") {
+                        (200, json!({"records":[
+                            {"external_id":"chg1","number":"CHG0030004","title":"VLAN add",
+                             "status":"new","change_type":"normal","risk":"low",
+                             "approval_state":"requested"}]}))
+                    } else if path.contains("/approval") {
+                        (200, json!({"records":[
+                            {"external_id":"ap1","number":"APR1","title":"Approve CHG0030004",
+                             "status":"requested","stage":"authorize",
+                             "subject_external_id":"chg1","subject_entity":"change"}]}))
+                    } else { (404, json!({"detail":"unknown entity"})) }
                 } else if !auth_ok {
                     (403, json!({"detail": "bad token"}))
                 } else if path.starts_with("/api/status/") {
@@ -188,7 +234,7 @@ impl Fixture {
                                text.len(), text);
             }
         });
-        Fixture { port, version }
+        Fixture { port, version, posts }
     }
     fn base(&self) -> String { format!("http://127.0.0.1:{}", self.port) }
 }
@@ -207,7 +253,7 @@ fn adapters_t3_e2e() {
     let secret_id = secret["id"].as_str().unwrap().to_string();
 
     let types = e.ok("adapter.type.list", json!({"sessionId":ro}));
-    assert_eq!(types["items"].as_array().unwrap().len(), 9);
+    assert_eq!(types["items"].as_array().unwrap().len(), 10);
     // SSRF + plaintext + admin-flag gates
     e.err("adapter.create", json!({"sessionId":admin,"slug":"nb","name":"NetBox","type":"netbox",
         "baseUrl":fx.base(),"vaultRef":secret_id}));
@@ -350,6 +396,78 @@ fn adapters_t3_e2e() {
     let rrun = e.ok("adapter.sync", json!({"sessionId":op,"id":nsr["id"]}));
     assert_eq!(rrun["status"], "failed", "relay down must fail closed: {rrun}");
     assert_eq!(rrun["counts"]["transport"], "relay", "{rrun}");
+
+    // #100 itsm-bridge: sync mirror, staged approvals SoD, gated writeback
+    let approver = e.user(&admin, "appr1", "Approver");
+    e.err("adapter.create", json!({"sessionId":admin,"slug":"itsm1","name":"itsm-bridge PDI",
+        "type":"itsm","baseUrl":fx.base(),"authScheme":"api-key","vaultRef":secret_id,
+        "allowPrivateNetwork":true})); // instanceId required
+    let itsm = e.ok("adapter.create", json!({"sessionId":admin,"slug":"itsm1",
+        "name":"itsm-bridge PDI","type":"itsm","baseUrl":fx.base(),
+        "authScheme":"api-key","vaultRef":secret_id,"instanceId":"pdi-servicenow",
+        "allowPrivateNetwork":true}));
+    assert_eq!(itsm["instanceId"], "pdi-servicenow");
+    assert_eq!(itsm["healthPath"], Value::Null);
+    let itsm_id = itsm["id"].as_str().unwrap().to_string();
+    let ih = e.ok("adapter.health.check", json!({"sessionId":op,"id":itsm_id}));
+    assert_eq!(ih["healthStatus"], "healthy", "{ih}");
+    let irun = e.ok("adapter.sync", json!({"sessionId":op,"id":itsm_id}));
+    assert_eq!(irun["status"], "completed", "{irun}");
+    assert_eq!(irun["counts"]["seen"], 3, "{irun}");
+    assert_eq!(irun["counts"]["created"], 3, "{irun}");
+    let tickets = e.ok("adapter.itsm.ticket.list",
+        json!({"sessionId":ro,"adapterId":itsm_id,"limit":50}));
+    let titems = tickets["items"].as_array().unwrap();
+    assert_eq!(titems.len(), 3, "{tickets}");
+    let chg = titems.iter().find(|t| t["entityType"] == "change").unwrap().clone();
+    assert_eq!(chg["number"], "CHG0030004");
+    assert_eq!(chg["status"], "new");
+    let inc = titems.iter().find(|t| t["entityType"] == "incident").unwrap().clone();
+    assert_eq!(inc["customFields"]["site"], "pune");
+    let apr = titems.iter().find(|t| t["entityType"] == "approval").unwrap().clone();
+    // idempotent re-sync
+    let irun2 = e.ok("adapter.sync", json!({"sessionId":op,"id":itsm_id}));
+    assert_eq!(irun2["counts"]["created"], 0, "{irun2}");
+    // staged change assess: request by op, self-decide refused, approver decides+writeback
+    e.err("adapter.itsm.stage.request",
+        json!({"sessionId":op,"ticketId":inc["id"],"stage":"assess"}));
+    let staged = e.ok("adapter.itsm.stage.request",
+        json!({"sessionId":op,"ticketId":chg["id"],"stage":"assess","reason":"ready"}));
+    e.err("adapter.itsm.stage.request",
+        json!({"sessionId":op,"ticketId":chg["id"],"stage":"authorize"})); // one pending
+    e.err("adapter.itsm.stage.decide",
+        json!({"sessionId":op,"approvalId":staged["id"],"decision":"approved"}));
+    let decided = e.ok("adapter.itsm.stage.decide",
+        json!({"sessionId":approver,"approvalId":staged["id"],"decision":"approved",
+               "writeback":true}));
+    assert_eq!(decided["writebackState"], "sent", "{decided}");
+    assert!(fx.posts.lock().unwrap().iter().any(|x|
+        x.contains("/v1/instances/pdi-servicenow/change/chg1/transition")
+        && x.contains("\"target_status\":\"assess\"")),
+        "posts: {:?}", fx.posts.lock().unwrap());
+    let chg2 = e.ok("adapter.itsm.ticket.get", json!({"sessionId":ro,"id":chg["id"]}));
+    assert_eq!(chg2["status"], "assess");
+    // incident ack local-only (no writeback): status unchanged
+    let staged2 = e.ok("adapter.itsm.stage.request",
+        json!({"sessionId":op,"ticketId":inc["id"],"stage":"ack"}));
+    let decided2 = e.ok("adapter.itsm.stage.decide",
+        json!({"sessionId":admin,"approvalId":staged2["id"],"decision":"approved"}));
+    assert_eq!(decided2["writebackState"], "local-only");
+    let inc2 = e.ok("adapter.itsm.ticket.get", json!({"sessionId":ro,"id":inc["id"]}));
+    assert_eq!(inc2["status"], "new");
+    // comment writeback + approval decide dry-run (not live-verified label)
+    let comment = e.ok("adapter.itsm.comment",
+        json!({"sessionId":op,"ticketId":inc["id"],"body":"looking","writeback":true}));
+    assert_eq!(comment["writebackState"], "sent", "{comment}");
+    let apr_decide = e.ok("adapter.itsm.approval.decide",
+        json!({"sessionId":approver,"ticketId":apr["id"],"decision":"approved","dryRun":true}));
+    assert_eq!(apr_decide["writebackState"], "dry-run", "{apr_decide}");
+    assert_eq!(apr_decide["verificationState"], "approval-decide-not-live-verified");
+    assert!(fx.posts.lock().unwrap().iter().any(|x|
+        x.contains("/change/chg1/approvals/ap1/decide")), "posts: {:?}", fx.posts.lock().unwrap());
+    let staged_list = e.ok("adapter.itsm.approval.list",
+        json!({"sessionId":ro,"adapterId":itsm_id}));
+    assert_eq!(staged_list["items"].as_array().unwrap().len(), 2);
 
     // REST read-only scope
     e.ok("api.posture.set", json!({"sessionId":admin,"surface":"api","enabled":true}));
