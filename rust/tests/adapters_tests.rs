@@ -170,10 +170,36 @@ impl Fixture {
                              "assignee":{"display":"netops"},"custom_fields":{"site":"pune"}}],
                             "meta":{"instance":"pdi-servicenow"}}))
                     } else if path.contains("/change") {
-                        (200, json!({"records":[
-                            {"external_id":"chg1","number":"CHG0030004","title":"VLAN add",
-                             "status":"new","change_type":"normal","risk":"low",
-                             "approval_state":"requested"}]}))
+                        if ver == 4 {
+                            // #101: implement-window changes + 203
+                            // fillers so sync must paginate (205 > 200).
+                            let offset: usize = path.split("offset=").nth(1)
+                                .and_then(|x| x.split('&').next())
+                                .and_then(|x| x.parse().ok()).unwrap_or(0);
+                            let mut recs = vec![
+                                json!({"external_id":"chg1","number":"CHG0030004","title":"VLAN add",
+                                    "status":"implement","stage":"implement","change_type":"normal",
+                                    "planned_start":"2020-01-01T00:00:00Z",
+                                    "planned_end":"2999-01-01T00:00:00Z"}),
+                                json!({"external_id":"chg2","number":"CHG0030005","title":"VLAN add 2",
+                                    "status":"implement","stage":"implement","change_type":"normal",
+                                    "planned_start":"2020-01-01T00:00:00Z",
+                                    "planned_end":"2999-01-01T00:00:00Z"}),
+                            ];
+                            for i in 0..203 {
+                                recs.push(json!({"external_id":format!("fill{i}"),
+                                    "number":format!("CHG1{i:05}"),"title":"filler",
+                                    "status":"new","change_type":"normal"}));
+                            }
+                            let page: Vec<Value> = recs.into_iter()
+                                .skip(offset).take(200).collect();
+                            (200, json!({"records": page}))
+                        } else {
+                            (200, json!({"records":[
+                                {"external_id":"chg1","number":"CHG0030004","title":"VLAN add",
+                                 "status":"new","change_type":"normal","risk":"low",
+                                 "approval_state":"requested"}]}))
+                        }
                     } else if path.contains("/approval") {
                         (200, json!({"records":[
                             {"external_id":"ap1","number":"APR1","title":"Approve CHG0030004",
@@ -468,6 +494,122 @@ fn adapters_t3_e2e() {
     let staged_list = e.ok("adapter.itsm.approval.list",
         json!({"sessionId":ro,"adapterId":itsm_id}));
     assert_eq!(staged_list["items"].as_array().unwrap().len(), 2);
+
+
+    // #101 auto-trigger: wiring + implement window -> trigger once,
+    // SoD, approver/admin starts workflow, close-loop off = no close,
+    // close-loop on = close on tick, pagination (205 changes).
+    e.ok("workflow.definition.create", json!({"sessionId":admin,
+        "id":"wf-itsm-trigger","name":"ITSM trigger",
+        "trigger":{"eventType":"itsm.incident.created","condition":null},
+        "steps":[{"key":"notify","type":"notification.send",
+                  "params":{"to":["op1"],"title":"Triggered","body":"implement window"}}]}));
+    e.err("adapter.itsm.wiring.create", json!({"sessionId":op,"adapterId":itsm_id,
+        "ticketId":chg["id"],"workflowDefinitionId":"wf-nope"}));
+    let wiring = e.ok("adapter.itsm.wiring.create", json!({"sessionId":op,
+        "adapterId":itsm_id,"ticketId":chg["id"],
+        "workflowDefinitionId":"wf-itsm-trigger","commentWriteback":true}));
+    assert_eq!(wiring["closeLoop"], false, "close-loop default OFF: {wiring}");
+    assert_eq!(wiring["commentWriteback"], true);
+    assert_eq!(wiring["createdBy"], "op1");
+    // Not implement yet (status assess): tick creates nothing.
+    let tick0 = e.ok("adapter.itsm.trigger.tick",
+        json!({"sessionId":op,"adapterId":itsm_id}));
+    assert_eq!(tick0["created"], 0, "{tick0}");
+    // Sync poll: paginated mirror (207 seen) + trigger created once.
+    *fx.version.lock().unwrap() = 4;
+    let irun4 = e.ok("adapter.sync", json!({"sessionId":op,"id":itsm_id}));
+    assert_eq!(irun4["status"], "completed", "{irun4}");
+    assert_eq!(irun4["counts"]["seen"], 207, "pagination: {irun4}");
+    assert_eq!(irun4["counts"]["created"], 204, "{irun4}");
+    assert_eq!(irun4["counts"]["triggersCreated"], 1, "{irun4}");
+    let tick1 = e.ok("adapter.itsm.trigger.tick",
+        json!({"sessionId":op,"adapterId":itsm_id}));
+    assert_eq!(tick1["created"], 0, "idempotent once: {tick1}");
+    let triggers = e.ok("adapter.itsm.trigger.list",
+        json!({"sessionId":ro,"adapterId":itsm_id}));
+    let titems2 = triggers["items"].as_array().unwrap();
+    assert_eq!(titems2.len(), 1, "{triggers}");
+    let trig = titems2[0].clone();
+    assert_eq!(trig["state"], "pending-approval");
+    assert_eq!(trig["ticketNumber"], "CHG0030004");
+    assert!(trig["idempotencyKey"].as_str().unwrap()
+        .ends_with(":2020-01-01t00:00:00z"), "{trig}");
+    // Creator (op, no approve perm) and approver (spine:approve but
+    // no workflow:manage) are both refused; trigger stays pending.
+    e.err("adapter.itsm.trigger.decide",
+        json!({"sessionId":op,"triggerId":trig["id"],"decision":"approved"}));
+    e.err("adapter.itsm.trigger.decide",
+        json!({"sessionId":approver,"triggerId":trig["id"],"decision":"approved"}));
+    let still = e.ok("adapter.itsm.trigger.list",
+        json!({"sessionId":ro,"adapterId":itsm_id,"state":"pending-approval"}));
+    assert_eq!(still["items"].as_array().unwrap().len(), 1, "{still}");
+    // Admin approves: workflow starts + completes, comment written.
+    let decided_trig = e.ok("adapter.itsm.trigger.decide",
+        json!({"sessionId":admin,"triggerId":trig["id"],"decision":"approved"}));
+    assert_eq!(decided_trig["state"], "completed", "{decided_trig}");
+    assert!(decided_trig["workflowInstanceId"].as_str().is_some(), "{decided_trig}");
+    assert!(decided_trig["detail"].as_str().unwrap().contains("close-loop: off"),
+        "{decided_trig}");
+    assert!(fx.posts.lock().unwrap().iter().any(|x|
+        x.contains("/v1/instances/pdi-servicenow/change/chg1/comments")),
+        "comment writeback posts: {:?}", fx.posts.lock().unwrap());
+    // Close-loop OFF: tick never closes the external ticket.
+    let tick2 = e.ok("adapter.itsm.trigger.tick",
+        json!({"sessionId":op,"adapterId":itsm_id}));
+    assert_eq!(tick2["closed"], 0, "{tick2}");
+    let chg3 = e.ok("adapter.itsm.ticket.get", json!({"sessionId":ro,"id":chg["id"]}));
+    assert_eq!(chg3["status"], "implement", "close-loop off must not close: {chg3}");
+    assert!(!fx.posts.lock().unwrap().iter().any(|x|
+        x.contains("/change/chg1/transition") && x.contains("\"target_status\":\"closed\"")),
+        "no close transition: {:?}", fx.posts.lock().unwrap());
+    // Close-loop ON + SoD: admin creates wiring for chg2, cannot
+    // decide it; a second admin approves; tick closes + comments.
+    let all_tickets = e.ok("adapter.itsm.ticket.list",
+        json!({"sessionId":ro,"adapterId":itsm_id,"entityType":"change","limit":500}));
+    assert_eq!(all_tickets["items"].as_array().unwrap().len(), 205);
+    let chg2 = all_tickets["items"].as_array().unwrap().iter()
+        .find(|t| t["number"] == "CHG0030005").unwrap().clone();
+    let wiring2 = e.ok("adapter.itsm.wiring.create", json!({"sessionId":admin,
+        "adapterId":itsm_id,"ticketId":chg2["id"],
+        "workflowDefinitionId":"wf-itsm-trigger","closeLoop":true}));
+    assert_eq!(wiring2["closeLoop"], true);
+    let tick3 = e.ok("adapter.itsm.trigger.tick",
+        json!({"sessionId":op,"adapterId":itsm_id}));
+    assert_eq!(tick3["created"], 1, "{tick3}");
+    let triggers2 = e.ok("adapter.itsm.trigger.list",
+        json!({"sessionId":ro,"wiringId":wiring2["id"]}));
+    let trig2 = triggers2["items"][0].clone();
+    e.err("adapter.itsm.trigger.decide",
+        json!({"sessionId":admin,"triggerId":trig2["id"],"decision":"approved"})); // SoD
+    let admin2 = e.user(&admin, "admin2", "Admin");
+    let decided2 = e.ok("adapter.itsm.trigger.decide",
+        json!({"sessionId":admin2,"triggerId":trig2["id"],"decision":"approved"}));
+    assert_eq!(decided2["state"], "completed", "{decided2}");
+    let tick4 = e.ok("adapter.itsm.trigger.tick",
+        json!({"sessionId":op,"adapterId":itsm_id}));
+    assert_eq!(tick4["closed"], 1, "close-loop on tick: {tick4}");
+    let chg2_after = e.ok("adapter.itsm.ticket.get",
+        json!({"sessionId":ro,"id":chg2["id"]}));
+    assert_eq!(chg2_after["status"], "closed", "{chg2_after}");
+    assert_eq!(fx.posts.lock().unwrap().iter().filter(|x|
+        x.contains("/change/chg2/transition")
+        && x.contains("\"target_status\":\"closed\"")).count(), 1,
+        "posts: {:?}", fx.posts.lock().unwrap());
+    assert!(fx.posts.lock().unwrap().iter().any(|x|
+        x.contains("/change/chg2/comments")), "close-loop comment");
+    // No re-close on later ticks; wiring delete removes its triggers.
+    let tick5 = e.ok("adapter.itsm.trigger.tick",
+        json!({"sessionId":op,"adapterId":itsm_id}));
+    assert_eq!(tick5["closed"], 0, "{tick5}");
+    e.ok("adapter.itsm.wiring.delete",
+        json!({"sessionId":op,"id":wiring2["id"]}));
+    let gone = e.ok("adapter.itsm.trigger.list",
+        json!({"sessionId":ro,"wiringId":wiring2["id"]}));
+    assert_eq!(gone["items"].as_array().unwrap().len(), 0);
+    let wirings = e.ok("adapter.itsm.wiring.list",
+        json!({"sessionId":ro,"adapterId":itsm_id}));
+    assert_eq!(wirings["items"].as_array().unwrap().len(), 1, "{wirings}");
 
     // REST read-only scope
     e.ok("api.posture.set", json!({"sessionId":admin,"surface":"api","enabled":true}));

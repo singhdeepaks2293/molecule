@@ -1164,6 +1164,12 @@ export type MoleculeMethod =
   | "adapter.itsm.stage.decide"
   | "adapter.itsm.comment"
   | "adapter.itsm.approval.decide"
+  | "adapter.itsm.wiring.create"
+  | "adapter.itsm.wiring.list"
+  | "adapter.itsm.wiring.delete"
+  | "adapter.itsm.trigger.list"
+  | "adapter.itsm.trigger.decide"
+  | "adapter.itsm.trigger.tick"
   | "config.varSet.list"
   | "config.varSet.create"
   | "config.varSet.update"
@@ -1961,6 +1967,12 @@ export interface MoleculeApi {
   adapterItsmStageDecide(req: any): Promise<ApiResult<any>>;
   adapterItsmComment(req: any): Promise<ApiResult<any>>;
   adapterItsmApprovalDecide(req: any): Promise<ApiResult<any>>;
+  adapterItsmWiringCreate(req: any): Promise<ApiResult<any>>;
+  adapterItsmWiringList(req: any): Promise<ApiResult<any>>;
+  adapterItsmWiringDelete(req: any): Promise<ApiResult<any>>;
+  adapterItsmTriggerList(req: any): Promise<ApiResult<any>>;
+  adapterItsmTriggerDecide(req: any): Promise<ApiResult<any>>;
+  adapterItsmTriggerTick(req: any): Promise<ApiResult<any>>;
   configVarSetList(req: any): Promise<ApiResult<any>>;
   configVarSetCreate(req: any): Promise<ApiResult<any>>;
   configVarSetUpdate(req: any): Promise<ApiResult<any>>;

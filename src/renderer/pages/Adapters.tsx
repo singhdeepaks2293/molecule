@@ -36,7 +36,8 @@ function healthTone(status: string): any {
 function statusTone(status: string): any {
   if (["succeeded", "completed", "ok", "resolved"].includes(status)) return "ok";
   if (["failed", "error"].includes(status)) return "danger";
-  if (["running", "open", "pending"].includes(status)) return "warning";
+  if (["running", "open", "pending", "pending-approval", "approved"].includes(status)) return "warning";
+  if (["rejected"].includes(status)) return "danger";
   return "muted";
 }
 const show = (v: any) => (v === null || v === undefined || v === "" ? "—" : String(v));
@@ -70,6 +71,15 @@ export function AdaptersPage() {
   const [tickets, setTickets] = useState<Row[]>([]);
   const [staged, setStaged] = useState<Row[]>([]);
   const [commentBody, setCommentBody] = useState("");
+  // #101 auto-trigger wiring form + tables
+  const [wirings, setWirings] = useState<Row[]>([]);
+  const [triggers, setTriggers] = useState<Row[]>([]);
+  const [wfDefId, setWfDefId] = useState("");
+  const [wiringTicketId, setWiringTicketId] = useState("");
+  const [scriptName, setScriptName] = useState("");
+  const [closeLoop, setCloseLoop] = useState(false); // DEFAULT OFF
+  const [commentWb, setCommentWb] = useState(false);
+  const canApprove = hasPermission("spine:approve") || hasPermission("adapter:admin");
   const [writeback, setWriteback] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -111,13 +121,15 @@ export function AdaptersPage() {
   }, [info, selected]);
 
   const open = useCallback(async (id: string) => {
-    const [ad, bd, rn, cf, tk, st] = await Promise.all([
+    const [ad, bd, rn, cf, tk, st, wr, tr] = await Promise.all([
       call("adapterGet", { id }),
       call("adapterBindingList", { adapterId: id }),
       call("adapterSyncRunList", { adapterId: id }),
       call("adapterConflictList", { adapterId: id }),
       call("adapterItsmTicketList", { adapterId: id, limit: 200 }),
       call("adapterItsmApprovalList", { adapterId: id }),
+      call("adapterItsmWiringList", { adapterId: id }),
+      call("adapterItsmTriggerList", { adapterId: id }),
     ]);
     if (!ad.ok) { toast.error("Could not load adapter"); return; }
     const a = ad.data;
@@ -130,12 +142,14 @@ export function AdaptersPage() {
       allowInsecureHttp: !!a.allowInsecureHttp, enabled: !!a.enabled, transport: a.transport ?? "direct", instanceId: a.instanceId ?? "",
     });
     setBindings(items(bd)); setRuns(items(rn)); setConflicts(items(cf));
-    setTickets(items(tk)); setStaged(items(st)); clearCred();
+    setTickets(items(tk)); setStaged(items(st));
+    setWirings(items(wr)); setTriggers(items(tr)); clearCred();
   }, [toast]);
 
   const switchType = (t: string) => {
     setType(t); setSelected(null);
     setBindings([]); setRuns([]); setConflicts([]); setTickets([]); setStaged([]);
+    setWirings([]); setTriggers([]);
     setForm(blankForm(typeInfo.find((x) => x.type === t)));
   };
   const newAdapter = () => {
@@ -395,6 +409,100 @@ export function AdaptersPage() {
                             <Button loading={busy} onClick={() => void act(
                               "adapterItsmStageDecide",
                               { approvalId: a.id, decision: "rejected", writeback: false },
+                              "Rejected", selected?.id)}>Reject</Button>
+                          </> : null}</td>
+                        </tr>))}</tbody></table>}
+                  <h3>Auto-trigger wirings ({wirings.length})</h3>
+                  <p><small>#101: when a wired ticket reaches <b>implement</b> inside its planned
+                    window (checked on sync + Tick), one trigger is created for approval.
+                    A second user decides (SoD vs wiring creator); approving starts the workflow.
+                    Close-loop and comment writeback are opt-in and <b>off by default</b> —
+                    with close-loop off the external ticket is never auto-closed.</small></p>
+                  <TextField id="itsm-wf-def" label="Workflow definition id" required
+                    value={wfDefId} disabled={!canWrite}
+                    onChange={(e: any) => setWfDefId(e.target.value)}
+                    placeholder="wf-standard-change-execution" />
+                  <Select id="itsm-wiring-ticket" label="Ticket (optional — empty = all change tickets)"
+                    value={wiringTicketId} disabled={!canWrite}
+                    onChange={(e: any) => setWiringTicketId(e.target.value)}>
+                    <option value="">All change tickets on this adapter</option>
+                    {tickets.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.entityType} {t.number ?? t.externalId} — {t.title ?? ""} ({t.status ?? "?"})
+                      </option>))}
+                  </Select>
+                  <TextField id="itsm-script-name" label="Script name (optional, passed in workflow input)"
+                    value={scriptName} disabled={!canWrite}
+                    onChange={(e: any) => setScriptName(e.target.value)} />
+                  <label style={{ display: "block", marginTop: 8 }}>
+                    <input type="checkbox" checked={closeLoop} disabled={!canWrite}
+                      onChange={(e) => setCloseLoop(e.target.checked)} />{" "}
+                    Close-loop: auto-close external ticket when workflow completes
+                    (DEFAULT OFF — leave off to close tickets yourself)
+                  </label>
+                  <label style={{ display: "block", marginTop: 8 }}>
+                    <input type="checkbox" checked={commentWb} disabled={!canWrite}
+                      onChange={(e) => setCommentWb(e.target.checked)} />{" "}
+                    Comment writeback: comment on the external ticket when the workflow starts
+                  </label>
+                  {canWrite ? <div style={{ marginTop: 12, display: "flex", gap: 8 }}>
+                    <Button variant="primary" loading={busy} onClick={() => {
+                      if (!wfDefId.trim()) { toast.error("Workflow definition id required"); return; }
+                      void act("adapterItsmWiringCreate", {
+                        adapterId: selected?.id,
+                        workflowDefinitionId: wfDefId.trim(),
+                        ...(wiringTicketId ? { ticketId: wiringTicketId } : {}),
+                        ...(scriptName.trim() ? { scriptName: scriptName.trim() } : {}),
+                        closeLoop, commentWriteback: commentWb,
+                      }, "Wiring created (evaluated on sync / Tick)", selected?.id)
+                        .then(() => { setCloseLoop(false); setCommentWb(false); });
+                    }}>Create wiring</Button>
+                    <Button loading={busy} onClick={() => void act(
+                      "adapterItsmTriggerTick", { adapterId: selected?.id },
+                      "Trigger evaluation done", selected?.id)}>Tick (evaluate now)</Button>
+                  </div> : null}
+                  {wirings.length === 0 ? <p>No wirings yet.</p>
+                    : <table className="data-table"><thead><tr>
+                        <th>Workflow</th><th>Scope</th><th>Close-loop</th><th>Comment</th>
+                        <th>Enabled</th><th>Created by</th><th />
+                      </tr></thead>
+                      <tbody>{wirings.map((w) => (
+                        <tr key={w.id}>
+                          <td><code>{show(w.workflowDefinitionId)}</code>
+                            {w.scriptName ? <><br /><small>script: {w.scriptName}</small></> : null}</td>
+                          <td>{w.ticketId
+                            ? <>ticket <code>{show(tickets.find((t) => t.id === w.ticketId)?.number ?? w.ticketId)}</code></>
+                            : <>all {show(w.entityType)} tickets</>}</td>
+                          <td>{w.closeLoop ? "ON" : "off"}</td>
+                          <td>{w.commentWriteback ? "on" : "off"}</td>
+                          <td>{w.enabled ? "yes" : "no"}</td>
+                          <td>{show(w.createdBy)}</td>
+                          <td>{canWrite ? <Button loading={busy} onClick={() => void act(
+                            "adapterItsmWiringDelete", { id: w.id },
+                            "Wiring deleted", selected?.id)}>Delete</Button> : null}</td>
+                        </tr>))}</tbody></table>}
+                  <h3>Triggers ({triggers.length})</h3>
+                  {triggers.length === 0 ? <p>No triggers yet — a wired ticket must reach implement in its window.</p>
+                    : <table className="data-table"><thead><tr>
+                        <th>Ticket</th><th>State</th><th>Workflow instance</th>
+                        <th>Decided by</th><th>Detail</th><th />
+                      </tr></thead>
+                      <tbody>{triggers.map((t) => (
+                        <tr key={t.id}>
+                          <td>{show(t.entityType)} <code>{show(t.ticketNumber ?? t.externalId)}</code>
+                            <br /><small>{show(t.workflowDefinitionId)}</small></td>
+                          <td><Badge tone={statusTone(t.state)}>{t.state}</Badge></td>
+                          <td><code>{show(t.workflowInstanceId)}</code></td>
+                          <td>{show(t.decidedBy)}</td>
+                          <td><small>{show(t.detail)}</small></td>
+                          <td>{canApprove && t.state === "pending-approval" ? <>
+                            <Button loading={busy} onClick={() => void act(
+                              "adapterItsmTriggerDecide",
+                              { triggerId: t.id, decision: "approved" },
+                              "Approved — workflow started", selected?.id)}>Approve</Button>{" "}
+                            <Button loading={busy} onClick={() => void act(
+                              "adapterItsmTriggerDecide",
+                              { triggerId: t.id, decision: "rejected" },
                               "Rejected", selected?.id)}>Reject</Button>
                           </> : null}</td>
                         </tr>))}</tbody></table>}

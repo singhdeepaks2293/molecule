@@ -864,6 +864,12 @@ export interface RendererApi {
   adapterItsmStageDecide(req?: any): Promise<ApiResult<any>>;
   adapterItsmComment(req?: any): Promise<ApiResult<any>>;
   adapterItsmApprovalDecide(req?: any): Promise<ApiResult<any>>;
+  adapterItsmWiringCreate(req?: any): Promise<ApiResult<any>>;
+  adapterItsmWiringList(req?: any): Promise<ApiResult<any>>;
+  adapterItsmWiringDelete(req?: any): Promise<ApiResult<any>>;
+  adapterItsmTriggerList(req?: any): Promise<ApiResult<any>>;
+  adapterItsmTriggerDecide(req?: any): Promise<ApiResult<any>>;
+  adapterItsmTriggerTick(req?: any): Promise<ApiResult<any>>;
   configVarSetList(req?: any): Promise<ApiResult<any>>;
   configVarSetCreate(req?: any): Promise<ApiResult<any>>;
   configVarSetUpdate(req?: any): Promise<ApiResult<any>>;
@@ -3427,6 +3433,12 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     adapterItsmStageDecide: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmStageDecide({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterItsmComment: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmComment({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterItsmApprovalDecide: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmApprovalDecide({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterItsmWiringCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmWiringCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterItsmWiringList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmWiringList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterItsmWiringDelete: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmWiringDelete({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterItsmTriggerList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmTriggerList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterItsmTriggerDecide: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmTriggerDecide({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterItsmTriggerTick: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmTriggerTick({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

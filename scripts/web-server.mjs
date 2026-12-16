@@ -111,6 +111,9 @@ const RPC_TIMEOUT_MS = 20_000;
 // completed server-side ~25s later. These methods get a budget
 // covering their real work; everything else stays 20s.
 const LONG_RPC_TIMEOUTS_MS = {
+  // #101: adapter.sync paginates + batch-upserts a whole mirror;
+  // the generic 20s budget masked successful syncs as 502s.
+  "adapter.sync": 600_000,
   "gitops.execute": 1_800_000,
   "gitops.reconcile": 300_000,
   "gitops.finalize": 300_000,

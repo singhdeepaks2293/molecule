@@ -782,6 +782,8 @@ fn delete(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let id = cur["id"].as_str().unwrap_or_default().to_string();
     let old_ref = cur["vaultRef"].as_str().map(|x| x.to_string());
     crate::itsm::in_tx(e, |e| {
+        e.conn.execute("DELETE FROM adapter_itsm_triggers WHERE adapter_id=?1", params![id])?;
+        e.conn.execute("DELETE FROM adapter_itsm_wirings WHERE adapter_id=?1", params![id])?;
         e.conn.execute("DELETE FROM adapter_itsm_activities WHERE adapter_id=?1", params![id])?;
         e.conn.execute("DELETE FROM adapter_itsm_approvals WHERE adapter_id=?1", params![id])?;
         e.conn.execute("DELETE FROM adapter_itsm_tickets WHERE adapter_id=?1", params![id])?;
@@ -1477,43 +1479,64 @@ fn sync_itsm(e: &Engine, ctx: &SessionCtx, cfg: &AdapterCfg) -> Result<Value, Ap
         Ok(json!({"id": run_id, "adapterId": cfg.id, "status": status,
                   "counts": counts, "error": error}))
     };
-    // Fetch ALL entities before any write: partial read aborts,
-    // nothing imported, nothing marked missing (netsot rule).
+    // Fetch ALL entities (paginated, #101) before any write:
+    // partial read aborts, nothing imported, nothing marked
+    // missing (netsot rule). Page size 200, offset walk until a
+    // short page; per-entity cap 10000 (fail, never truncate).
     let mut fetched: Vec<(&str, Vec<Value>)> = Vec::new();
     for entity in ["incident", "change", "approval"] {
-        let path = format!("/v1/instances/{instance}/{entity}?limit=200&offset=0");
-        match http_get(e, cfg, &path, 30) {
-            Ok((200, body)) => match body.get("records").and_then(|v| v.as_array()).cloned() {
-                Some(items) if items.len() <= 10_000 => fetched.push((entity, items)),
-                _ => return finish(e, "failed", &json!({"seen":0,"source":"itsm-bridge","instance":instance}),
-                    Some(&format!("itsm-bridge {entity}: records[] missing or over cap"))),
-            },
-            Ok((code, _)) => return finish(e, "failed",
-                &json!({"seen":0,"source":"itsm-bridge","instance":instance}),
-                Some(&format!("itsm-bridge GET {entity} -> HTTP {code}"))),
-            Err(err) => return finish(e, "failed",
-                &json!({"seen":0,"source":"itsm-bridge","instance":instance}), Some(&err.message)),
+        let mut items: Vec<Value> = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let path = format!("/v1/instances/{instance}/{entity}?limit=200&offset={offset}");
+            match http_get(e, cfg, &path, 30) {
+                Ok((200, body)) => match body.get("records").and_then(|v| v.as_array()).cloned() {
+                    Some(page) => {
+                        let page_len = page.len();
+                        items.extend(page);
+                        if items.len() > 10_000 {
+                            return finish(e, "failed",
+                                &json!({"seen":0,"source":"itsm-bridge","instance":instance}),
+                                Some(&format!("itsm-bridge {entity}: over cap 10000")));
+                        }
+                        if page_len < 200 { break; }
+                        offset += 200;
+                    }
+                    None => return finish(e, "failed",
+                        &json!({"seen":0,"source":"itsm-bridge","instance":instance}),
+                        Some(&format!("itsm-bridge {entity}: records[] missing"))),
+                },
+                Ok((code, _)) => return finish(e, "failed",
+                    &json!({"seen":0,"source":"itsm-bridge","instance":instance}),
+                    Some(&format!("itsm-bridge GET {entity} offset={offset} -> HTTP {code}"))),
+                Err(err) => return finish(e, "failed",
+                    &json!({"seen":0,"source":"itsm-bridge","instance":instance}), Some(&err.message)),
+            }
         }
+        fetched.push((entity, items));
     }
-    let (mut seen, mut created, mut updated, mut skipped) = (0, 0, 0, 0);
-    let mut seen_ids: Vec<String> = Vec::new();
-    for (entity, items) in &fetched {
-        for item in items {
-            seen += 1;
-            let Some(external_id) = ext_id(item, &["external_id"])
-                .or_else(|| ext_id(item, &["number"])) else { skipped += 1; continue; };
-            let hash = crate::sot::canonical_hash(item);
-            let existing: Option<(String, Option<String>)> = e.conn.query_row(
-                "SELECT id,external_hash FROM adapter_itsm_tickets WHERE adapter_id=?1 AND entity_type=?2 AND external_id=?3",
-                params![cfg.id, entity, external_id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?;
-            let tid = existing.as_ref().map(|x| x.0.clone())
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            if existing.is_none() { created += 1; }
-            else if existing.as_ref().and_then(|x| x.1.clone()).as_deref() != Some(hash.as_str()) { updated += 1; }
-            seen_ids.push(tid.clone());
-            let cf = item.get("custom_fields").cloned().unwrap_or_else(|| json!({}));
-            crate::itsm::in_tx(e, |e| {
+    // #101: ONE transaction for every upsert + missing marking
+    // (was per-row tx: slow enough to blow the web proxy budget
+    // on large mirrors). Seen ids in a HashSet for missing check.
+    let (seen, created, updated, skipped, missing) = crate::itsm::in_tx(e, |e| {
+        let (mut seen, mut created, mut updated, mut skipped) = (0, 0, 0, 0);
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (entity, items) in &fetched {
+            for item in items {
+                seen += 1;
+                let Some(external_id) = ext_id(item, &["external_id"])
+                    .or_else(|| ext_id(item, &["number"])) else { skipped += 1; continue; };
+                let hash = crate::sot::canonical_hash(item);
+                let existing: Option<(String, Option<String>)> = e.conn.query_row(
+                    "SELECT id,external_hash FROM adapter_itsm_tickets WHERE adapter_id=?1 AND entity_type=?2 AND external_id=?3",
+                    params![cfg.id, entity, external_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?;
+                let tid = existing.as_ref().map(|x| x.0.clone())
+                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                if existing.is_none() { created += 1; }
+                else if existing.as_ref().and_then(|x| x.1.clone()).as_deref() != Some(hash.as_str()) { updated += 1; }
+                seen_ids.insert(tid.clone());
+                let cf = item.get("custom_fields").cloned().unwrap_or_else(|| json!({}));
                 e.conn.execute(
                     "INSERT INTO adapter_itsm_tickets(id,adapter_id,entity_type,external_id,number,title,description,status,vendor_status,priority,impact,urgency,category,requester,assignee,assignment_group,approval_state,stage,subject_external_id,subject_entity,planned_start,planned_end,risk,change_type,custom_fields_json,canonical_json,external_hash,state,version,first_seen_at,last_seen_at,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,'active',1,?28,?28,?28,?28) \
                      ON CONFLICT(adapter_id,entity_type,external_id) DO UPDATE SET number=excluded.number,title=excluded.title,description=excluded.description,status=excluded.status,vendor_status=excluded.vendor_status,priority=excluded.priority,impact=excluded.impact,urgency=excluded.urgency,category=excluded.category,requester=excluded.requester,assignee=excluded.assignee,assignment_group=excluded.assignment_group,approval_state=excluded.approval_state,stage=excluded.stage,subject_external_id=excluded.subject_external_id,subject_entity=excluded.subject_entity,planned_start=excluded.planned_start,planned_end=excluded.planned_end,risk=excluded.risk,change_type=excluded.change_type,custom_fields_json=excluded.custom_fields_json,canonical_json=excluded.canonical_json,external_hash=excluded.external_hash,state='active',version=version+1,last_seen_at=excluded.last_seen_at,updated_at=excluded.updated_at",
@@ -1533,17 +1556,16 @@ fn sync_itsm(e: &Engine, ctx: &SessionCtx, cfg: &AdapterCfg) -> Result<Value, Ap
                         ext_str(item, &["planned_start"]), ext_str(item, &["planned_end"]),
                         ext_str(item, &["risk"]), ext_str(item, &["change_type"]),
                         cf.to_string(), item.to_string(), hash, now_str()])?;
-                Ok(())
-            })?;
+            }
         }
-    }
-    let mut missing = 0;
-    {
-        let mut st = e.conn.prepare(
-            "SELECT id FROM adapter_itsm_tickets WHERE adapter_id=?1 AND state='active'")?;
-        let ids: Vec<String> = st.query_map(params![cfg.id], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(st);
+        let mut missing = 0;
+        let ids: Vec<String> = {
+            let mut st = e.conn.prepare(
+                "SELECT id FROM adapter_itsm_tickets WHERE adapter_id=?1 AND state='active'")?;
+            let rows = st.query_map(params![cfg.id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
         for tid in ids {
             if !seen_ids.contains(&tid) {
                 e.conn.execute("UPDATE adapter_itsm_tickets SET state='missing',updated_at=?2 WHERE id=?1",
@@ -1551,9 +1573,22 @@ fn sync_itsm(e: &Engine, ctx: &SessionCtx, cfg: &AdapterCfg) -> Result<Value, Ap
                 missing += 1;
             }
         }
+        Ok((seen, created, updated, skipped, missing))
+    })?;
+    // #101: poll evaluation — implement-window triggers are
+    // created (idempotent) and close-loop is checked after every
+    // successful sync. Evaluation failure never rewrites the sync
+    // result; it is reported in counts honestly.
+    let mut counts = json!({"source":"itsm-bridge","instance":instance,
+        "seen":seen,"created":created,"updated":updated,"missing":missing,"skipped":skipped});
+    match evaluate_itsm_triggers(e, ctx, Some(&cfg.id)) {
+        Ok(ev) => {
+            counts["triggersCreated"] = ev["created"].clone();
+            counts["closeLoopClosed"] = ev["closed"].clone();
+        }
+        Err(err) => { counts["triggersError"] = json!(err.message); }
     }
-    finish(e, "completed", &json!({"source":"itsm-bridge","instance":instance,
-        "seen":seen,"created":created,"updated":updated,"missing":missing,"skipped":skipped}), None)
+    finish(e, "completed", &counts, None)
 }
 
 /// Stage map: local staged-approval stage -> bridge canonical
@@ -1804,6 +1839,533 @@ fn itsm_approval_decide(e: &Engine, p: &Value) -> Result<Value, ApiError> {
               "verificationState":"approval-decide-not-live-verified"}))
 }
 
+// ---------------------------------------------------------------- #101 auto-trigger
+/// ITSM auto-trigger: an enabled wiring watches mirrored tickets
+/// (one ticket, or every ticket of an entity type on the adapter).
+/// When a ticket is in `implement` inside its planned window,
+/// evaluation (on sync poll + adapter.itsm.trigger.tick) creates
+/// ONE trigger per wiring:ticket:planned_start (idempotent).
+/// A second user approves (SoD vs wiring creator; spine:approve
+/// or adapter:admin, plus workflow:manage because approving
+/// starts the workflow with the decider's session). Close-loop
+/// (auto-close the external ticket after the workflow completes)
+/// and comment writeback are per-wiring opt-ins, DEFAULT OFF:
+/// with close_loop=0 the external ticket is never auto-closed.
+fn wiring_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
+    e.conn.query_row(
+        "SELECT id,adapter_id,ticket_id,entity_type,workflow_definition_id,script_name,input_json,enabled,close_loop,comment_writeback,created_by,created_at,updated_at FROM adapter_itsm_wirings WHERE id=?1",
+        params![id], |r| Ok(json!({
+            "id":r.get::<_,String>(0)?,"adapterId":r.get::<_,String>(1)?,
+            "ticketId":r.get::<_,Option<String>>(2)?,"entityType":r.get::<_,String>(3)?,
+            "workflowDefinitionId":r.get::<_,String>(4)?,"scriptName":r.get::<_,Option<String>>(5)?,
+            "input":serde_json::from_str::<Value>(&r.get::<_,String>(6)?).unwrap_or(json!({})),
+            "enabled":r.get::<_,i64>(7)? != 0,"closeLoop":r.get::<_,i64>(8)? != 0,
+            "commentWriteback":r.get::<_,i64>(9)? != 0,"createdBy":r.get::<_,String>(10)?,
+            "createdAt":r.get::<_,String>(11)?,"updatedAt":r.get::<_,String>(12)?})))
+        .map_err(|_| ApiError::validation(format!("itsm wiring not found: {id}")))
+}
+fn trigger_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
+    e.conn.query_row(
+        "SELECT t.id,t.wiring_id,t.ticket_id,t.adapter_id,t.idempotency_key,t.state,t.workflow_instance_id,t.decided_by,t.decided_at,t.detail,t.created_at,t.updated_at,k.number,k.entity_type,k.external_id,w.workflow_definition_id,w.close_loop,w.comment_writeback,w.created_by FROM adapter_itsm_triggers t LEFT JOIN adapter_itsm_tickets k ON k.id=t.ticket_id LEFT JOIN adapter_itsm_wirings w ON w.id=t.wiring_id WHERE t.id=?1",
+        params![id], |r| Ok(json!({
+            "id":r.get::<_,String>(0)?,"wiringId":r.get::<_,String>(1)?,
+            "ticketId":r.get::<_,String>(2)?,"adapterId":r.get::<_,String>(3)?,
+            "idempotencyKey":r.get::<_,String>(4)?,"state":r.get::<_,String>(5)?,
+            "workflowInstanceId":r.get::<_,Option<String>>(6)?,
+            "decidedBy":r.get::<_,Option<String>>(7)?,"decidedAt":r.get::<_,Option<String>>(8)?,
+            "detail":r.get::<_,String>(9)?,"createdAt":r.get::<_,String>(10)?,
+            "updatedAt":r.get::<_,String>(11)?,"ticketNumber":r.get::<_,Option<String>>(12)?,
+            "entityType":r.get::<_,Option<String>>(13)?,"externalId":r.get::<_,Option<String>>(14)?,
+            "workflowDefinitionId":r.get::<_,Option<String>>(15)?,
+            "closeLoop":r.get::<_,Option<i64>>(16)?.unwrap_or(0) != 0,
+            "commentWriteback":r.get::<_,Option<i64>>(17)?.unwrap_or(0) != 0,
+            "wiringCreatedBy":r.get::<_,Option<String>>(18)?})))
+        .map_err(|_| ApiError::validation(format!("itsm trigger not found: {id}")))
+}
+/// Planned window timestamps arrive canonical (RFC 3339) from
+/// itsm-bridge; ServiceNow-style naive "YYYY-MM-DD HH:MM:SS" is
+/// read as UTC. Unparseable = None (caller fails closed).
+fn parse_planned(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let t = raw.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(t) {
+        return Some(dt.with_timezone(&chrono::Utc));
+    }
+    for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"] {
+        if let Ok(nd) = chrono::NaiveDateTime::parse_from_str(t, fmt) {
+            return Some(nd.and_utc());
+        }
+        if fmt == "%Y-%m-%d" {
+            if let Ok(d) = chrono::NaiveDate::parse_from_str(t, fmt) {
+                return Some(d.and_hms_opt(0, 0, 0)?.and_utc());
+            }
+        }
+    }
+    None
+}
+fn in_implement_window(status: Option<&str>, stage: Option<&str>,
+                       planned_start: Option<&str>, planned_end: Option<&str>,
+                       now: chrono::DateTime<chrono::Utc>) -> bool {
+    let implement = [status, stage].iter().flatten()
+        .any(|v| v.trim().eq_ignore_ascii_case("implement"));
+    if !implement { return false; }
+    // No planned_start: fire on implement. A planned_end that has
+    // already passed still closes the window; unparseable bounds
+    // fail closed (never fire on a window we cannot read).
+    if let Some(start) = planned_start.filter(|x| !x.trim().is_empty()) {
+        match parse_planned(start) {
+            Some(t) if t <= now => {}
+            _ => return false,
+        }
+    }
+    if let Some(end) = planned_end.filter(|x| !x.trim().is_empty()) {
+        match parse_planned(end) {
+            Some(t) if t >= now => {}
+            _ => return false,
+        }
+    }
+    true
+}
+/// Detail is " | "-joined segments; replace the segment with the
+/// given prefix (e.g. "close-loop:") so retries do not grow it.
+fn detail_segment(detail: &str, prefix: &str, segment: &str) -> String {
+    let mut parts: Vec<String> = detail.split(" | ")
+        .filter(|p| !p.trim().is_empty() && !p.trim_start().starts_with(prefix))
+        .map(|p| p.to_string()).collect();
+    parts.push(segment.to_string());
+    parts.join(" | ")
+}
+fn itsm_wiring_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.itsm.wiring.create", PERM_WRITE)?;
+    reject_unknown(p, &["adapterId", "ticketId", "entityType", "workflowDefinitionId",
+                        "scriptName", "input", "enabled", "closeLoop", "commentWriteback"])?;
+    crate::secret_scan::scan_json(p, "adapter.itsm.wiring.create")?;
+    let adapter = adapter_row(e, &req(p, "adapterId")?)?;
+    if adapter["type"].as_str() != Some("itsm") {
+        return Err(ApiError::validation("wiring adapter must be type itsm (itsm-bridge)"));
+    }
+    let adapter_id = adapter["id"].as_str().unwrap_or_default().to_string();
+    let definition_id = req(p, "workflowDefinitionId")?;
+    let def_enabled: Option<i64> = e.conn.query_row(
+        "SELECT enabled FROM workflow_definitions WHERE id=?1 ORDER BY version DESC LIMIT 1",
+        params![definition_id], |r| r.get(0)).optional()?;
+    match def_enabled {
+        None => return Err(ApiError::validation(format!(
+            "workflow definition not found: {definition_id}"))),
+        Some(0) => return Err(ApiError::validation(format!(
+            "workflow definition '{definition_id}' is disabled"))),
+        _ => {}
+    }
+    let ticket_id = s(p, "ticketId").filter(|x| !x.trim().is_empty());
+    let mut entity_type = s(p, "entityType").unwrap_or_else(|| "change".into());
+    if let Some(tid) = &ticket_id {
+        let ticket = itsm_ticket_row(e, tid)?;
+        if ticket["adapterId"].as_str() != Some(adapter_id.as_str()) {
+            return Err(ApiError::validation("ticketId belongs to a different adapter"));
+        }
+        let ticket_entity = ticket["entityType"].as_str().unwrap_or_default().to_string();
+        if s(p, "entityType").is_some() && entity_type != ticket_entity {
+            return Err(ApiError::validation(
+                "entityType does not match the selected ticket"));
+        }
+        entity_type = ticket_entity;
+    }
+    if !matches!(entity_type.as_str(), "incident" | "change" | "approval") {
+        return Err(ApiError::validation("entityType must be incident|change|approval"));
+    }
+    let script_name = s(p, "scriptName").filter(|x| !x.trim().is_empty());
+    if script_name.as_deref().map(|x| x.len() > 200).unwrap_or(false) {
+        return Err(ApiError::validation("scriptName max 200 chars"));
+    }
+    let input = p.get("input").cloned().unwrap_or_else(|| json!({}));
+    if !input.is_object() {
+        return Err(ApiError::validation("input must be a JSON object"));
+    }
+    let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    // Default OFF, always: auto-close and comment writeback are
+    // explicit opt-ins, never implied by creating a wiring.
+    let close_loop = p.get("closeLoop").and_then(|v| v.as_bool()).unwrap_or(false);
+    let comment_wb = p.get("commentWriteback").and_then(|v| v.as_bool()).unwrap_or(false);
+    let id = uuid::Uuid::new_v4().to_string();
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "INSERT INTO adapter_itsm_wirings(id,adapter_id,ticket_id,entity_type,workflow_definition_id,script_name,input_json,enabled,close_loop,comment_writeback,created_by,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",
+            params![id, adapter_id, ticket_id, entity_type, definition_id, script_name,
+                    input.to_string(), enabled as i64, close_loop as i64, comment_wb as i64,
+                    ctx.username, now_str()])?;
+        emit(e, &ctx, "adapter.itsm.wiring.created", &adapter_id,
+             json!({"state":"created","wiringId":id,"entityType":entity_type,
+                    "workflowDefinitionId":definition_id,"closeLoop":close_loop,
+                    "commentWriteback":comment_wb}));
+        Ok(())
+    })?;
+    audit(e, &ctx, "adapter.itsm.wiring.create", &adapter_id);
+    wiring_row(e, &id)
+}
+fn itsm_wiring_delete(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.itsm.wiring.delete", PERM_WRITE)?;
+    reject_unknown(p, &["id"])?;
+    let wiring = wiring_row(e, &req(p, "id")?)?;
+    let id = wiring["id"].as_str().unwrap_or_default().to_string();
+    let adapter_id = wiring["adapterId"].as_str().unwrap_or_default().to_string();
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute("DELETE FROM adapter_itsm_triggers WHERE wiring_id=?1", params![id])?;
+        e.conn.execute("DELETE FROM adapter_itsm_wirings WHERE id=?1", params![id])?;
+        emit(e, &ctx, "adapter.itsm.wiring.deleted", &adapter_id,
+             json!({"state":"deleted","wiringId":id}));
+        Ok(())
+    })?;
+    audit(e, &ctx, "adapter.itsm.wiring.delete", &adapter_id);
+    Ok(json!({"deleted": true, "id": id}))
+}
+
+/// Close-loop for one completed trigger: transition the external
+/// ticket to closed + comment, via the bridge, gated like every
+/// writeback. Returns (closed_sent, detail segment). Only ever
+/// called when wiring.close_loop=1.
+fn itsm_close_loop(e: &Engine, ctx: &SessionCtx, trigger: &Value, ticket: &Value)
+    -> (bool, String) {
+    let adapter_id = trigger["adapterId"].as_str().unwrap_or_default().to_string();
+    let entity = ticket["entityType"].as_str().unwrap_or_default().to_string();
+    let Some(target) = itsm_stage_target(&entity, "closed") else {
+        return (false, format!("close-loop: refused (no closed transition for {entity})"));
+    };
+    let cfg = match adapter_cfg(e, &adapter_id) {
+        Ok(c) => c,
+        Err(err) => return (false, format!("close-loop: refused ({})", err.message)),
+    };
+    if let Err(err) = itsm_writeback_gate(&cfg) {
+        return (false, format!("close-loop: refused ({})", err.message));
+    }
+    let instance = match itsm_instance(&cfg) {
+        Ok(i) => i,
+        Err(err) => return (false, format!("close-loop: refused ({})", err.message)),
+    };
+    let external_id = ticket["externalId"].as_str().unwrap_or_default().to_string();
+    let (wb_state, wb_detail) = itsm_post(e, &cfg,
+        &format!("/v1/instances/{instance}/{entity}/{external_id}/transition"),
+        &json!({"target_status": target, "dry_run": false}));
+    let mut comment_state = "not-sent".to_string();
+    if wb_state == "sent" {
+        let body = format!(
+            "Molecule workflow {} completed for {}; ticket closed by close-loop (trigger {}).",
+            trigger["workflowInstanceId"].as_str().unwrap_or_default(),
+            ticket["number"].as_str().unwrap_or(&external_id),
+            trigger["id"].as_str().unwrap_or_default());
+        let (cs, _cd) = itsm_post(e, &cfg,
+            &format!("/v1/instances/{instance}/{entity}/{external_id}/comments"),
+            &json!({"body": body, "visibility": "internal", "dry_run": false}));
+        comment_state = cs;
+    }
+    let _ = crate::itsm::in_tx(e, |e| {
+        if wb_state == "sent" {
+            e.conn.execute(
+                "UPDATE adapter_itsm_tickets SET status='closed',version=version+1,updated_at=?2 WHERE id=?1",
+                params![ticket["id"].as_str(), now_str()])?;
+        }
+        e.conn.execute(
+            "INSERT INTO adapter_itsm_activities(id,adapter_id,ticket_id,kind,actor,body,visibility,writeback_state,writeback_detail,created_at) VALUES(?1,?2,?3,'close-loop',?4,?5,'internal',?6,?7,?8)",
+            params![uuid::Uuid::new_v4().to_string(), adapter_id, ticket["id"].as_str(),
+                    ctx.username,
+                    format!("close-loop transition to closed; comment {comment_state}"),
+                    wb_state, wb_detail, now_str()])?;
+        emit(e, ctx, "adapter.itsm.writeback", &adapter_id,
+             json!({"state":wb_state,"kind":"close-loop","commentState":comment_state}));
+        Ok(())
+    });
+    (wb_state == "sent",
+     format!("close-loop: {wb_state} transition to closed, comment {comment_state}"))
+}
+
+/// Evaluate wirings: create pending-approval triggers for
+/// implement-window tickets (idempotent), refresh trigger state
+/// from workflow instances, and run close-loop where opted in.
+fn evaluate_itsm_triggers(e: &Engine, ctx: &SessionCtx, adapter_id: Option<&str>)
+    -> Result<Value, ApiError> {
+    let now = chrono::Utc::now();
+    let mut created = 0;
+    let wirings: Vec<Value> = {
+        let mut sql = "SELECT id FROM adapter_itsm_wirings WHERE enabled=1".to_string();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(a) = adapter_id {
+            args.push(a.to_string().into());
+            sql += &format!(" AND adapter_id=?{}", args.len());
+        }
+        sql += " ORDER BY created_at,id";
+        let mut st = e.conn.prepare(&sql)?;
+        let ids: Vec<String> = st.query_map(
+            rusqlite::params_from_iter(args.iter()), |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(st);
+        ids.iter().map(|id| wiring_row(e, id)).collect::<Result<Vec<_>, _>>()?
+    };
+    for wiring in &wirings {
+        let tickets: Vec<(String, Option<String>, Option<String>, Option<String>, Option<String>)> = {
+            // Specific ticket, or every active ticket of the
+            // wiring's entity type on the adapter.
+            let (sql, args): (String, Vec<String>) = match wiring["ticketId"].as_str() {
+                Some(tid) => ("SELECT id,status,stage,planned_start,planned_end FROM adapter_itsm_tickets WHERE id=?1 AND state='active'".to_string(),
+                              vec![tid.to_string()]),
+                None => ("SELECT id,status,stage,planned_start,planned_end FROM adapter_itsm_tickets WHERE adapter_id=?1 AND entity_type=?2 AND state='active'".to_string(),
+                         vec![wiring["adapterId"].as_str().unwrap_or_default().to_string(),
+                              wiring["entityType"].as_str().unwrap_or_default().to_string()]),
+            };
+            let mut st = e.conn.prepare(&sql)?;
+            let rows = st.query_map(
+                rusqlite::params_from_iter(args.iter()), |r| Ok((
+                r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (ticket_id, status, stage, planned_start, planned_end) in tickets {
+            if !in_implement_window(status.as_deref(), stage.as_deref(),
+                                    planned_start.as_deref(), planned_end.as_deref(), now) {
+                continue;
+            }
+            // Idempotency key: wiring:ticket:planned_start
+            // (whitespace/case normalized so the same key is a
+            // valid workflow.start idempotencyKey and reads as an
+            // identifier, not a mixed-case token, to secret scan).
+            let window = planned_start.as_deref().unwrap_or_default().trim()
+                .replace(char::is_whitespace, "T").to_ascii_lowercase();
+            let key = format!("{}:{}:{}", wiring["id"].as_str().unwrap_or_default(),
+                              ticket_id, window);
+            let trigger_id = uuid::Uuid::new_v4().to_string();
+            let inserted = crate::itsm::in_tx(e, |e| {
+                let changed = e.conn.execute(
+                    "INSERT OR IGNORE INTO adapter_itsm_triggers(id,wiring_id,ticket_id,adapter_id,idempotency_key,state,detail,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,'pending-approval',?6,?7,?7)",
+                    params![trigger_id, wiring["id"].as_str(), ticket_id,
+                            wiring["adapterId"].as_str(), key,
+                            "implement window reached; awaiting approval", now_str()])?;
+                if changed == 1 {
+                    emit(e, ctx, "adapter.itsm.trigger.created",
+                         wiring["adapterId"].as_str().unwrap_or_default(),
+                         json!({"state":"pending-approval","triggerId":trigger_id,
+                                "wiringId":wiring["id"],"ticketId":ticket_id}));
+                }
+                Ok(changed)
+            })?;
+            created += inserted;
+        }
+    }
+    // Refresh running/completed triggers from their instances;
+    // close-loop ONLY where the wiring opted in.
+    let (mut closed, mut completed, mut failed) = (0, 0, 0);
+    let trigger_ids: Vec<String> = {
+        let mut sql = "SELECT id FROM adapter_itsm_triggers WHERE workflow_instance_id IS NOT NULL AND state IN ('approved','running','completed')".to_string();
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(a) = adapter_id {
+            args.push(a.to_string().into());
+            sql += &format!(" AND adapter_id=?{}", args.len());
+        }
+        sql += " ORDER BY created_at,id";
+        let mut st = e.conn.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(args.iter()),
+            |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    for tid in trigger_ids {
+        let trigger = trigger_row(e, &tid)?;
+        let instance_id = trigger["workflowInstanceId"].as_str().unwrap_or_default().to_string();
+        let inst_status: Option<String> = e.conn.query_row(
+            "SELECT status FROM workflow_instances WHERE id=?1",
+            params![instance_id], |r| r.get(0)).optional()?;
+        let mut detail = trigger["detail"].as_str().unwrap_or_default().to_string();
+        let mut state = trigger["state"].as_str().unwrap_or_default().to_string();
+        match inst_status.as_deref() {
+            Some("completed") => {
+                if state != "completed" { completed += 1; }
+                state = "completed".into();
+                if trigger["closeLoop"].as_bool() == Some(true) {
+                    // Never blind-retry a close that may have
+                    // landed (sent/unknown); HTTP refusal retries
+                    // on a later tick.
+                    if !detail.contains("close-loop: sent")
+                        && !detail.contains("close-loop: unknown") {
+                        let ticket = itsm_ticket_row(e, trigger["ticketId"].as_str().unwrap_or_default())?;
+                        let (sent, segment) = itsm_close_loop(e, ctx, &trigger, &ticket);
+                        if sent { closed += 1; }
+                        detail = detail_segment(&detail, "close-loop:", &segment);
+                    }
+                } else if !detail.contains("close-loop:") {
+                    detail = detail_segment(&detail, "close-loop:",
+                        "close-loop: off (ticket not auto-closed)");
+                }
+            }
+            Some("failed") | Some("cancelled") => {
+                if state != "failed" { failed += 1; }
+                state = "failed".into();
+                detail = detail_segment(&detail, "workflow:",
+                    &format!("workflow: instance {instance_id} {}", inst_status.as_deref().unwrap_or_default()));
+            }
+            Some(_) => { if state == "approved" { state = "running".into(); } }
+            None => {
+                state = "failed".into();
+                detail = detail_segment(&detail, "workflow:",
+                    &format!("workflow: instance {instance_id} not found"));
+            }
+        }
+        if state != trigger["state"].as_str().unwrap_or_default()
+            || detail != trigger["detail"].as_str().unwrap_or_default() {
+            crate::itsm::in_tx(e, |e| {
+                e.conn.execute(
+                    "UPDATE adapter_itsm_triggers SET state=?2,detail=?3,updated_at=?4 WHERE id=?1",
+                    params![tid, state, detail, now_str()])?;
+                Ok(())
+            })?;
+        }
+    }
+    Ok(json!({"created": created, "closed": closed,
+              "completed": completed, "failed": failed,
+              "wiringsEvaluated": wirings.len()}))
+}
+fn itsm_trigger_decide(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.itsm.trigger.decide", PERM_READ)?;
+    if !ctx.has("spine:approve") && !ctx.has(PERM_ADMIN) {
+        return Err(ApiError::denied(
+            "adapter.itsm.trigger.decide requires spine:approve or adapter:admin"));
+    }
+    reject_unknown(p, &["triggerId", "decision", "reason"])?;
+    crate::secret_scan::scan_json(p, "adapter.itsm.trigger.decide")?;
+    let decision = req(p, "decision")?;
+    if !matches!(decision.as_str(), "approved" | "rejected") {
+        return Err(ApiError::validation("decision must be approved|rejected"));
+    }
+    let trigger = trigger_row(e, &req(p, "triggerId")?)?;
+    if trigger["state"].as_str() != Some("pending-approval") {
+        return Err(ApiError::conflict(format!(
+            "trigger is {}", trigger["state"].as_str().unwrap_or_default())));
+    }
+    if trigger["wiringCreatedBy"].as_str() == Some(ctx.username.as_str()) {
+        return Err(ApiError::denied(
+            "separation of duties: wiring creator cannot decide its trigger"));
+    }
+    // Approving starts the workflow with the decider's session,
+    // and workflow.start requires workflow:manage. Refuse BEFORE
+    // recording the decision so the trigger stays pending for a
+    // decider who can actually start it (never burn the trigger).
+    if decision == "approved" && !ctx.has("workflow:manage") {
+        return Err(ApiError::denied(
+            "approving starts the workflow and requires workflow:manage (Admin) in addition to spine:approve/adapter:admin; trigger left pending-approval"));
+    }
+    let trigger_id = trigger["id"].as_str().unwrap_or_default().to_string();
+    let adapter_id = trigger["adapterId"].as_str().unwrap_or_default().to_string();
+    let reason = s(p, "reason").unwrap_or_default();
+    crate::itsm::in_tx(e, |e| {
+        let changed = e.conn.execute(
+            "UPDATE adapter_itsm_triggers SET state=?2,decided_by=?3,decided_at=?4,detail=?5,updated_at=?4 WHERE id=?1 AND state='pending-approval'",
+            params![trigger_id, decision, ctx.username, now_str(),
+                    if reason.is_empty() { format!("{decision} by {}", ctx.username) }
+                    else { format!("{decision} by {}: {reason}", ctx.username) }])?;
+        if changed == 0 {
+            return Err(ApiError::conflict("trigger already decided"));
+        }
+        emit(e, &ctx, "adapter.itsm.trigger.decided", &adapter_id,
+             json!({"state":decision,"triggerId":trigger_id,
+                    "ticketNumber":trigger["ticketNumber"]}));
+        Ok(())
+    })?;
+    audit(e, &ctx, "adapter.itsm.trigger.decide", &adapter_id);
+    if decision == "rejected" {
+        return trigger_row(e, &trigger_id);
+    }
+    // Start the workflow (decider session from this call).
+    let wiring = wiring_row(e, trigger["wiringId"].as_str().unwrap_or_default())?;
+    let ticket = itsm_ticket_row(e, trigger["ticketId"].as_str().unwrap_or_default())?;
+    let mut input = wiring["input"].as_object().cloned().unwrap_or_default();
+    input.insert("ticketNumber".into(), ticket["number"].clone());
+    input.insert("externalId".into(), ticket["externalId"].clone());
+    input.insert("adapterId".into(), json!(adapter_id));
+    input.insert("ticketId".into(), ticket["id"].clone());
+    input.insert("entityType".into(), ticket["entityType"].clone());
+    input.insert("triggerId".into(), json!(trigger_id));
+    if let Some(script) = wiring["scriptName"].as_str() {
+        input.insert("scriptName".into(), json!(script));
+    }
+    let start_params = json!({
+        "sessionId": p.get("sessionId").cloned().unwrap_or(Value::Null),
+        "definitionId": wiring["workflowDefinitionId"],
+        "idempotencyKey": trigger["idempotencyKey"],
+        "input": Value::Object(input)});
+    let (state, instance_id, mut detail) = match crate::workflow::start_instance(e, &start_params) {
+        Ok(inst) => {
+            let inst_status = inst["status"].as_str().unwrap_or_default().to_string();
+            let state = match inst_status.as_str() {
+                "completed" => "completed",
+                "failed" | "cancelled" => "failed",
+                _ => "running",
+            }.to_string();
+            (state, inst["id"].as_str().map(|x| x.to_string()),
+             format!("approved by {}; workflow: instance {} {inst_status}",
+                     ctx.username, inst["id"].as_str().unwrap_or_default()))
+        }
+        Err(err) => ("failed".to_string(), None,
+                     format!("approved by {}; workflow: start failed: {}",
+                             ctx.username, err.message)),
+    };
+    // Comment writeback (opt-in): tell the external ticket the
+    // workflow started. Refusal/failure is recorded, never hidden,
+    // and never un-starts the workflow.
+    if wiring["commentWriteback"].as_bool() == Some(true) && instance_id.is_some() {
+        let segment = match adapter_cfg(e, &adapter_id) {
+            Ok(cfg) => match itsm_writeback_gate(&cfg).and_then(|_| itsm_instance(&cfg)) {
+                Ok(instance) => {
+                    let body = format!(
+                        "Molecule workflow {} started for {} (trigger {}, approved by {}).",
+                        instance_id.as_deref().unwrap_or_default(),
+                        ticket["number"].as_str()
+                            .unwrap_or_else(|| ticket["externalId"].as_str().unwrap_or_default()),
+                        trigger_id, ctx.username);
+                    let path = format!("/v1/instances/{instance}/{}/{}/comments",
+                        ticket["entityType"].as_str().unwrap_or_default(),
+                        ticket["externalId"].as_str().unwrap_or_default());
+                    let (wb_state, wb_detail) = itsm_post(e, &cfg, &path,
+                        &json!({"body": body, "visibility": "internal", "dry_run": false}));
+                    let _ = crate::itsm::in_tx(e, |e| {
+                        e.conn.execute(
+                            "INSERT INTO adapter_itsm_activities(id,adapter_id,ticket_id,kind,actor,body,visibility,writeback_state,writeback_detail,created_at) VALUES(?1,?2,?3,'comment',?4,?5,'internal',?6,?7,?8)",
+                            params![uuid::Uuid::new_v4().to_string(), adapter_id,
+                                    ticket["id"].as_str(), ctx.username, body,
+                                    wb_state, wb_detail, now_str()])?;
+                        emit(e, &ctx, "adapter.itsm.writeback", &adapter_id,
+                             json!({"state":wb_state,"kind":"comment"}));
+                        Ok(())
+                    });
+                    format!("comment-writeback: {wb_state}")
+                }
+                Err(err) => format!("comment-writeback: refused ({})", err.message),
+            },
+            Err(err) => format!("comment-writeback: refused ({})", err.message),
+        };
+        detail = detail_segment(&detail, "comment-writeback:", &segment);
+    }
+    if state == "completed" && wiring["closeLoop"].as_bool() != Some(true) {
+        detail = detail_segment(&detail, "close-loop:",
+            "close-loop: off (ticket not auto-closed)");
+    }
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "UPDATE adapter_itsm_triggers SET state=?2,workflow_instance_id=?3,detail=?4,updated_at=?5 WHERE id=?1",
+            params![trigger_id, state, instance_id, detail, now_str()])?;
+        Ok(())
+    })?;
+    trigger_row(e, &trigger_id)
+}
+fn itsm_trigger_tick(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    // Scheduler entry point: same evaluation as the sync poll.
+    let ctx = require(e, p, "adapter.itsm.trigger.tick", PERM_WRITE)?;
+    reject_unknown(p, &["adapterId"])?;
+    let adapter_id = match s(p, "adapterId").filter(|x| !x.trim().is_empty()) {
+        Some(a) => Some(adapter_row(e, &a)?["id"].as_str().unwrap_or_default().to_string()),
+        None => None,
+    };
+    let out = evaluate_itsm_triggers(e, &ctx, adapter_id.as_deref())?;
+    audit(e, &ctx, "adapter.itsm.trigger.tick",
+          adapter_id.as_deref().unwrap_or("all"));
+    Ok(out)
+}
+
 fn conflict_resolve(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let ctx = require(e, p, "adapter.conflict.resolve", PERM_WRITE)?;
     reject_unknown(p, &["id", "resolution"])?;
@@ -2038,6 +2600,63 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
             })?;
             Ok(json!({"items": rows.collect::<Result<Vec<_>, _>>()?}))
         }
+        "adapter.itsm.wiring.create" => itsm_wiring_create(e, p),
+        "adapter.itsm.wiring.list" => {
+            require(e, p, method, PERM_READ)?;
+            reject_unknown(p, &["adapterId", "limit"])?;
+            let mut sql = "SELECT id FROM adapter_itsm_wirings WHERE 1=1".to_string();
+            let mut args: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(a) = s(p, "adapterId") {
+                let row = adapter_row(e, &a)?;
+                args.push(row["id"].as_str().unwrap_or_default().to_string().into());
+                sql += &format!(" AND adapter_id=?{}", args.len());
+            }
+            sql += &format!(" ORDER BY created_at,id LIMIT {}", limit(p)?);
+            let mut st = e.conn.prepare(&sql)?;
+            let ids: Vec<String> = st.query_map(
+                rusqlite::params_from_iter(args.iter()), |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(st);
+            let items = ids.iter().map(|id| wiring_row(e, id))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(json!({"items": items}))
+        }
+        "adapter.itsm.wiring.delete" => itsm_wiring_delete(e, p),
+        "adapter.itsm.trigger.list" => {
+            require(e, p, method, PERM_READ)?;
+            reject_unknown(p, &["adapterId", "wiringId", "state", "limit"])?;
+            let mut sql = "SELECT id FROM adapter_itsm_triggers WHERE 1=1".to_string();
+            let mut args: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(a) = s(p, "adapterId") {
+                let row = adapter_row(e, &a)?;
+                args.push(row["id"].as_str().unwrap_or_default().to_string().into());
+                sql += &format!(" AND adapter_id=?{}", args.len());
+            }
+            if let Some(w) = s(p, "wiringId") {
+                args.push(w.into());
+                sql += &format!(" AND wiring_id=?{}", args.len());
+            }
+            if let Some(st) = s(p, "state") {
+                if !matches!(st.as_str(), "pending-approval" | "approved" | "rejected"
+                             | "running" | "completed" | "failed") {
+                    return Err(ApiError::validation(
+                        "state must be pending-approval|approved|rejected|running|completed|failed"));
+                }
+                args.push(st.into());
+                sql += &format!(" AND state=?{}", args.len());
+            }
+            sql += &format!(" ORDER BY created_at DESC,id DESC LIMIT {}", limit(p)?);
+            let mut st = e.conn.prepare(&sql)?;
+            let ids: Vec<String> = st.query_map(
+                rusqlite::params_from_iter(args.iter()), |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(st);
+            let items = ids.iter().map(|id| trigger_row(e, id))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(json!({"items": items}))
+        }
+        "adapter.itsm.trigger.decide" => itsm_trigger_decide(e, p),
+        "adapter.itsm.trigger.tick" => itsm_trigger_tick(e, p),
         "adapter.itsm.stage.request" => itsm_stage_request(e, p),
         "adapter.itsm.stage.decide" => itsm_stage_decide(e, p),
         "adapter.itsm.comment" => itsm_comment(e, p),
@@ -2107,5 +2726,27 @@ mod tests {
         assert_eq!(itsm_stage_target("incident", "resolve"), Some("resolved"));
         assert!(itsm_stage_target("incident", "assess").is_none());
         assert!(itsm_stage_target("approval", "approved").is_none());
+    }
+    #[test]
+    fn itsm_implement_window() {
+        let now = parse_planned("2026-12-17T12:00:00Z").unwrap();
+        // implement + open window fires; no planned_start fires too
+        assert!(in_implement_window(Some("implement"), None,
+            Some("2026-12-17T00:00:00Z"), Some("2026-12-18T00:00:00Z"), now));
+        assert!(in_implement_window(None, Some("implement"), None, None, now));
+        assert!(in_implement_window(Some("implement"), None, None,
+            Some("2026-12-18 00:00:00"), now)); // naive = UTC
+        // not implement / window not open / window closed / unreadable
+        assert!(!in_implement_window(Some("scheduled"), None, None, None, now));
+        assert!(!in_implement_window(Some("implement"), None,
+            Some("2026-12-18T00:00:00Z"), None, now));
+        assert!(!in_implement_window(Some("implement"), None,
+            Some("2026-12-16T00:00:00Z"), Some("2026-12-17T00:00:00Z"), now));
+        assert!(!in_implement_window(Some("implement"), None,
+            Some("not-a-date"), None, now));
+        // detail segments replace, never grow
+        let d = detail_segment("approved by a | close-loop: failed x",
+                               "close-loop:", "close-loop: sent y");
+        assert_eq!(d, "approved by a | close-loop: sent y");
     }
 }
