@@ -21,7 +21,7 @@ const call = (name: string, req?: any) => api()[name](req ?? {});
 const items = (res: any): Row[] => (res?.ok ? (res.data?.items ?? res.data ?? []) : []);
 
 const TYPES = [
-  { id: "netbox", label: "NetBox" }, { id: "nautobot", label: "Nautobot" },
+  { id: "netbox", label: "NetBox" }, { id: "nautobot", label: "Nautobot" }, { id: "netsot", label: "netsot" },
   { id: "github", label: "GitHub" }, { id: "gitlab", label: "GitLab" },
   { id: "jira", label: "Jira" }, { id: "servicenow", label: "ServiceNow" },
   { id: "awx", label: "AWX" }, { id: "custom", label: "Custom" },
@@ -199,11 +199,11 @@ export function AdaptersPage() {
   return (
     <div>
       <PageHeader title="Adapters"
-        description="Typed connections to external systems. Credentials are vault secret references only — never values. NetBox syncs in this slice; other types report health until their sync slice. Custom is health-only: no generic request execution." />
+        description="Typed connections to external systems. Credentials are vault secret references only — never values. NetBox and netsot (any-vendor canonical SoT) sync into local SoT; other types report health until their sync slice. Custom is health-only: no generic request execution." />
       <Tabs tabs={TYPES} active={type} onChange={switchType} ariaLabel="Adapter types" />
       {info?.description ? <p><small>{info.description}
         {info.capability ? <> · Capability: {info.capability}</> : null}
-        {" "}· Sync: {type === "netbox" ? "supported" : "later slice"}</small></p> : null}
+        {" "}· Sync: {(type === "netbox" || type === "netsot") ? "supported" : "later slice"}</small></p> : null}
       {error ? <ErrorState title="Could not load" description={error} />
         : loading ? <LoadingState /> : (
         <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", gap: 16, alignItems: "start" }}>
@@ -228,7 +228,7 @@ export function AdaptersPage() {
                       <td>{a.enabled ? "yes" : "no"}</td>
                       <td onClick={(e) => e.stopPropagation()}>
                         {canWrite ? <Button loading={busy} onClick={() => void healthCheck(a)}>Health check</Button> : null}{" "}
-                        {type === "netbox"
+                        {(type === "netbox" || type === "netsot")
                           ? (canWrite ? <Button loading={busy} onClick={() => void syncNow(a)}>Sync now</Button> : null)
                           : <small>sync later slice</small>}
                       </td>
@@ -241,7 +241,7 @@ export function AdaptersPage() {
               <>
                 <Card>
                   <h2>Bindings ({bindings.length})</h2>
-                  {bindings.length === 0 ? <p>No external bindings yet{type === "netbox" ? " — run Sync now." : "."}</p>
+                  {bindings.length === 0 ? <p>No external bindings yet{(type === "netbox" || type === "netsot") ? " — run Sync now." : "."}</p>
                     : <table className="data-table"><thead><tr>
                         <th>External</th><th>SoT record</th><th>Status</th><th>Last seen</th>
                       </tr></thead>
@@ -326,7 +326,7 @@ export function AdaptersPage() {
                 <Button variant="primary" loading={busy} onClick={() => void save()}>
                   {selected ? "Save changes" : "Create adapter"}</Button>
                 {selected ? <Button loading={busy} onClick={() => void healthCheck(selected)}>Health check</Button> : null}
-                {selected && type === "netbox"
+                {selected && (type === "netbox" || type === "netsot")
                   ? <Button loading={busy} onClick={() => void syncNow(selected)}>Sync now</Button> : null}
                 {selected && canAdmin
                   ? <Button variant="danger" loading={busy}

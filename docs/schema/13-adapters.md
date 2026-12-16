@@ -78,3 +78,27 @@ seen/createdDraft/matched/conflicts/missing/skipped + errors.
 
 Gaps: Nautobot/GitHub/GitLab/Jira/ServiceNow/AWX are
 connection+health only; no scheduled sync; no proxy support.
+
+## #99 netsot adapter (schema v57)
+
+Adapter type `netsot` points at a netsot API service
+(`netsot[api]`, canonical model 0.1.0). Sync (`adapter.sync`)
+fetches `/health` (vendor identity, best effort) then
+`/entities/{site,vlan,device,interface,prefix,ipaddress}?limit=1000`
+ALL before any write; any entity with `completeness != complete`
+aborts the run (`failed`, nothing imported — partial reads never
+reconcile). Canonical fields map to SoT desired fields
+(site slug/name; vlan site/vid/name; device site/name/role/model/
+serial/managementIp; interface device/name/type/enabled/mtu/mac/
+vlan; prefix cidr/site/vlan; ip address/interface/dnsName);
+refs resolve via adapter bindings (external_id) then natural key
+(site slug, device/vlan name). Same governed import as NetBox:
+new entities `draft`, bindings + observed/provenance sidecar
+(`source_system=adapter:<slug>`), drift vs governed desired =
+open conflict (accept/keep), missing bindings marked, desired
+never silently overwritten, no writeback to netsot/vendor.
+Counts carry `source` + `vendor`. SoT GUI shows source/vendor/
+last sync/counts with a Sync button. Limits: 6 entity kinds only
+(no vrf/tenant/location yet), vendor label from /health only,
+netsot service itself must be deployed/authenticated by operator
+(auth none|bearer|api-key via vaultRef).

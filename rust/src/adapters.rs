@@ -70,6 +70,9 @@ pub const TYPES: &[TypeInfo] = &[
     TypeInfo { ty: "nautobot", label: "Nautobot", capability: "sot", health_path: "/api/status/",
         auth_schemes: &["token", "bearer"], default_auth: "token", sync_supported: false,
         description: "Source of truth; connection + health in T3, sync in a later slice." },
+    TypeInfo { ty: "netsot", label: "netsot (any vendor SoT)", capability: "sot", health_path: "/health",
+        auth_schemes: &["none", "bearer", "api-key"], default_auth: "none", sync_supported: true,
+        description: "#99 netsot canonical API: any-vendor SoT normalized into local SoT (draft import, drift conflicts, provenance, partial-read abort, no writeback)." },
     TypeInfo { ty: "github", label: "GitHub", capability: "git", health_path: "/rate_limit",
         auth_schemes: &["bearer"], default_auth: "bearer", sync_supported: false,
         description: "Git provider; connection + health in T3 (mirror/remote later)." },
@@ -914,6 +917,110 @@ fn map_netbox(e: &Engine, adapter_id: &str, kind: &str, item: &Value) -> Option<
     if let Some(st) = netbox_status(item) { m.insert("status".into(), json!(st)); }
     Some(m)
 }
+
+/// #99 netsot canonical -> SoT fields. Refs are {entity_type,
+/// external_id, natural_key}; resolve via this adapter's bindings,
+/// falling back to natural keys for site (slug) / device (name).
+fn netsot_ref(e: &Engine, adapter_id: &str, kind: &str, item: &Value, key: &str)
+    -> Option<String> {
+    let r = item.get(key)?;
+    if let Some(xid) = ext_id(r, &["external_id"]) {
+        if let Some(id) = binding_entity(e, adapter_id, kind, &xid) { return Some(id); }
+    }
+    let nk = ext_str(r, &["natural_key"])?;
+    let sql = match kind {
+        "site" => "SELECT id FROM sot_sites WHERE slug=?1 OR name=?1",
+        "device" => "SELECT id FROM sot_devices WHERE name=?1",
+        "vlan" => "SELECT id FROM sot_vlans WHERE name=?1",
+        _ => return None,
+    };
+    e.conn.query_row(sql, params![nk], |row| row.get(0)).optional().ok().flatten()
+}
+fn netsot_external_id(kind: &str, item: &Value) -> Option<String> {
+    if let Some(id) = ext_id(item, &["external_id"]) { return Some(id); }
+    // Stable natural composite when vendor gives no external id.
+    let g = |k: &str| ext_str(item, &[k]);
+    match kind {
+        "site" => g("slug").or_else(|| g("name")).map(|x| format!("site:{x}")),
+        "device" => g("serial").or_else(|| g("name")).map(|x| format!("device:{x}")),
+        "interface" => Some(format!("interface:{}:{}",
+            item.get("device").and_then(|d| ext_str(d, &["natural_key"])
+                .or_else(|| ext_id(d, &["external_id"]))).unwrap_or_default(),
+            g("name")?)),
+        "vlan" => Some(format!("vlan:{}:{}", g("name").unwrap_or_default(),
+            item.get("vid")?.as_i64()?)),
+        "prefix" => g("prefix").map(|x| format!("prefix:{x}")),
+        "ip" => g("address").map(|x| format!("ip:{x}")),
+        _ => None,
+    }
+}
+fn map_netsot(e: &Engine, adapter_id: &str, kind: &str, item: &Value)
+    -> Option<Map<String, Value>> {
+    let mut m = Map::new();
+    fn put(m: &mut Map<String, Value>, k: &str, v: Option<Value>) {
+        if let Some(v) = v { if !v.is_null() { m.insert(k.into(), v); } }
+    }
+    let txt = |k: &str| ext_str(item, &[k]).map(Value::String);
+    let refname = |k: &str| item.get(k)
+        .and_then(|r| ext_str(r, &["natural_key"])).map(Value::String);
+    match kind {
+        "site" => {
+            let name = ext_str(item, &["name"])?;
+            put(&mut m, "slug", Some(json!(ext_str(item, &["slug"])
+                .unwrap_or_else(|| slugify(&name)))));
+            put(&mut m, "name", Some(json!(name)));
+            put(&mut m, "description", txt("description"));
+        }
+        "vlan" => {
+            put(&mut m, "siteId", netsot_ref(e, adapter_id, "site", item, "site").map(Value::String));
+            if !m.contains_key("siteId") { return None; }
+            put(&mut m, "vid", item.get("vid").cloned());
+            put(&mut m, "name", txt("name").or_else(|| item.get("vid")
+                .and_then(|v| v.as_i64()).map(|v| json!(format!("vlan-{v}")))));
+            put(&mut m, "description", txt("description"));
+        }
+        "device" => {
+            put(&mut m, "siteId", netsot_ref(e, adapter_id, "site", item, "site").map(Value::String));
+            if !m.contains_key("siteId") { return None; }
+            put(&mut m, "name", txt("name"));
+            put(&mut m, "role", refname("role"));
+            put(&mut m, "model", refname("device_type"));
+            put(&mut m, "serial", txt("serial"));
+            put(&mut m, "managementIp", item.get("primary_ip")
+                .and_then(|r| ext_str(r, &["natural_key"]))
+                .map(|a| json!(strip_len(&a))));
+            put(&mut m, "description", txt("description"));
+        }
+        "interface" => {
+            put(&mut m, "deviceId", netsot_ref(e, adapter_id, "device", item, "device").map(Value::String));
+            if !m.contains_key("deviceId") { return None; }
+            put(&mut m, "name", txt("name"));
+            put(&mut m, "type", txt("type"));
+            put(&mut m, "enabled", item.get("enabled").cloned());
+            put(&mut m, "mtu", item.get("mtu").cloned()
+                .filter(|v| v.as_i64().map(|n| n >= 68).unwrap_or(false)));
+            put(&mut m, "mac", txt("mac_address"));
+            put(&mut m, "vlanId", netsot_ref(e, adapter_id, "vlan", item, "vlan").map(Value::String));
+            put(&mut m, "description", txt("description"));
+        }
+        "prefix" => {
+            put(&mut m, "cidr", txt("prefix"));
+            put(&mut m, "siteId", netsot_ref(e, adapter_id, "site", item, "site").map(Value::String));
+            put(&mut m, "vlanId", netsot_ref(e, adapter_id, "vlan", item, "vlan").map(Value::String));
+            put(&mut m, "description", txt("description"));
+        }
+        "ip" => {
+            put(&mut m, "address", ext_str(item, &["address"])
+                .map(|a| json!(strip_len(&a))));
+            put(&mut m, "interfaceId", netsot_ref(e, adapter_id, "interface", item, "assigned_interface").map(Value::String));
+            put(&mut m, "dnsName", txt("dns_name"));
+            put(&mut m, "description", txt("description"));
+        }
+        _ => return None,
+    }
+    if let Some(st) = netbox_status(item) { m.insert("status".into(), json!(st)); }
+    Some(m)
+}
 fn natural_match(e: &Engine, kind: &str, m: &Map<String, Value>) -> Option<String> {
     let g = |k: &str| m.get(k).and_then(|v| v.as_str()).map(|x| x.to_string());
     let q = |sql: &str, args: Vec<String>| -> Option<String> {
@@ -1005,16 +1112,16 @@ fn fetch_pages(e: &Engine, cfg: &AdapterCfg, first_path: &str)
     Err(ApiError::validation("NetBox pagination page cap exceeded (50)"))
 }
 
-fn sync_netbox(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+fn sync_adapter(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let ctx = require(e, p, "adapter.sync", PERM_WRITE)?;
     reject_unknown(p, &["id"])?;
     if !ctx.has("sot:write") {
         return Err(ApiError::denied("adapter.sync requires sot:write (draft import)"));
     }
     let cfg = adapter_cfg(e, &req(p, "id")?)?;
-    if cfg.ty != "netbox" {
+    if cfg.ty != "netbox" && cfg.ty != "netsot" {
         return Err(ApiError::validation(format!(
-            "sync is not supported for {} in T3 (NetBox read sync only; health/connection only for other types)", cfg.ty)));
+            "sync is not supported for {} (NetBox + netsot read sync only; health/connection only for other types)", cfg.ty)));
     }
     if !cfg.enabled {
         return Err(ApiError::validation("adapter is disabled; enable it before sync"));
@@ -1043,18 +1150,63 @@ fn sync_netbox(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     };
     // Fetch everything first: a fetch failure changes nothing and
     // never marks bindings missing.
-    const ENDPOINTS: &[(&str, &str)] = &[
-        ("vrf", "/api/ipam/vrfs/"), ("site", "/api/dcim/sites/"),
-        ("vlan", "/api/ipam/vlans/"), ("device", "/api/dcim/devices/"),
-        ("interface", "/api/dcim/interfaces/"), ("prefix", "/api/ipam/prefixes/"),
-        ("ip", "/api/ipam/ip-addresses/"),
-    ];
+    let mut vendor = cfg.ty.clone();
     let mut fetched: Vec<(&str, Vec<Value>)> = Vec::new();
-    for (kind, path) in ENDPOINTS {
-        match fetch_pages(e, &cfg, path) {
-            Ok(items) => fetched.push((kind, items)),
-            Err(err) => {
-                return finish(e, "failed", &json!({"seen": 0}), Some(&err.message));
+    if cfg.ty == "netsot" {
+        // #99: vendor identity from /health (best effort, honest
+        // fallback = "netsot"); entities fetched ALL before any
+        // write, completeness != complete aborts (partial reads
+        // never reconcile/import).
+        if let Ok((200, h)) = http_get(e, &cfg, "/health", 10) {
+            for k in ["registry_id", "product", "vendor", "instance_id", "adapter"] {
+                if let Some(v) = h.get("adapter").and_then(|a| a.get(k))
+                    .and_then(|v| v.as_str()).filter(|x| !x.is_empty()) {
+                    vendor = v.to_string(); break;
+                }
+            }
+        }
+        const NETSOT: &[(&str, &str)] = &[
+            ("site", "site"), ("vlan", "vlan"), ("device", "device"),
+            ("interface", "interface"), ("prefix", "prefix"), ("ip", "ipaddress"),
+        ];
+        for (kind, entity) in NETSOT {
+            let path = format!("/entities/{entity}?limit=1000");
+            match http_get(e, &cfg, &path, 30) {
+                Ok((200, body)) => {
+                    let completeness = body.get("completeness")
+                        .and_then(|v| v.as_str()).unwrap_or("unknown");
+                    if completeness != "complete" {
+                        return finish(e, "failed", &json!({"seen": 0,
+                            "source": "netsot", "vendor": vendor}),
+                            Some(&format!("netsot {entity} completeness={completeness}: partial read aborted, nothing imported")));
+                    }
+                    match body.get("items").and_then(|v| v.as_array()).cloned() {
+                        Some(items) if items.len() <= 10_000 => fetched.push((kind, items)),
+                        _ => return finish(e, "failed", &json!({"seen": 0,
+                            "source": "netsot", "vendor": vendor}),
+                            Some(&format!("netsot {entity}: items[] missing or over cap"))),
+                    }
+                }
+                Ok((code, _)) => return finish(e, "failed", &json!({"seen": 0,
+                    "source": "netsot", "vendor": vendor}),
+                    Some(&format!("netsot GET {path} -> HTTP {code}"))),
+                Err(err) => return finish(e, "failed", &json!({"seen": 0,
+                    "source": "netsot", "vendor": vendor}), Some(&err.message)),
+            }
+        }
+    } else {
+        const ENDPOINTS: &[(&str, &str)] = &[
+            ("vrf", "/api/ipam/vrfs/"), ("site", "/api/dcim/sites/"),
+            ("vlan", "/api/ipam/vlans/"), ("device", "/api/dcim/devices/"),
+            ("interface", "/api/dcim/interfaces/"), ("prefix", "/api/ipam/prefixes/"),
+            ("ip", "/api/ipam/ip-addresses/"),
+        ];
+        for (kind, path) in ENDPOINTS {
+            match fetch_pages(e, &cfg, path) {
+                Ok(items) => fetched.push((kind, items)),
+                Err(err) => {
+                    return finish(e, "failed", &json!({"seen": 0}), Some(&err.message));
+                }
             }
         }
     }
@@ -1064,10 +1216,13 @@ fn sync_netbox(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     for (kind, items) in &fetched {
         for item in items {
             seen += 1;
-            let Some(external_id) = ext_id(item, &["id"]) else {
+            let external_id = if cfg.ty == "netsot" {
+                netsot_external_id(kind, item)
+            } else { ext_id(item, &["id"]) };
+            let Some(external_id) = external_id else {
                 skipped += 1; continue;
             };
-            let Some(fields) = map_netbox(e, &cfg.id, kind, item) else {
+            let Some(fields) = (if cfg.ty == "netsot" { map_netsot(e, &cfg.id, kind, item) } else { map_netbox(e, &cfg.id, kind, item) }) else {
                 skipped += 1;
                 if errors.len() < 20 {
                     errors.push(format!("{kind} {external_id}: parent not imported, skipped"));
@@ -1116,6 +1271,20 @@ fn sync_netbox(e: &Engine, p: &Value) -> Result<Value, ApiError> {
                     "SELECT id FROM adapter_bindings WHERE adapter_id=?1 AND external_type=?2 AND external_id=?3",
                     params![cfg.id, kind, external_id], |r| r.get(0))?;
                 seen_bindings.push(bid);
+                // #99 M0 source-scoped custom fields: netsot
+                // custom_fields land ONLY in observed/provenance
+                // sidecar as custom.<key> (source adapter:<slug>);
+                // Molecule desired customFields are never touched.
+                if cfg.ty == "netsot" {
+                    if let Some(cf) = item.get("custom_fields").and_then(|v| v.as_object()) {
+                        for (k, v) in cf {
+                            if !v.is_null() {
+                                sidecar(e, &ctx, &cfg, kind, &entity_id,
+                                        &external_id, &format!("custom.{k}"), v)?;
+                            }
+                        }
+                    }
+                }
                 for (field, value) in &fields {
                     sidecar(e, &ctx, &cfg, kind, &entity_id, &external_id, field, value)?;
                     let desired_v = desired.get(field).cloned().unwrap_or(Value::Null);
@@ -1162,7 +1331,8 @@ fn sync_netbox(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             }
         }
     }
-    finish(e, "completed", &json!({"seen": seen, "createdDraft": created,
+    finish(e, "completed", &json!({"source": cfg.ty, "vendor": vendor,
+        "seen": seen, "createdDraft": created,
         "matched": matched, "conflicts": conflicts, "missing": missing,
         "skipped": skipped, "errors": errors}), None)
 }
@@ -1247,7 +1417,7 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
         "adapter.update" => update(e, p),
         "adapter.delete" => delete(e, p),
         "adapter.health.check" => health_check(e, p),
-        "adapter.sync" => sync_netbox(e, p),
+        "adapter.sync" => sync_adapter(e, p),
         "adapter.binding.list" => {
             require(e, p, method, PERM_READ)?;
             reject_unknown(p, &["adapterId", "limit"])?;
@@ -1344,5 +1514,9 @@ mod tests {
         assert!(validate_health_path("//evil.example/x").is_err());
         assert!(validate_health_path("/../etc").is_err());
         assert!(validate_health_path("/api/status/").is_ok());
+        // #99 netsot external id fallback
+        assert_eq!(netsot_external_id("site", &json!({"slug":"pune"})).unwrap(), "site:pune");
+        assert_eq!(netsot_external_id("device", &json!({"external_id":"d1"})).unwrap(), "d1");
+        assert!(netsot_external_id("prefix", &json!({})).is_none());
     }
 }

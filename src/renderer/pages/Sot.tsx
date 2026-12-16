@@ -79,6 +79,29 @@ export function SotPage({ tab = "site" }: { tab?: string }) {
   const [busy, setBusy] = useState(false);
   const [extra, setExtra] = useState<Row[]>([]); // custom fields / tags / snapshots / conflicts
   const [extra2, setExtra2] = useState<Row[]>([]);
+  const [sources, setSources] = useState<Row[]>([]); // #99 netsot/netbox sync sources
+  const loadSources = useCallback(async () => {
+    const res = await call("adapterList", { limit: 100 });
+    if (!res.ok) { setSources([]); return; }
+    const out: Row[] = [];
+    for (const a of res.data.items.filter((x: Row) => x.type === "netsot" || x.type === "netbox")) {
+      const runs = await call("adapterSyncRunList", { adapterId: a.id, limit: 1 });
+      out.push({ ...a, lastRun: runs.ok ? runs.data.items[0] : null });
+    }
+    setSources(out);
+  }, []);
+  useEffect(() => { void loadSources(); }, [loadSources]);
+  const syncSource = async (a: Row) => {
+    setBusy(true);
+    const res = await call("adapterSync", { id: a.id });
+    setBusy(false);
+    if (!res.ok) { toast.error(safeError(res.error.code)); return; }
+    const c = res.data.counts ?? {};
+    if (res.data.status === "completed")
+      toast.success(`Sync ${a.name}: seen ${c.seen ?? 0}, new draft ${c.createdDraft ?? 0}, conflicts ${c.conflicts ?? 0}`);
+    else toast.error(`Sync failed: ${res.data.error ?? "unknown"}`);
+    await loadSources(); await load(); await loadRefs();
+  };
 
   const cfg = useMemo(() => ENTITIES.find((e) => e.kind === active), [active]);
 
@@ -166,6 +189,25 @@ export function SotPage({ tab = "site" }: { tab?: string }) {
     <div>
       <PageHeader title="Source of Truth"
         description="Canonical desired state for sites, devices and IPAM. Observed/external values land in the sidecar (Conflicts) and never overwrite desired state. Draft records are unreviewed (e.g. migrated inventory)." />
+      <Card>
+        <h2>External SoT sources — netsot normalize (#99)</h2>
+        <p>Any-vendor data via netsot canonical API (or NetBox) syncs here as draft + provenance;
+          governed desired fields are never silently overwritten — drift becomes a conflict. Vendor custom fields are source-scoped (Conflicts sidecar, custom.*), never Molecule custom fields.</p>
+        {sources.length === 0
+          ? <EmptyState title="No netsot/NetBox source yet" description="Create a netsot adapter on the Adapters page (base URL of netsot API), then Sync here." />
+          : <table className="data-table"><thead><tr>
+              <th>Source</th><th>Vendor</th><th>Last sync</th><th>Counts (seen/new/conflicts/missing)</th><th />
+            </tr></thead><tbody>
+              {sources.map((a) => { const c = a.lastRun?.counts ?? {}; return (
+                <tr key={a.id}>
+                  <td>{a.name}<br /><small>{a.type} · <code>{a.slug}</code></small></td>
+                  <td>{c.vendor ?? a.type}</td>
+                  <td>{a.lastSyncAt ?? "never"}{a.lastSyncStatus ? <> <Badge tone={a.lastSyncStatus === "completed" ? "muted" : "warning"}>{a.lastSyncStatus}</Badge></> : null}</td>
+                  <td>{a.lastRun ? `${c.seen ?? 0}/${c.createdDraft ?? 0}/${c.conflicts ?? 0}/${c.missing ?? 0}` : "—"}</td>
+                  <td>{canWrite ? <Button variant="primary" loading={busy} onClick={() => void syncSource(a)}>Sync</Button> : null}</td>
+                </tr>); })}
+            </tbody></table>}
+      </Card>
       <div role="tablist" aria-label="SoT sections" style={{ display: "flex", gap: 6, flexWrap: "wrap", margin: "12px 0" }}>
         {tabs.map(([id, label]) => (
           <Button key={id} variant={active === id ? "primary" : "secondary"} onClick={() => setActive(id)}>{label}</Button>

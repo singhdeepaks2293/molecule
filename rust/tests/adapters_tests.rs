@@ -109,7 +109,31 @@ impl Fixture {
                 let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
                 let ver = *v.lock().unwrap();
                 let (code, body) = if path == "/health" {
-                    (200, json!({"ok": true}))
+                    (200, json!({"status":"ok","adapter":{"registry_id":"nautobot","instance_id":"fx"},"model_version":"0.1.0"}))
+                } else if path.starts_with("/entities/") {
+                    // #99 netsot canonical fixture; ver==3 => partial
+                    let comp = if ver == 3 { "partial" } else { "complete" };
+                    let items = if path.starts_with("/entities/site") {
+                        json!([{"external_id":"s1","name":"Mumbai","slug":"mumbai","status":"active"}])
+                    } else if path.starts_with("/entities/vlan") {
+                        json!([{"external_id":"v1","vid":20,"name":"voice","status":"active",
+                            "site":{"entity_type":"site","external_id":"s1","natural_key":"mumbai"}}])
+                    } else if path.starts_with("/entities/device") {
+                        json!([{"external_id":"d1","name":"sw2","serial":"SN2","status":"active",
+                            "site":{"entity_type":"site","external_id":"s1","natural_key":"mumbai"},
+                            "role":{"entity_type":"role","natural_key":"core"},"custom_fields":{"owner":"netops"}}])
+                    } else if path.starts_with("/entities/interface") {
+                        json!([{"external_id":"i1","name":"Gi2","type":"1000base-t","enabled":true,"mtu":1500,
+                            "device":{"entity_type":"device","external_id":"d1","natural_key":"sw2"},
+                            "vlan":{"entity_type":"vlan","external_id":"v1","natural_key":"voice"}}])
+                    } else if path.starts_with("/entities/prefix") {
+                        json!([{"external_id":"p1","prefix":"10.20.0.0/24","status":"active",
+                            "site":{"entity_type":"site","external_id":"s1","natural_key":"mumbai"}}])
+                    } else if path.starts_with("/entities/ipaddress") {
+                        json!([{"external_id":"ip1","address":"10.20.0.1/24","status":"active","dns_name":"sw2.example",
+                            "assigned_interface":{"entity_type":"interface","external_id":"i1","natural_key":"Gi2"}}])
+                    } else { json!([]) };
+                    (200, json!({"items":items,"completeness":comp,"total_count":1}))
                 } else if !auth_ok {
                     (403, json!({"detail": "bad token"}))
                 } else if path.starts_with("/api/status/") {
@@ -183,7 +207,7 @@ fn adapters_t3_e2e() {
     let secret_id = secret["id"].as_str().unwrap().to_string();
 
     let types = e.ok("adapter.type.list", json!({"sessionId":ro}));
-    assert_eq!(types["items"].as_array().unwrap().len(), 8);
+    assert_eq!(types["items"].as_array().unwrap().len(), 9);
     // SSRF + plaintext + admin-flag gates
     e.err("adapter.create", json!({"sessionId":admin,"slug":"nb","name":"NetBox","type":"netbox",
         "baseUrl":fx.base(),"vaultRef":secret_id}));
@@ -274,6 +298,40 @@ fn adapters_t3_e2e() {
     let bindings2 = e.ok("adapter.binding.list", json!({"sessionId":ro,"adapterId":nb_id}));
     assert!(bindings2["items"].as_array().unwrap().iter()
         .any(|b| b["entityType"] == "ip" && b["state"] == "missing"));
+
+    // #99 netsot sync: canonical normalize into SoT, provenance, partial abort
+    let ns = e.ok("adapter.create", json!({"sessionId":admin,"slug":"ns1","name":"netsot Nautobot",
+        "type":"netsot","baseUrl":fx.base(),"authScheme":"none","allowPrivateNetwork":true}));
+    let ns_id = ns["id"].as_str().unwrap().to_string();
+    let nrun = e.ok("adapter.sync", json!({"sessionId":op,"id":ns_id}));
+    assert_eq!(nrun["status"], "completed", "{nrun}");
+    assert_eq!(nrun["counts"]["source"], "netsot");
+    assert_eq!(nrun["counts"]["vendor"], "nautobot", "{nrun}");
+    assert_eq!(nrun["counts"]["createdDraft"], 6, "{nrun}");
+    let devs = e.ok("sot.device.list", json!({"sessionId":op}));
+    let sw2 = devs["items"].as_array().unwrap().iter()
+        .find(|d| d["name"] == "sw2").expect("sw2 imported");
+    assert_eq!(sw2["status"], "draft");
+    assert_eq!(sw2["role"], "core");
+    let obs = e.ok("sot.observed.list", json!({"sessionId":op,
+        "entityType":"device","entityId":sw2["id"],"field":"role"}));
+    assert!(obs["items"].as_array().unwrap().iter()
+        .any(|o| o["sourceSystem"] == "adapter:ns1"), "{obs}");
+    // source-scoped CF: observed only, desired customFields untouched
+    let cf = e.ok("sot.observed.list", json!({"sessionId":op,
+        "entityType":"device","entityId":sw2["id"],"field":"custom.owner"}));
+    assert!(cf["items"].as_array().unwrap().iter()
+        .any(|o| o["value"] == "netops" && o["sourceSystem"] == "adapter:ns1"), "{cf}");
+    assert_eq!(sw2["customFields"], json!({}));
+    // idempotent re-sync: no new drafts, governed desired untouched
+    let nrun2 = e.ok("adapter.sync", json!({"sessionId":op,"id":ns_id}));
+    assert_eq!(nrun2["counts"]["createdDraft"], 0, "{nrun2}");
+    // partial completeness aborts, imports nothing
+    *fx.version.lock().unwrap() = 3;
+    let nrun3 = e.ok("adapter.sync", json!({"sessionId":op,"id":ns_id}));
+    assert_eq!(nrun3["status"], "failed", "{nrun3}");
+    assert!(nrun3["error"].as_str().unwrap().contains("partial"), "{nrun3}");
+    *fx.version.lock().unwrap() = 2;
 
     // REST read-only scope
     e.ok("api.posture.set", json!({"sessionId":admin,"surface":"api","enabled":true}));
