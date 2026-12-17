@@ -222,6 +222,9 @@ impl Fixture {
         operation_state: &str,
         terminal: bool,
     ) {
+        let schema_version: i64 = self.db().query_row(
+            "SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0),
+        ).unwrap();
         let mut obj = json!({
             "format": "molecule-startup-attestation",
             "version": 1,
@@ -239,7 +242,7 @@ impl Fixture {
                 "operationId": operation_id,
                 "operationState": operation_state,
                 "operationTerminal": terminal,
-                "schemaVersion": 30,
+                "schemaVersion": schema_version,
                 "instanceId": self.instance_id,
                 "source": "signed-status",
                 "observedAt": "2026-12-07T00:00:00Z"
@@ -335,16 +338,17 @@ impl Drop for Fixture {
 fn fresh_then_adopted_normal_startup() {
     let mut fx = Fixture::new();
     fx.bootstrap();
-    // Data exists, no adoption evidence: adopted-or-unknown, gated.
+    // Data + admin exist, zero adoption evidence: unadopted manual
+    // compose deployment, restart stays ungated (decision fresh).
     {
         let mut engine = fx.spawn();
-        assert_eq!(
-            engine.err_code(
-                "auth.login",
-                json!({"username": "admin", "password": "correct-horse-battery"})
-            ),
-            "MAINTENANCE_MODE"
+        let login = engine.ok(
+            "auth.login",
+            json!({"username": "admin", "password": "correct-horse-battery"}),
         );
+        let session = login["sessionId"].as_str().unwrap().to_string();
+        let status = engine.ok("update.status", json!({"sessionId": session}));
+        assert_eq!(status["deployment"]["gate"]["decision"], "fresh");
         engine.kill();
     }
     fx.adopt_normal();

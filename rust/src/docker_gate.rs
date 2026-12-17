@@ -1187,34 +1187,21 @@ fn evaluate(
         return state;
     }
     if !control.any_evidence {
-        if allow_fresh && !data_is_present && !db.present {
+        if allow_fresh {
+            // Zero control evidence = never adopted. Manual compose
+            // deployment: restart/rebuild must stay ungated even
+            // with admin/data/update history in DB. Self-update
+            // unavailable until adoption; partial evidence below
+            // (any_evidence) stays gated inconsistent.
+            let _ = data_is_present;
             state.decision = GateDecision::Fresh;
             reasons.push(
-                "fresh deployment: no adoption evidence and empty data volume; first-install initialization only, updates unavailable until adoption"
-                    .to_string(),
-            );
-        } else if allow_fresh && !data_is_present {
-            state.decision = GateDecision::Fresh;
-            reasons.push("fresh deployment (unadopted)".to_string());
-        } else if allow_fresh
-            && db.error.is_none()
-            && db.user_count == Some(0)
-            && db.update_operation_count == Some(0)
-            && db.latest_operation_id.is_none()
-        {
-            // #104: restarted before first admin (e.g. port change).
-            // Data volume exists but DB proves nothing was ever set
-            // up and no update ever ran: still fresh unadopted.
-            // Adopted deployments have users and/or update
-            // operations, so losing control evidence stays gated.
-            state.decision = GateDecision::Fresh;
-            reasons.push(
-                "fresh deployment (unadopted): no adoption evidence, no users, no update operations; restart before first admin"
+                "unadopted deployment: zero adoption evidence; manual compose updates only, self-update unavailable until adoption"
                     .to_string(),
             );
         } else {
             reasons.push(
-                "adoption evidence missing on a deployment with existing data (adopted-or-unknown, never fresh)"
+                "adoption evidence lost while running (was adopted/fresh, now zero evidence); fail closed gated"
                     .to_string(),
             );
         }
@@ -2215,10 +2202,11 @@ mod tests {
         assert!(parse_attestation(raw.as_bytes(), None).is_err());
     }
     #[test]
-    fn fresh_restart_before_first_admin_stays_fresh() {
-        // #104 regression: fresh Docker install restarted (port
-        // change) before first admin: data present, zero control
-        // evidence, DB has no users / no update operations.
+    fn unadopted_restart_with_admin_data_stays_fresh() {
+        // Prod regression: unadopted compose deployment with admin
+        // + data, restart/rebuild -> gated sign-in refused. Zero
+        // control evidence must stay ungated regardless users/ops;
+        // partial evidence stays gated.
         let control = |any: bool| ControlEvidence {
             dir: None,
             dir_error: None,
@@ -2241,16 +2229,15 @@ mod tests {
             update_operation_count: ops,
             error: None,
         };
-        let state = evaluate(control(false), true, db(Some(0), Some(0)), true);
-        assert_eq!(state.decision, GateDecision::Fresh, "{:?}", state.reasons);
-        // Existing users (adopted-or-unknown losing evidence): gated.
-        let state = evaluate(control(false), true, db(Some(1), Some(0)), true);
+        for (users, ops) in [(Some(0), Some(0)), (Some(1), Some(0)), (Some(3), Some(2)), (None, None)] {
+            let state = evaluate(control(false), true, db(users, ops), true);
+            assert_eq!(state.decision, GateDecision::Fresh, "{users:?}/{ops:?} {:?}", state.reasons);
+        }
+        // Partial/adopted evidence inconsistent: gated.
+        let state = evaluate(control(true), true, db(Some(1), Some(0)), true);
         assert_eq!(state.decision, GateDecision::GatedInconsistent);
-        // Update history: gated.
-        let state = evaluate(control(false), true, db(Some(0), Some(2)), true);
-        assert_eq!(state.decision, GateDecision::GatedInconsistent);
-        // Unknown counts: gated, never guessed fresh.
-        let state = evaluate(control(false), true, db(None, None), true);
+        // Evidence lost while running (allow_fresh=false): gated.
+        let state = evaluate(control(false), true, db(Some(1), Some(0)), false);
         assert_eq!(state.decision, GateDecision::GatedInconsistent);
     }
 

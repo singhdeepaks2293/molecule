@@ -119,7 +119,8 @@ idempotent and the health deadline is not extended by restarts.
 | rolling_back | Complete rollback from journal; previous cannot start → `recovery`, gate stays. |
 | Schema beyond previous, no verified backup | `recovery`. DB intact, gate set, candidate gated for inspection. Never force a downgrade. |
 | Journal unavailable / chain broken / attestation mismatch | Gate + `recovery` attestation; operator reconciliation. Neither journal nor attestation is rewritten to match the other. |
-| Existing data, marker/attestation missing | Gated `recovery`; never fresh-install over data. |
+| Existing data, zero control evidence (never adopted) | Ungated unadopted (`fresh`); manual compose updates only, self-update unavailable until adoption. |
+| Existing data, partial control evidence (marker/attestation/key/gate some present, inconsistent) | Gated `recovery`; never fresh-install over data. |
 
 Restore is atomic (trusted helper, networkless): verified backup →
 temp file on the data volume → hash + integrity/FK re-check → fsync →
