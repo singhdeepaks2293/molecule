@@ -17,7 +17,7 @@ insecure-http flags). Token scope: `adapter:read` only —
 write/admin are never token-grantable, so a token can never
 trigger outbound requests. REST: `GET /api/v1/adapters`,
 `GET /api/v1/adapters/{id}` (adapter:read). Schema v44,
-79 permissions, 12 `adapter.*` RPC methods (+14 `adapter.itsm.*`, #100/#101; +5 `adapter.cron.*` scheduled sync, #102 — see 26-adapter-cron.md, Cron Tasks tab).
+79 permissions, 12 `adapter.*` RPC methods (+14 `adapter.itsm.*`, #100/#101; +5 `adapter.cron.*` scheduled sync, #102 — see 26-adapter-cron.md, Cron Tasks tab; +5 `adapter.webhook.*` webhook pull, #103 — see 27-adapter-webhook.md).
 
 ## Credentials (vault refs only)
 

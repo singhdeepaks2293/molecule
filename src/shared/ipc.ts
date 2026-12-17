@@ -1175,6 +1175,10 @@ export type MoleculeMethod =
   | "adapter.cron.update"
   | "adapter.cron.delete"
   | "adapter.cron.runNow"
+  | "adapter.webhook.get"
+  | "adapter.webhook.createOrRotate"
+  | "adapter.webhook.disable"
+  | "adapter.webhook.test"
   | "config.varSet.list"
   | "config.varSet.create"
   | "config.varSet.update"
@@ -1983,6 +1987,10 @@ export interface MoleculeApi {
   adapterCronUpdate(req: any): Promise<ApiResult<any>>;
   adapterCronDelete(req: any): Promise<ApiResult<any>>;
   adapterCronRunNow(req: any): Promise<ApiResult<any>>;
+  adapterWebhookGet(req: any): Promise<ApiResult<any>>;
+  adapterWebhookCreateOrRotate(req: any): Promise<ApiResult<any>>;
+  adapterWebhookDisable(req: any): Promise<ApiResult<any>>;
+  adapterWebhookTest(req: any): Promise<ApiResult<any>>;
   configVarSetList(req: any): Promise<ApiResult<any>>;
   configVarSetCreate(req: any): Promise<ApiResult<any>>;
   configVarSetUpdate(req: any): Promise<ApiResult<any>>;

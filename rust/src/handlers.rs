@@ -728,6 +728,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "adapter.itsm.wiring.create","adapter.itsm.wiring.list","adapter.itsm.wiring.delete",
     "adapter.itsm.trigger.list","adapter.itsm.trigger.decide","adapter.itsm.trigger.tick",
     "adapter.cron.list","adapter.cron.create","adapter.cron.update","adapter.cron.delete","adapter.cron.runNow",
+    "adapter.webhook.get","adapter.webhook.createOrRotate","adapter.webhook.disable","adapter.webhook.test","adapter.webhook.receive",
     // Config #83 T4 (11 methods; docs/schema/14-config.md)
     "config.varSet.list","config.varSet.create","config.varSet.update",
     "config.varSet.delete","config.render.create","config.render.list",

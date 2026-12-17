@@ -875,6 +875,10 @@ export interface RendererApi {
   adapterCronUpdate(req?: any): Promise<ApiResult<any>>;
   adapterCronDelete(req?: any): Promise<ApiResult<any>>;
   adapterCronRunNow(req?: any): Promise<ApiResult<any>>;
+  adapterWebhookGet(req?: any): Promise<ApiResult<any>>;
+  adapterWebhookCreateOrRotate(req?: any): Promise<ApiResult<any>>;
+  adapterWebhookDisable(req?: any): Promise<ApiResult<any>>;
+  adapterWebhookTest(req?: any): Promise<ApiResult<any>>;
   configVarSetList(req?: any): Promise<ApiResult<any>>;
   configVarSetCreate(req?: any): Promise<ApiResult<any>>;
   configVarSetUpdate(req?: any): Promise<ApiResult<any>>;
@@ -3449,6 +3453,10 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     adapterCronUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterCronUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterCronDelete: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterCronDelete({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterCronRunNow: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterCronRunNow({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterWebhookGet: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterWebhookGet({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterWebhookCreateOrRotate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterWebhookCreateOrRotate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterWebhookDisable: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterWebhookDisable({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterWebhookTest: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterWebhookTest({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

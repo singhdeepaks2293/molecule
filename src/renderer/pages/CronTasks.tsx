@@ -12,6 +12,9 @@ import { useToast } from "../lib/toast";
  * adapters (NetBox, netsot, itsm-bridge) can be scheduled.
  * Creating/editing/deleting/running needs adapter:admin; the
  * engine enforces it, this page only presents.
+ * #103: a per-adapter webhook (Adapters page) pulls sync as
+ * soon as data changes; cron here is the fallback if a webhook
+ * ping is missed — keep both.
  */
 type Row = Record<string, any>;
 const api = () => getApi() as any;
@@ -123,7 +126,7 @@ export function CronTasksPage() {
   return (
     <div>
       <PageHeader title="Cron Tasks"
-        description="Schedule adapter sync automatically. Pick an adapter and a time pattern; Molecule runs the same sync as the Sync now button, at that time, again and again. Times are UTC. Sync now on the Adapters page still works by hand any time." />
+        description="Schedule adapter sync automatically. Pick an adapter and a time pattern; Molecule runs the same sync as the Sync now button, at that time, again and again. Times are UTC. A webhook (Adapters page → Webhook pull) syncs as soon as data changes; cron is the fallback if a ping is missed — keep both. Sync now still works by hand any time." />
       {error ? <ErrorState title="Could not load" description={error} />
         : loading ? <LoadingState /> : (
         <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", gap: 16, alignItems: "start" }}>
@@ -142,7 +145,12 @@ export function CronTasksPage() {
                   <tr key={c.id}>
                     <td>{c.name}<br />
                       <small>{show(c.adapterName)} · <code>{show(c.adapterSlug)}</code>
-                        {" "}({show(c.adapterType)})</small></td>
+                        {" "}({show(c.adapterType)})
+                        {c.webhookEnabled
+                          ? <><br />webhook on · last ping {show(c.webhookLastReceivedAt)}</>
+                          : c.webhookEnabled === false
+                            ? <><br />webhook disabled</> : null}
+                      </small></td>
                     <td><code>{c.cronExpr}</code></td>
                     <td>{c.enabled ? show(c.nextRunAt) : "paused"}</td>
                     <td>{c.lastRunAt

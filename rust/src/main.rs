@@ -630,6 +630,10 @@ fn main() {
     // minute-aligned UTC and claim-guarded against double runs.
     let mut last_cron_tick = std::time::Instant::now()
         - std::time::Duration::from_secs(15);
+    // #103 adapter webhook pull: due-sync check every 2 s so the
+    // 10 s debounce stays near-real-time (claim-guarded, gated).
+    let mut last_webhook_tick = std::time::Instant::now()
+        - std::time::Duration::from_secs(2);
     // Poll loop: stdin + listener fds + client fds. SIGTERM/SIGINT
     // set SHUTDOWN. Stdin EOF shuts down only when no sockets are
     // configured (Electron stdio); with sockets the engine serves
@@ -681,6 +685,13 @@ fn main() {
             let out = adapters::cron_scheduler_tick(&engine);
             if out["ran"].as_i64().unwrap_or(0) > 0 {
                 info!(cron = %out, "adapter sync cron tick");
+            }
+        }
+        if last_webhook_tick.elapsed() >= std::time::Duration::from_secs(2) {
+            last_webhook_tick = std::time::Instant::now();
+            let out = adapters::webhook_scheduler_tick(&engine);
+            if out["ran"].as_i64().unwrap_or(0) > 0 {
+                info!(webhook = %out, "adapter webhook sync tick");
             }
         }
         if ready == 0 {

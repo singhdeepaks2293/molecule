@@ -72,6 +72,9 @@ export function AdaptersPage() {
   const [staged, setStaged] = useState<Row[]>([]);
   const [commentBody, setCommentBody] = useState("");
   // #101 auto-trigger wiring form + tables
+  // #103 webhook pull card (secret shown once, then cleared)
+  const [webhook, setWebhook] = useState<Row | null>(null);
+  const [webhookSecret, setWebhookSecret] = useState("");
   const [wirings, setWirings] = useState<Row[]>([]);
   const [triggers, setTriggers] = useState<Row[]>([]);
   const [wfDefId, setWfDefId] = useState("");
@@ -121,7 +124,7 @@ export function AdaptersPage() {
   }, [info, selected]);
 
   const open = useCallback(async (id: string) => {
-    const [ad, bd, rn, cf, tk, st, wr, tr] = await Promise.all([
+    const [ad, bd, rn, cf, tk, st, wr, tr, wh] = await Promise.all([
       call("adapterGet", { id }),
       call("adapterBindingList", { adapterId: id }),
       call("adapterSyncRunList", { adapterId: id }),
@@ -130,6 +133,7 @@ export function AdaptersPage() {
       call("adapterItsmApprovalList", { adapterId: id }),
       call("adapterItsmWiringList", { adapterId: id }),
       call("adapterItsmTriggerList", { adapterId: id }),
+      call("adapterWebhookGet", { adapterId: id }),
     ]);
     if (!ad.ok) { toast.error("Could not load adapter"); return; }
     const a = ad.data;
@@ -143,17 +147,19 @@ export function AdaptersPage() {
     });
     setBindings(items(bd)); setRuns(items(rn)); setConflicts(items(cf));
     setTickets(items(tk)); setStaged(items(st));
-    setWirings(items(wr)); setTriggers(items(tr)); clearCred();
+    setWirings(items(wr)); setTriggers(items(tr));
+    setWebhook(wh.ok ? wh.data : null); setWebhookSecret(""); clearCred();
   }, [toast]);
 
   const switchType = (t: string) => {
     setType(t); setSelected(null);
     setBindings([]); setRuns([]); setConflicts([]); setTickets([]); setStaged([]);
-    setWirings([]); setTriggers([]);
+    setWirings([]); setTriggers([]); setWebhook(null); setWebhookSecret("");
     setForm(blankForm(typeInfo.find((x) => x.type === t)));
   };
   const newAdapter = () => {
     setSelected(null); setBindings([]); setRuns([]); setConflicts([]); setTickets([]); setStaged([]);
+    setWebhook(null); setWebhookSecret("");
     setForm(blankForm(info));
   };
 
@@ -239,6 +245,32 @@ export function AdaptersPage() {
     act("adapterHealthCheck", { id: a.id }, `Health check done: ${a.name}`, a.id);
   const syncNow = (a: Row) =>
     act("adapterSync", { id: a.id }, `Sync finished: ${a.name}`, a.id);
+  const webhookUrl = webhook
+    ? `${window.location.origin.startsWith("http") ? window.location.origin : ""}${webhook.urlPath}`
+    : "";
+  const copyText = async (text: string, label: string) => {
+    try { await navigator.clipboard.writeText(text); toast.success(`${label} copied`); }
+    catch { toast.error(`Copy failed — select and copy the ${label} manually`); }
+  };
+  const webhookCreateOrRotate = async () => {
+    if (!selected || busy) return;
+    setBusy(true);
+    const res = await call("adapterWebhookCreateOrRotate", { adapterId: selected.id });
+    setBusy(false);
+    if (!res.ok) { toast.error(res.error?.message || "Engine refused"); return; }
+    setWebhook(res.data);
+    setWebhookSecret(res.data?.secret ?? "");
+    toast.success("Webhook secret created — copy it now, it is shown once");
+  };
+  const webhookAct = async (name: string, okMsg: string) => {
+    if (!selected || busy) return;
+    setBusy(true);
+    const res = await call(name, { adapterId: selected.id });
+    setBusy(false);
+    if (!res.ok) { toast.error(res.error?.message || "Engine refused"); return; }
+    setWebhook(res.data); setWebhookSecret("");
+    toast.success(okMsg);
+  };
   const resolve = (c: Row, resolution: "accept" | "keep") =>
     act("adapterConflictResolve", { id: c.id, resolution },
       resolution === "accept" ? "External value accepted" : "Desired value kept",
@@ -296,6 +328,53 @@ export function AdaptersPage() {
 
             {selected ? (
               <>
+                {(type === "netbox" || type === "netsot" || type === "itsm") ? (
+                <Card>
+                  <h2>Webhook pull {webhook?.configured
+                    ? <Badge tone={webhook.enabled ? "ok" : "muted"}>
+                        {webhook.enabled ? "enabled" : "disabled"}</Badge>
+                    : <Badge tone="muted">not configured</Badge>}</h2>
+                  <p><small>#103: the external system pings this URL when data changes;
+                    Molecule then pulls the same sync as Sync now (10-second debounce —
+                    many pings become one sync). Keep a Cron Task as fallback if a
+                    ping is missed. The secret is stored in the vault and shown
+                    <b> once</b> when created/rotated.</small></p>
+                  {webhook?.configured ? (<>
+                    <p>Webhook URL<br /><code>{webhookUrl}</code>{" "}
+                      <Button onClick={() => void copyText(webhookUrl, "Webhook URL")}>Copy URL</Button></p>
+                    <p><small>
+                      Last received: {show(webhook.lastReceivedAt)}
+                      {webhook.lastEventType ? <> · event {webhook.lastEventType}</> : null}
+                      {" "}· Status: <Badge tone={statusTone(webhook.lastStatus ?? "never")}>
+                        {webhook.lastStatus ?? "never"}</Badge>
+                      {webhook.pending ? <> · sync queued for {show(webhook.pendingDueAt)}</> : null}
+                      <br />Last webhook sync: {show(webhook.lastSyncAt)}
+                      {" "}· received {webhook.receivedCount ?? 0} · syncs {webhook.syncCount ?? 0}
+                      {webhook.lastError ? <><br />Error: {webhook.lastError}</> : null}
+                    </small></p>
+                  </>) : <p>No webhook yet. Create one, copy the URL + secret into
+                    {type === "netbox" ? " NetBox (Operations → Webhooks)"
+                      : type === "itsm" ? " itsm-bridge / ServiceNow (see docs — cloud PDI cannot reach LAN directly)"
+                      : " the external system"}, and changes will pull automatically.</p>}
+                  {webhookSecret ? (
+                    <p><b>Secret (shown once — copy now):</b><br />
+                      <code>{webhookSecret}</code>{" "}
+                      <Button onClick={() => void copyText(webhookSecret, "Secret")}>Copy secret</Button>{" "}
+                      <Button onClick={() => setWebhookSecret("")}>Hide</Button></p>
+                  ) : null}
+                  {canAdmin ? <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <Button variant="primary" loading={busy}
+                      onClick={() => void webhookCreateOrRotate()}>
+                      {webhook?.configured ? "Rotate secret" : "Create webhook"}</Button>
+                    {webhook?.configured && webhook.enabled ? <>
+                      <Button loading={busy} onClick={() => void webhookAct(
+                        "adapterWebhookTest", "Test event queued — sync in ~10 seconds")}>
+                        Send test event</Button>
+                      <Button loading={busy} onClick={() => void webhookAct(
+                        "adapterWebhookDisable", "Webhook disabled")}>Disable</Button>
+                    </> : null}
+                  </div> : <p><small>adapter:admin is required to create, rotate or disable the webhook.</small></p>}
+                </Card>) : null}
                 <Card>
                   <h2>Bindings ({bindings.length})</h2>
                   {bindings.length === 0 ? <p>No external bindings yet{(type === "netbox" || type === "netsot" || type === "itsm") ? " — run Sync now." : "."}</p>

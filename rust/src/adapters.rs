@@ -781,7 +781,10 @@ fn delete(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let cur = adapter_row(e, &req(p, "id")?)?;
     let id = cur["id"].as_str().unwrap_or_default().to_string();
     let old_ref = cur["vaultRef"].as_str().map(|x| x.to_string());
+    let webhook_ref = webhook_secret_ref(e, &id);
     crate::itsm::in_tx(e, |e| {
+        e.conn.execute("DELETE FROM adapter_webhook_events WHERE adapter_id=?1", params![id])?;
+        e.conn.execute("DELETE FROM adapter_webhooks WHERE adapter_id=?1", params![id])?;
         e.conn.execute("DELETE FROM adapter_sync_crons WHERE adapter_id=?1", params![id])?;
         e.conn.execute("DELETE FROM adapter_itsm_triggers WHERE adapter_id=?1", params![id])?;
         e.conn.execute("DELETE FROM adapter_itsm_wirings WHERE adapter_id=?1", params![id])?;
@@ -798,6 +801,11 @@ fn delete(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     })?;
     if let Some(prev) = old_ref.as_deref() {
         let _ = crate::vault::unbind(e, &ctx.username, prev, "adapter", &id);
+    }
+    if let Some(prev) = webhook_ref.as_deref() {
+        let _ = crate::vault::unbind(e, &ctx.username, prev,
+                                      "adapter-webhook", &id);
+        let _ = crate::vault::revoke_secret(e, &ctx.username, prev, None);
     }
     audit(e, &ctx, "adapter.delete", &id);
     Ok(json!({"deleted": true, "id": id}))
@@ -2558,7 +2566,7 @@ fn cron_next_str(expr: &CronExpr, from: chrono::DateTime<chrono::Utc>)
 }
 fn cron_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
     e.conn.query_row(
-        "SELECT c.id,c.adapter_id,a.slug,a.name,a.type,c.name,c.cron_expr,c.enabled,c.last_run_at,c.last_status,c.last_error,c.next_run_at,c.created_by,c.created_at,c.updated_by,c.updated_at FROM adapter_sync_crons c JOIN adapters a ON a.id=c.adapter_id WHERE c.id=?1",
+        "SELECT c.id,c.adapter_id,a.slug,a.name,a.type,c.name,c.cron_expr,c.enabled,c.last_run_at,c.last_status,c.last_error,c.next_run_at,c.created_by,c.created_at,c.updated_by,c.updated_at,w.enabled,w.last_received_at,w.last_status FROM adapter_sync_crons c JOIN adapters a ON a.id=c.adapter_id LEFT JOIN adapter_webhooks w ON w.adapter_id=c.adapter_id WHERE c.id=?1",
         params![id], |r| Ok(json!({
             "id":r.get::<_,String>(0)?,"adapterId":r.get::<_,String>(1)?,
             "adapterSlug":r.get::<_,String>(2)?,"adapterName":r.get::<_,String>(3)?,
@@ -2570,6 +2578,9 @@ fn cron_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
             "nextRunAt":r.get::<_,Option<String>>(11)?,
             "createdBy":r.get::<_,String>(12)?,"createdAt":r.get::<_,String>(13)?,
             "updatedBy":r.get::<_,String>(14)?,"updatedAt":r.get::<_,String>(15)?,
+            "webhookEnabled":r.get::<_,Option<i64>>(16)?.map(|x| x != 0),
+            "webhookLastReceivedAt":r.get::<_,Option<String>>(17)?,
+            "webhookLastStatus":r.get::<_,Option<String>>(18)?,
             "timezone":"UTC"})))
         .map_err(|_| ApiError::validation(format!("cron task not found: {id}")))
 }
@@ -2808,6 +2819,468 @@ pub fn cron_scheduler_tick(e: &Engine) -> Value {
     }
     json!({"due": due.len(), "ran": ran, "failed": failed})
 }
+
+
+// ---------------------------------------------------------------- #103 webhook pull
+/// Inbound webhook per adapter: the external system pings
+/// Molecule on change, Molecule pulls the same `adapter.sync`
+/// cron/manual run. Cron (#102) stays the fallback if a webhook
+/// is missed. The signing secret is generated here, stored ONLY
+/// in the vault (bound to consumer `adapter-webhook:<adapterId>`),
+/// shown ONCE in the create/rotate response, and never returned
+/// by get/list, logged, or audited. Verification is HMAC over
+/// the raw body: `X-Molecule-Signature: sha256=<hex>` (+
+/// `X-Molecule-Timestamp` unix seconds or RFC3339, ±5 min), or
+/// NetBox's native `X-Hook-Signature: <hex HMAC-SHA512>` (NetBox
+/// sends no timestamp; replay is then bounded by the dedupe
+/// table). Unknown adapter / no webhook / disabled / bad
+/// signature all fail with the same generic "webhook rejected".
+/// Valid events debounce/coalesce for 10 s per adapter (first
+/// event sets the due time; later events in the window join the
+/// same pending sync, they do not push it out), then the
+/// scheduler tick claims and runs the sync as `system:webhook`.
+/// The engine dispatch is single-threaded/serial, so a webhook
+/// sync can never overlap a cron or manual sync; the claim lease
+/// covers an engine crash mid-sync (expired lease is retried).
+pub const WEBHOOK_DEBOUNCE_SECS: i64 = 10;
+const WEBHOOK_TIMESTAMP_WINDOW_SECS: i64 = 300;
+const WEBHOOK_DEDUPE_RETENTION_SECS: i64 = 900;
+const WEBHOOK_BODY_CAP: usize = 1024 * 1024;
+
+fn webhook_rejected() -> ApiError {
+    ApiError::validation("webhook rejected")
+}
+fn webhook_system_ctx() -> SessionCtx {
+    SessionCtx {
+        id: "system:webhook".into(), username: "system:webhook".into(),
+        roles: vec!["webhook".into()],
+        permissions: vec![PERM_WRITE.into(), "sot:write".into()],
+        mfa_verified: true,
+    }
+}
+fn webhook_url_path(slug: &str) -> String {
+    format!("/webhooks/adapters/{slug}")
+}
+/// Row for GUI/RPC. Never carries the secret or its vault ref.
+fn webhook_row(e: &Engine, adapter: &Value) -> Result<Value, ApiError> {
+    let adapter_id = adapter["id"].as_str().unwrap_or_default();
+    let slug = adapter["slug"].as_str().unwrap_or_default();
+    let row = e.conn.query_row(
+        "SELECT enabled,pending,pending_due_at,last_received_at,last_event_type,last_status,last_error,last_sync_at,received_count,sync_count,created_by,created_at,updated_by,updated_at FROM adapter_webhooks WHERE adapter_id=?1",
+        params![adapter_id], |r| Ok(json!({
+            "configured": true,
+            "adapterId": adapter_id, "adapterSlug": slug,
+            "adapterName": adapter["name"], "adapterType": adapter["type"],
+            "urlPath": webhook_url_path(slug),
+            "enabled": r.get::<_,i64>(0)? != 0,
+            "pending": r.get::<_,i64>(1)? != 0,
+            "pendingDueAt": r.get::<_,Option<String>>(2)?,
+            "lastReceivedAt": r.get::<_,Option<String>>(3)?,
+            "lastEventType": r.get::<_,Option<String>>(4)?,
+            "lastStatus": r.get::<_,String>(5)?,
+            "lastError": r.get::<_,Option<String>>(6)?,
+            "lastSyncAt": r.get::<_,Option<String>>(7)?,
+            "receivedCount": r.get::<_,i64>(8)?,
+            "syncCount": r.get::<_,i64>(9)?,
+            "createdBy": r.get::<_,String>(10)?,
+            "createdAt": r.get::<_,String>(11)?,
+            "updatedBy": r.get::<_,String>(12)?,
+            "updatedAt": r.get::<_,String>(13)?,
+            "debounceSeconds": WEBHOOK_DEBOUNCE_SECS})))
+        .optional()?;
+    Ok(row.unwrap_or_else(|| json!({
+        "configured": false,
+        "adapterId": adapter_id, "adapterSlug": slug,
+        "adapterName": adapter["name"], "adapterType": adapter["type"],
+        "urlPath": webhook_url_path(slug),
+        "enabled": false, "pending": false, "pendingDueAt": Value::Null,
+        "lastReceivedAt": Value::Null, "lastEventType": Value::Null,
+        "lastStatus": "never", "lastError": Value::Null,
+        "lastSyncAt": Value::Null, "receivedCount": 0, "syncCount": 0,
+        "debounceSeconds": WEBHOOK_DEBOUNCE_SECS})))
+}
+fn webhook_get(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    require(e, p, "adapter.webhook.get", PERM_READ)?;
+    reject_unknown(p, &["adapterId"])?;
+    let adapter = adapter_row(e, &req(p, "adapterId")?)?;
+    webhook_row(e, &adapter)
+}
+fn webhook_secret_ref(e: &Engine, adapter_id: &str) -> Option<String> {
+    e.conn.query_row(
+        "SELECT vault_ref FROM adapter_webhooks WHERE adapter_id=?1",
+        params![adapter_id], |r| r.get::<_, String>(0))
+        .optional().ok().flatten()
+}
+fn webhook_resolve_secret(e: &Engine, adapter_id: &str, vault_ref: &str)
+    -> Result<String, ApiError> {
+    let bytes = crate::vault::resolve(e, &crate::vault::ResolveRequest {
+        principal: "system:webhook",
+        consumer_type: "adapter-webhook",
+        consumer_id: adapter_id,
+        secret_ref: vault_ref,
+        by_name: false,
+        lease_id: None,
+        production_integration: false,
+    }).map_err(|_| webhook_rejected())?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| webhook_rejected())
+}
+fn webhook_create_or_rotate(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.webhook.createOrRotate", PERM_ADMIN)?;
+    reject_unknown(p, &["adapterId"])?;
+    let adapter = cron_validate_adapter(e, &req(p, "adapterId")?)?;
+    let adapter_id = adapter["id"].as_str().unwrap_or_default().to_string();
+    let slug = adapter["slug"].as_str().unwrap_or_default().to_string();
+    crate::vault::check_migration_fence(&e.conn)?;
+    let old_ref = webhook_secret_ref(e, &adapter_id);
+    let secret = crate::crypto::new_token();
+    let meta = crate::vault::create_secret(
+        e, &ctx.username,
+        &format!("adapter-webhook-{slug}-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+        "webhook-secret", &slug, secret.as_bytes(), None, false)?;
+    let new_ref = meta["id"].as_str().unwrap_or_default().to_string();
+    let cleanup_new = |e: &Engine| {
+        let _ = crate::vault::unbind(e, &ctx.username, &new_ref,
+                                      "adapter-webhook", &adapter_id);
+        let _ = crate::vault::revoke_secret(e, &ctx.username, &new_ref, None);
+    };
+    if let Err(err) = crate::vault::bind(e, &ctx.username, &new_ref,
+                                         "adapter-webhook", &adapter_id) {
+        cleanup_new(e);
+        return Err(err);
+    }
+    let now = now_str();
+    let stored = crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "INSERT INTO adapter_webhooks(id,adapter_id,enabled,vault_ref,last_status,created_by,created_at,updated_by,updated_at) VALUES(?1,?2,1,?3,'never',?4,?5,?4,?5) \
+             ON CONFLICT(adapter_id) DO UPDATE SET enabled=1,vault_ref=excluded.vault_ref,pending=0,pending_due_at=NULL,claim_expires_at=NULL,last_error=NULL,updated_by=excluded.updated_by,updated_at=excluded.updated_at",
+            params![uuid::Uuid::new_v4().to_string(), adapter_id, new_ref,
+                    ctx.username, now])?;
+        emit(e, &ctx,
+             if old_ref.is_some() { "adapter.webhook.rotated" }
+             else { "adapter.webhook.created" },
+             &adapter_id, json!({"adapterType": adapter["type"], "slug": slug,
+                                  "state": "enabled"}));
+        Ok(())
+    });
+    if let Err(err) = stored {
+        cleanup_new(e);
+        return Err(err);
+    }
+    // Old secret dies only after the row points at the new one.
+    if let Some(prev) = old_ref.as_deref() {
+        if prev != new_ref {
+            let _ = crate::vault::unbind(e, &ctx.username, prev,
+                                          "adapter-webhook", &adapter_id);
+            let _ = crate::vault::revoke_secret(e, &ctx.username, prev, None);
+        }
+    }
+    audit(e, &ctx, "adapter.webhook.createOrRotate", &adapter_id);
+    let mut row = webhook_row(e, &adapter)?;
+    // Shown ONCE, here only. Copy it into the external system now;
+    // get/list never return it again (rotate to mint a new one).
+    row["secret"] = json!(secret);
+    row["secretShownOnce"] = json!(true);
+    row["signatureHeader"] = json!("X-Molecule-Signature: sha256=<hex HMAC-SHA256 of raw body>");
+    row["timestampHeader"] = json!("X-Molecule-Timestamp: <unix seconds>");
+    Ok(row)
+}
+fn webhook_disable(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.webhook.disable", PERM_ADMIN)?;
+    reject_unknown(p, &["adapterId"])?;
+    let adapter = adapter_row(e, &req(p, "adapterId")?)?;
+    let adapter_id = adapter["id"].as_str().unwrap_or_default().to_string();
+    if webhook_secret_ref(e, &adapter_id).is_none() {
+        return Err(ApiError::validation(
+            "no webhook configured for this adapter; create one first"));
+    }
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "UPDATE adapter_webhooks SET enabled=0,pending=0,pending_due_at=NULL,last_status='disabled',updated_by=?2,updated_at=?3 WHERE adapter_id=?1",
+            params![adapter_id, ctx.username, now_str()])?;
+        emit(e, &ctx, "adapter.webhook.disabled", &adapter_id,
+             json!({"slug": adapter["slug"], "state": "disabled"}));
+        Ok(())
+    })?;
+    audit(e, &ctx, "adapter.webhook.disable", &adapter_id);
+    webhook_row(e, &adapter)
+}
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..s.len()).step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    // Length is not secret (fixed digest sizes); content compare
+    // has no early exit.
+    if a.len() != b.len() { return false; }
+    let mut diff = 0u8;
+    for i in 0..a.len() { diff |= a[i] ^ b[i]; }
+    diff == 0
+}
+fn hmac_sha512(key: &[u8], msg: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha512};
+    let mut block = [0u8; 128];
+    if key.len() > 128 {
+        block[..64].copy_from_slice(&Sha512::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let ipad: Vec<u8> = block.iter().map(|b| b ^ 0x36).collect();
+    let opad: Vec<u8> = block.iter().map(|b| b ^ 0x5c).collect();
+    let mut inner = Sha512::new();
+    inner.update(&ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha512::new();
+    outer.update(&opad);
+    outer.update(inner_hash);
+    outer.finalize().to_vec()
+}
+/// Verify a presented signature against the secret. Molecule
+/// form `sha256=<hex>` (bare hex also accepted) is HMAC-SHA256;
+/// NetBox form is bare hex HMAC-SHA512. Constant-time compare.
+fn webhook_verify(secret: &str, body: &[u8],
+                  molecule_sig: Option<&str>, netbox_sig: Option<&str>) -> bool {
+    if let Some(sig) = molecule_sig.filter(|x| !x.trim().is_empty()) {
+        let hex = sig.trim().strip_prefix("sha256=").unwrap_or(sig.trim());
+        let Some(presented) = hex_decode(hex) else { return false };
+        let expected = crate::crypto::hmac_sha256(secret.as_bytes(), body);
+        return ct_eq(&presented, &expected);
+    }
+    if let Some(sig) = netbox_sig.filter(|x| !x.trim().is_empty()) {
+        let Some(presented) = hex_decode(sig) else { return false };
+        let expected = hmac_sha512(secret.as_bytes(), body);
+        return ct_eq(&presented, &expected);
+    }
+    false
+}
+fn webhook_timestamp_ok(raw: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let raw = raw.trim();
+    let ts = raw.parse::<i64>().ok()
+        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .or_else(|| chrono::DateTime::parse_from_rfc3339(raw)
+            .ok().map(|t| t.with_timezone(&chrono::Utc)));
+    match ts {
+        Some(t) => (now - t).num_seconds().abs() <= WEBHOOK_TIMESTAMP_WINDOW_SECS,
+        None => false,
+    }
+}
+fn webhook_event_type(p: &Value, body: &str) -> Option<String> {
+    let clean = |v: &str| -> Option<String> {
+        let v: String = v.trim().chars().take(64)
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+            .collect();
+        if v.is_empty() { None } else { Some(v) }
+    };
+    if let Some(v) = s(p, "eventType").and_then(|x| clean(&x)) {
+        return Some(v);
+    }
+    // NetBox body: {"event":"created","model":"device",...};
+    // generic senders often use {"eventType":...} / {"type":...}.
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    for key in ["event", "eventType", "type", "model"] {
+        if let Some(v) = parsed.get(key).and_then(|x| x.as_str())
+            .and_then(clean) {
+            return Some(v);
+        }
+    }
+    None
+}
+/// Inbound receive. No session: the HMAC signature IS the auth.
+/// Called by the web server's POST /webhooks/adapters/<slug>
+/// route (blocked on the browser /api/rpc route there).
+fn webhook_receive(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    reject_unknown(p, &["adapterId", "body", "signature", "netboxSignature",
+                        "timestamp", "eventId", "eventType"])?;
+    let body = p.get("body").and_then(|v| v.as_str())
+        .ok_or_else(webhook_rejected)?;
+    if body.len() > WEBHOOK_BODY_CAP { return Err(webhook_rejected()); }
+    let adapter_key = s(p, "adapterId").filter(|x| !x.trim().is_empty())
+        .ok_or_else(webhook_rejected)?;
+    let adapter = adapter_row(e, &adapter_key).map_err(|_| webhook_rejected())?;
+    let adapter_id = adapter["id"].as_str().unwrap_or_default().to_string();
+    let (enabled, vault_ref): (i64, String) = e.conn.query_row(
+        "SELECT enabled,vault_ref FROM adapter_webhooks WHERE adapter_id=?1",
+        params![adapter_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?.ok_or_else(webhook_rejected)?;
+    if enabled == 0 { return Err(webhook_rejected()); }
+    let molecule_sig = s(p, "signature");
+    let netbox_sig = s(p, "netboxSignature");
+    let now = chrono::Utc::now();
+    // Molecule-signed senders must send a fresh timestamp;
+    // NetBox sends none, so it is optional there (dedupe bounds
+    // replay instead). A presented timestamp is always checked.
+    match s(p, "timestamp").filter(|x| !x.trim().is_empty()) {
+        Some(ts) if !webhook_timestamp_ok(&ts, now) => {
+            return Err(webhook_rejected());
+        }
+        None if molecule_sig.as_deref().map(|x| !x.trim().is_empty())
+            .unwrap_or(false) => return Err(webhook_rejected()),
+        _ => {}
+    }
+    let secret = webhook_resolve_secret(e, &adapter_id, &vault_ref)?;
+    if !webhook_verify(&secret, body.as_bytes(),
+                       molecule_sig.as_deref(), netbox_sig.as_deref()) {
+        return Err(webhook_rejected());
+    }
+    // Signature is valid from here: recording status is safe.
+    let event_type = webhook_event_type(p, body);
+    if adapter["enabled"].as_bool() != Some(true) {
+        let _ = e.conn.execute(
+            "UPDATE adapter_webhooks SET last_received_at=?2,last_event_type=?3,last_status='failed',last_error='adapter is disabled; enable it before webhook sync',received_count=received_count+1,updated_at=?2 WHERE adapter_id=?1",
+            params![adapter_id, now_str(), event_type]);
+        return Err(webhook_rejected());
+    }
+    // Replay dedupe: hashed event id when the sender provides
+    // one, else the hashed signature (identical body+secret).
+    let dedupe_source = s(p, "eventId").filter(|x| !x.trim().is_empty())
+        .map(|id| format!("event:{id}"))
+        .unwrap_or_else(|| format!("sig:{}",
+            molecule_sig.as_deref().unwrap_or_else(
+                || netbox_sig.as_deref().unwrap_or_default())));
+    let dedupe_key = crate::crypto::sha256_hex(&dedupe_source);
+    let prune_before = cron_fmt(
+        now - chrono::Duration::seconds(WEBHOOK_DEDUPE_RETENTION_SECS));
+    let ctx = webhook_system_ctx();
+    let mut duplicate = false;
+    let mut pending_due: Option<String> = None;
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "DELETE FROM adapter_webhook_events WHERE received_at<?1",
+            params![prune_before])?;
+        let inserted = e.conn.execute(
+            "INSERT OR IGNORE INTO adapter_webhook_events(id,adapter_id,dedupe_key,received_at) VALUES(?1,?2,?3,?4)",
+            params![uuid::Uuid::new_v4().to_string(), adapter_id,
+                    dedupe_key, now_str()])?;
+        if inserted == 0 {
+            duplicate = true;
+            e.conn.execute(
+                "UPDATE adapter_webhooks SET last_received_at=?2,last_event_type=?3,last_status='duplicate',received_count=received_count+1,updated_at=?2 WHERE adapter_id=?1",
+                params![adapter_id, now_str(), event_type])?;
+            return Ok(());
+        }
+        // Debounce: first event sets the due time; events inside
+        // the window coalesce into that same pending sync.
+        let due = cron_fmt(now + chrono::Duration::seconds(WEBHOOK_DEBOUNCE_SECS));
+        e.conn.execute(
+            "UPDATE adapter_webhooks SET pending=1,pending_due_at=COALESCE(pending_due_at,?2),last_received_at=?3,last_event_type=?4,last_status='queued',last_error=NULL,received_count=received_count+1,updated_at=?3 WHERE adapter_id=?1",
+            params![adapter_id, due, now_str(), event_type])?;
+        pending_due = e.conn.query_row(
+            "SELECT pending_due_at FROM adapter_webhooks WHERE adapter_id=?1",
+            params![adapter_id], |r| r.get::<_, Option<String>>(0))?;
+        emit(e, &ctx, "adapter.webhook.received", &adapter_id,
+             json!({"slug": adapter["slug"], "eventType": event_type,
+                    "state": "queued", "pendingDueAt": pending_due}));
+        Ok(())
+    })?;
+    let _ = e.audit("system:webhook", "adapter.webhook.receive",
+                    &adapter_id, if duplicate { "duplicate" } else { "success" },
+                    event_type.as_deref().unwrap_or(""));
+    Ok(json!({"accepted": true, "duplicate": duplicate,
+              "adapterId": adapter_id, "adapterSlug": adapter["slug"],
+              "pendingDueAt": pending_due,
+              "debounceSeconds": WEBHOOK_DEBOUNCE_SECS}))
+}
+/// Admin self-test: signs a test event with the stored secret
+/// (never exposed) and runs it through the real receive path,
+/// so HMAC + debounce + sync are proven end to end.
+fn webhook_test(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.webhook.test", PERM_ADMIN)?;
+    reject_unknown(p, &["adapterId"])?;
+    let adapter = adapter_row(e, &req(p, "adapterId")?)?;
+    let adapter_id = adapter["id"].as_str().unwrap_or_default().to_string();
+    let vault_ref = webhook_secret_ref(e, &adapter_id).ok_or_else(||
+        ApiError::validation("no webhook configured for this adapter; create one first"))?;
+    let secret = webhook_resolve_secret(e, &adapter_id, &vault_ref)
+        .map_err(|_| ApiError::validation(
+            "webhook secret could not be resolved from the vault"))?;
+    let body = json!({"event": "test", "source": "molecule-webhook-test"})
+        .to_string();
+    let sig = crate::crypto::hmac_sha256_hex(secret.as_bytes(), body.as_bytes());
+    let out = webhook_receive(e, &json!({
+        "adapterId": adapter_id, "body": body,
+        "signature": format!("sha256={sig}"),
+        "timestamp": chrono::Utc::now().timestamp().to_string(),
+        "eventId": uuid::Uuid::new_v4().to_string(),
+        "eventType": "test"}))?;
+    audit(e, &ctx, "adapter.webhook.test", &adapter_id);
+    let mut row = webhook_row(e, &adapter)?;
+    row["test"] = out;
+    Ok(row)
+}
+/// Scheduler tick for due webhook syncs (engine main loop,
+/// every 2 s so the 10 s debounce stays near-real-time; cron
+/// keeps its 15 s tick). Claim-guarded like cron; an expired
+/// running claim (engine died mid-sync) is retried once.
+pub fn webhook_scheduler_tick(e: &Engine) -> Value {
+    if e.is_gated() {
+        return json!({"due": 0, "ran": 0, "skipped": "gated"});
+    }
+    let now = cron_fmt(chrono::Utc::now());
+    let due: Vec<String> = {
+        let Ok(mut st) = e.conn.prepare(
+            "SELECT adapter_id FROM adapter_webhooks \
+             WHERE enabled=1 AND ((pending=1 AND pending_due_at IS NOT NULL \
+                    AND pending_due_at<=?1) \
+                OR (last_status='running' AND claim_expires_at IS NOT NULL \
+                    AND claim_expires_at<?1)) \
+             ORDER BY pending_due_at,adapter_id LIMIT 50") else {
+            return json!({"due": 0, "ran": 0, "skipped": "query-failed"});
+        };
+        let rows = st.query_map(params![now], |r| r.get::<_, String>(0));
+        match rows {
+            Ok(it) => it.collect::<Result<Vec<_>, _>>().unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    };
+    let ctx = webhook_system_ctx();
+    let mut ran = 0;
+    let mut failed = 0;
+    for adapter_id in &due {
+        let lease = cron_fmt(chrono::Utc::now()
+            + chrono::Duration::minutes(30));
+        let claimed = e.conn.execute(
+            "UPDATE adapter_webhooks SET pending=0,pending_due_at=NULL,last_status='running',last_error=NULL,claim_expires_at=?2,updated_at=?3 \
+             WHERE adapter_id=?1 AND enabled=1 AND ((pending=1 AND pending_due_at<=?3) \
+                OR (last_status='running' AND claim_expires_at<?3))",
+            params![adapter_id, lease, now]).unwrap_or(0);
+        if claimed == 0 { continue; } // claim lost: no double run
+        // Same sync path as Sync now / cron, least-privilege
+        // system identity. Serial engine dispatch means this
+        // cannot overlap a cron/manual sync.
+        let result = dispatch_as(e, "adapter.sync",
+                                 &json!({"id": adapter_id}), ctx.clone());
+        let (status, error, counts) = match &result {
+            Ok(v) if v["status"].as_str() == Some("completed") =>
+                ("completed", None, v["counts"].clone()),
+            Ok(v) => ("failed",
+                      v["error"].as_str().map(|x| x.to_string())
+                          .or_else(|| Some(format!("sync {}", v["status"]))),
+                      v["counts"].clone()),
+            Err(err) => ("failed", Some(err.message.clone()), json!({})),
+        };
+        let _ = crate::itsm::in_tx(e, |e| {
+            // A webhook that arrived while this sync ran has set
+            // pending again; keep its queued status/due time.
+            e.conn.execute(
+                "UPDATE adapter_webhooks SET last_status=CASE WHEN pending=1 THEN 'queued' ELSE ?2 END,last_error=?3,last_sync_at=?4,sync_count=sync_count+1,claim_expires_at=NULL,updated_at=?4 WHERE adapter_id=?1",
+                params![adapter_id, status, error, now_str()])?;
+            emit(e, &ctx, "adapter.webhook.sync", adapter_id,
+                 json!({"state": status, "error": error, "counts": counts}));
+            Ok(())
+        });
+        let _ = e.audit("system:webhook", "adapter.webhook.sync",
+                        adapter_id, status, "");
+        ran += 1;
+        if status == "failed" { failed += 1; }
+    }
+    json!({"due": due.len(), "ran": ran, "failed": failed})
+}
+
 
 pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> {
     match method {
@@ -3081,6 +3554,11 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(json!({"items": items}))
         }
+        "adapter.webhook.get" => webhook_get(e, p),
+        "adapter.webhook.createOrRotate" => webhook_create_or_rotate(e, p),
+        "adapter.webhook.disable" => webhook_disable(e, p),
+        "adapter.webhook.test" => webhook_test(e, p),
+        "adapter.webhook.receive" => webhook_receive(e, p),
         "adapter.cron.create" => cron_create(e, p),
         "adapter.cron.update" => cron_update(e, p),
         "adapter.cron.delete" => cron_delete(e, p),
@@ -3217,5 +3695,45 @@ mod tests {
         let d = detail_segment("approved by a | close-loop: failed x",
                                "close-loop:", "close-loop: sent y");
         assert_eq!(d, "approved by a | close-loop: sent y");
+    }
+    #[test]
+    fn webhook_hmac_and_timestamp() {
+        // Independent vectors (python hmac): secret "secret",
+        // body {"event":"created"}.
+        let body = br#"{"event":"created"}"#;
+        let sha256 = "74e1c80b3590da2bf380221609511ac0d4c3401a4aaa4c14dae3f899ee6f9bd0";
+        let sha512 = "9991f540238f51a6b3e398b2c407d68e43f19b32b71457a4726343927db78ce2bce3e498410b6446d4525e0d92c6d93d6c42a08d887bea11ed8117fe2006534d";
+        assert!(webhook_verify("secret", body,
+            Some(&format!("sha256={sha256}")), None));
+        assert!(webhook_verify("secret", body, Some(sha256), None));
+        // NetBox native X-Hook-Signature (HMAC-SHA512 hex)
+        assert!(webhook_verify("secret", body, None, Some(sha512)));
+        // bad secret / tampered body / garbage / missing all fail
+        assert!(!webhook_verify("wrong", body,
+            Some(&format!("sha256={sha256}")), None));
+        assert!(!webhook_verify("secret", br#"{"event":"deleted"}"#,
+            Some(&format!("sha256={sha256}")), None));
+        assert!(!webhook_verify("secret", body, Some("sha256=zz"), None));
+        assert!(!webhook_verify("secret", body, Some("sha256=abcd"), None));
+        assert!(!webhook_verify("secret", body, None, Some(sha256)));
+        assert!(!webhook_verify("secret", body, None, None));
+        assert!(!webhook_verify("secret", body, Some(""), Some("")));
+        // timestamp window +-5 min, unix + RFC3339
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        assert!(webhook_timestamp_ok("1800000000", now));
+        assert!(webhook_timestamp_ok("1799999700", now)); // -300s edge
+        assert!(webhook_timestamp_ok("1800000300", now)); // +300s edge
+        assert!(!webhook_timestamp_ok("1799999699", now));
+        assert!(!webhook_timestamp_ok("1800000301", now));
+        assert!(webhook_timestamp_ok(&now.to_rfc3339(), now));
+        assert!(!webhook_timestamp_ok("not-a-time", now));
+        assert!(!webhook_timestamp_ok("", now));
+        // event type extraction + sanitising
+        assert_eq!(webhook_event_type(&json!({}),
+            r#"{"event":"created","model":"device"}"#).as_deref(),
+            Some("created"));
+        assert_eq!(webhook_event_type(&json!({"eventType":"change.updated"}),
+            "{}").as_deref(), Some("change.updated"));
+        assert_eq!(webhook_event_type(&json!({}), "not json"), None);
     }
 }

@@ -73,6 +73,16 @@
  *                     503 {"ok":false,"engine":"down"}
  *   POST /api/rpc     JSON-RPC 2.0 forwarded to the engine, verbatim
  *                     (except the two intercepted methods above)
+ *   POST /webhooks/adapters/<slug-or-id>
+ *                     #103 inbound adapter webhook: raw body (1 MiB
+ *                     cap) + signature/timestamp/event headers
+ *                     forwarded to engine adapter.webhook.receive,
+ *                     which verifies HMAC and queues a debounced
+ *                     sync. 202 accepted/duplicate, 401 generic
+ *                     rejection (unknown/disabled/bad signature are
+ *                     indistinguishable). Body/secret never logged.
+ *                     adapter.webhook.receive is refused on
+ *                     /api/rpc — this route is its only entry.
  *   GET  /git/<slug>/info/refs?service=git-upload-pack|git-receive-pack
  *   POST /git/<slug>/git-upload-pack | git-receive-pack
  *                     Git smart HTTP (#34 T2): Basic auth with an
@@ -294,6 +304,91 @@ async function handlePublicApi(req,res,url,path){
     res.writeHead(data.status,headers);
     res.end(data.bodyText!==undefined?data.bodyText:JSON.stringify(data.body??{}));
   }catch{res.writeHead(502,{"content-type":"application/json"});res.end(JSON.stringify({error:{code:"ENGINE_UNAVAILABLE",message:"API engine unavailable",requestId:rid??null}}));}
+}
+
+
+// #103 inbound adapter webhook. Dumb forwarder like the public
+// API: the engine verifies the HMAC signature (the auth), the
+// timestamp window and replay dedupe, then queues a debounced
+// adapter.sync. This server only caps the body and maps the
+// engine outcome to HTTP; it never logs body or headers.
+const WEBHOOK_BODY_CAP = 1024 * 1024;
+async function handleAdapterWebhook(req, res, path) {
+  const adapterId = decodeURIComponent(path.slice("/webhooks/adapters/".length));
+  if (!adapterId || adapterId.includes("/")) {
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ accepted: false, error: "webhook rejected" }));
+    return;
+  }
+  if (req.method !== "POST") {
+    res.writeHead(405, { "content-type": "application/json", allow: "POST" });
+    res.end(JSON.stringify({ accepted: false, error: "method not allowed" }));
+    return;
+  }
+  const chunks = [];
+  let size = 0;
+  let tooLarge = false;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > WEBHOOK_BODY_CAP) { tooLarge = true; continue; }
+    chunks.push(chunk);
+  }
+  if (tooLarge) {
+    console.log(`POST /webhooks/adapters/${adapterId} -> 413`);
+    res.writeHead(413, { "content-type": "application/json" });
+    res.end(JSON.stringify({ accepted: false, error: "body cap 1 MiB" }));
+    return;
+  }
+  const raw = Buffer.concat(chunks);
+  let body;
+  try {
+    body = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  } catch {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ accepted: false, error: "body must be UTF-8" }));
+    return;
+  }
+  const header = (name) => {
+    const v = req.headers[name];
+    return typeof v === "string" && v.trim() ? v.trim().slice(0, 512) : undefined;
+  };
+  try {
+    const msg = await engineCall("adapter.webhook.receive", {
+      adapterId,
+      body,
+      signature: header("x-molecule-signature"),
+      netboxSignature: header("x-hook-signature"),
+      timestamp: header("x-molecule-timestamp"),
+      eventId: header("x-molecule-event-id"),
+      eventType: header("x-molecule-event") ?? header("x-netbox-event"),
+    });
+    const result = msg?.result;
+    if (result?.ok) {
+      console.log(`POST /webhooks/adapters/${adapterId} -> 202` +
+        (result.data?.duplicate ? " (duplicate)" : ""));
+      res.writeHead(202, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        accepted: true,
+        duplicate: result.data?.duplicate === true,
+        pendingDueAt: result.data?.pendingDueAt ?? null,
+        debounceSeconds: result.data?.debounceSeconds ?? null,
+      }));
+      return;
+    }
+    const message = String(result?.error?.message ?? "");
+    const gated = /gated|maintenance/i.test(message);
+    console.log(`POST /webhooks/adapters/${adapterId} -> ${gated ? 503 : 401}`);
+    res.writeHead(gated ? 503 : 401, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      accepted: false,
+      error: gated ? "engine gated for self-update; retry later"
+                   : "webhook rejected",
+    }));
+  } catch {
+    console.log(`POST /webhooks/adapters/${adapterId} -> 502`);
+    res.writeHead(502, { "content-type": "application/json" });
+    res.end(JSON.stringify({ accepted: false, error: "engine unavailable" }));
+  }
 }
 
 // ---- dev transport: stdio child (non-Docker only) ----
@@ -1655,6 +1750,7 @@ const server = createServer(async (req, res) => {
     const path = url.pathname;
 
     if (path === "/api/v1" || path.startsWith("/api/v1/")) { await handlePublicApi(req,res,url,path); return; }
+    if (path.startsWith("/webhooks/adapters/")) { await handleAdapterWebhook(req, res, path); return; }
     if (path === "/git" || path.startsWith("/git/")) {
       await handleGit(req, res, url, path);
       return;
@@ -1706,10 +1802,11 @@ const server = createServer(async (req, res) => {
       // Git transport is reachable ONLY via /git/* over the
       // dedicated git socket — never via browser RPC on the app
       // socket, whatever token a caller presents here.
-      if (body.method.startsWith("git.transport.") || body.method === "api.http.request") {
+      if (body.method.startsWith("git.transport.") || body.method === "api.http.request" ||
+          body.method === "adapter.webhook.receive") {
         console.log(`POST /api/rpc ${body.method} -> 403`);
         res.writeHead(403, { "content-type": "application/json" });
-        res.end(JSON.stringify(jsonRpcError(id, -32000, "Git transport is not available over /api/rpc")));
+        res.end(JSON.stringify(jsonRpcError(id, -32000, "Not available over /api/rpc")));
         return;
       }
       // Intercepted update methods: handled here, never forwarded

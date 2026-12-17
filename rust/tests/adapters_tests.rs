@@ -265,6 +265,29 @@ impl Fixture {
     fn base(&self) -> String { format!("http://127.0.0.1:{}", self.port) }
 }
 
+fn hmac_sha256_hex(key: &str, body: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key.as_bytes()));
+    } else {
+        block[..key.len()].copy_from_slice(key.as_bytes());
+    }
+    let ipad: Vec<u8> = block.iter().map(|b| b ^ 0x36).collect();
+    let opad: Vec<u8> = block.iter().map(|b| b ^ 0x5c).collect();
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(body.as_bytes());
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(inner.finalize());
+    outer.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
 #[test]
 fn adapters_t3_e2e() {
     let fx = Fixture::new();
@@ -678,6 +701,116 @@ fn adapters_t3_e2e() {
     e.ok("adapter.cron.delete", json!({"sessionId":admin,"id":cron_id}));
     let empty = e.ok("adapter.cron.list", json!({"sessionId":ro}));
     assert_eq!(empty["items"].as_array().unwrap().len(), 0);
+
+    // #103 webhook pull: admin-only create, secret shown once
+    // (vault-stored, never in get), HMAC + timestamp + replay
+    // dedupe, debounce coalesces many pings into ONE sync,
+    // disable refuses, rotate kills the old secret.
+    let wh0 = e.ok("adapter.webhook.get",
+        json!({"sessionId":ro,"adapterId":itsm_id}));
+    assert_eq!(wh0["configured"], false, "{wh0}");
+    assert_eq!(wh0["urlPath"], "/webhooks/adapters/itsm1");
+    e.err("adapter.webhook.createOrRotate",
+        json!({"sessionId":op,"adapterId":itsm_id})); // adapter:admin only
+    e.err("adapter.webhook.createOrRotate",
+        json!({"sessionId":admin,"adapterId":custom["id"]})); // no sync type
+    let wh = e.ok("adapter.webhook.createOrRotate",
+        json!({"sessionId":admin,"adapterId":itsm_id}));
+    assert_eq!(wh["enabled"], true, "{wh}");
+    assert_eq!(wh["secretShownOnce"], true);
+    let wh_secret = wh["secret"].as_str().unwrap().to_string();
+    assert_eq!(wh_secret.len(), 64);
+    let wh_get = e.ok("adapter.webhook.get",
+        json!({"sessionId":ro,"adapterId":itsm_id}));
+    assert_eq!(wh_get["configured"], true);
+    assert!(wh_get.get("secret").is_none(), "secret never in get: {wh_get}");
+    assert!(wh_get.get("vaultRef").is_none(), "vault ref not exposed: {wh_get}");
+    assert!(!wh_get.to_string().contains(&wh_secret));
+    let wh_body = r#"{"event":"updated","model":"change"}"#;
+    let wh_sig = format!("sha256={}", hmac_sha256_hex(&wh_secret, wh_body));
+    // bad signature / stale timestamp / unknown adapter: same
+    // generic rejection, nothing queued
+    for bad in [
+        json!({"adapterId":itsm_id,"body":wh_body,
+               "signature":"sha256=0000000000000000000000000000000000000000000000000000000000000000",
+               "timestamp":now_unix().to_string(),"eventId":"bad-1"}),
+        json!({"adapterId":itsm_id,"body":wh_body,"signature":wh_sig,
+               "timestamp":(now_unix()-3600).to_string(),"eventId":"bad-2"}),
+        json!({"adapterId":"no-such-adapter","body":wh_body,"signature":wh_sig,
+               "timestamp":now_unix().to_string(),"eventId":"bad-3"}),
+        json!({"adapterId":itsm_id,"body":wh_body,"signature":wh_sig,
+               "eventId":"bad-4"}), // Molecule sig needs timestamp
+    ] {
+        let r = e.err("adapter.webhook.receive", bad);
+        assert!(r.to_string().contains("webhook rejected"), "{r}");
+    }
+    // three valid pings inside the debounce window -> one sync
+    let mut due = Value::Null;
+    for i in 1..=3 {
+        let acc = e.ok("adapter.webhook.receive", json!({
+            "adapterId":"itsm1","body":wh_body,"signature":wh_sig,
+            "timestamp":now_unix().to_string(),
+            "eventId":format!("evt-{i}")}));
+        assert_eq!(acc["accepted"], true, "{acc}");
+        assert_eq!(acc["duplicate"], false);
+        if i == 1 { due = acc["pendingDueAt"].clone(); }
+        assert_eq!(acc["pendingDueAt"], due, "coalesced due: {acc}");
+    }
+    // replay of evt-1 is a duplicate, queues nothing new
+    let dup = e.ok("adapter.webhook.receive", json!({
+        "adapterId":itsm_id,"body":wh_body,"signature":wh_sig,
+        "timestamp":now_unix().to_string(),"eventId":"evt-1"}));
+    assert_eq!(dup["duplicate"], true, "{dup}");
+    let mut wh_done = Value::Null;
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let g = e.ok("adapter.webhook.get",
+            json!({"sessionId":ro,"adapterId":itsm_id}));
+        if g["syncCount"] == 1 && g["lastStatus"] == "completed" {
+            wh_done = g; break;
+        }
+    }
+    assert_eq!(wh_done["lastStatus"], "completed", "webhook sync: {wh_done}");
+    assert_eq!(wh_done["receivedCount"], 4, "3 pings + 1 duplicate: {wh_done}");
+    assert_eq!(wh_done["lastEventType"], "updated");
+    assert!(wh_done["lastSyncAt"].as_str().is_some());
+    // exactly one sync for the burst: stable across later ticks
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    let wh_stable = e.ok("adapter.webhook.get",
+        json!({"sessionId":ro,"adapterId":itsm_id}));
+    assert_eq!(wh_stable["syncCount"], 1, "debounce = one sync: {wh_stable}");
+    // disable refuses even a valid signature
+    e.err("adapter.webhook.disable", json!({"sessionId":op,"adapterId":itsm_id}));
+    let wh_off = e.ok("adapter.webhook.disable",
+        json!({"sessionId":admin,"adapterId":itsm_id}));
+    assert_eq!(wh_off["enabled"], false);
+    e.err("adapter.webhook.receive", json!({
+        "adapterId":itsm_id,"body":wh_body,"signature":wh_sig,
+        "timestamp":now_unix().to_string(),"eventId":"evt-off"}));
+    // rotate re-enables with a new secret; the old one is dead
+    let wh2 = e.ok("adapter.webhook.createOrRotate",
+        json!({"sessionId":admin,"adapterId":itsm_id}));
+    let wh_secret2 = wh2["secret"].as_str().unwrap().to_string();
+    assert_ne!(wh_secret2, wh_secret);
+    assert_eq!(wh2["enabled"], true);
+    e.err("adapter.webhook.receive", json!({
+        "adapterId":itsm_id,"body":wh_body,"signature":wh_sig,
+        "timestamp":now_unix().to_string(),"eventId":"evt-old-secret"}));
+    // admin self-test signs internally and queues a real sync
+    let wh_test = e.ok("adapter.webhook.test",
+        json!({"sessionId":admin,"adapterId":itsm_id}));
+    assert_eq!(wh_test["test"]["accepted"], true, "{wh_test}");
+    assert!(wh_test.get("secret").is_none());
+    let mut wh_done2 = Value::Null;
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let g = e.ok("adapter.webhook.get",
+            json!({"sessionId":ro,"adapterId":itsm_id}));
+        if g["syncCount"] == 2 && g["lastStatus"] == "completed" {
+            wh_done2 = g; break;
+        }
+    }
+    assert_eq!(wh_done2["syncCount"], 2, "test-event sync: {wh_done2}");
 
     // REST read-only scope
     e.ok("api.posture.set", json!({"sessionId":admin,"surface":"api","enabled":true}));
