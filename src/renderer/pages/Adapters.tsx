@@ -47,13 +47,13 @@ const showVal = (v: any) =>
 interface Form {
   name: string; slug: string; baseUrl: string; vaultRef: string;
   authScheme: string; healthPath: string;
-  allowPrivateNetwork: boolean; allowInsecureHttp: boolean; enabled: boolean; transport: string; instanceId: string;
+  allowPrivateNetwork: boolean; allowInsecureHttp: boolean; enabled: boolean; transport: string; instanceId: string; autoCreateEndpoints: boolean;
 }
 const blankForm = (info?: Row): Form => ({
   name: "", slug: "", baseUrl: "", vaultRef: "",
   authScheme: info?.authSchemes?.[0] ?? "none",
   healthPath: info?.defaultHealthPath ?? "",
-  allowPrivateNetwork: false, allowInsecureHttp: false, enabled: true, transport: "direct", instanceId: "",
+  allowPrivateNetwork: false, allowInsecureHttp: false, enabled: true, transport: "direct", instanceId: "", autoCreateEndpoints: false,
 });
 
 export function AdaptersPage() {
@@ -143,7 +143,7 @@ export function AdaptersPage() {
       vaultRef: a.vaultRef ?? "", authScheme: a.authScheme ?? "none",
       healthPath: a.healthPath ?? "",
       allowPrivateNetwork: !!a.allowPrivateNetwork,
-      allowInsecureHttp: !!a.allowInsecureHttp, enabled: !!a.enabled, transport: a.transport ?? "direct", instanceId: a.instanceId ?? "",
+      allowInsecureHttp: !!a.allowInsecureHttp, enabled: !!a.enabled, transport: a.transport ?? "direct", instanceId: a.instanceId ?? "", autoCreateEndpoints: !!a.autoCreateEndpoints,
     });
     setBindings(items(bd)); setRuns(items(rn)); setConflicts(items(cf));
     setTickets(items(tk)); setStaged(items(st));
@@ -193,6 +193,7 @@ export function AdaptersPage() {
       allowPrivateNetwork: form.allowPrivateNetwork,
       allowInsecureHttp: form.allowInsecureHttp, transport: type === "netsot" ? form.transport : "direct",
       ...(type === "itsm" ? { instanceId: form.instanceId.trim() } : {}),
+      ...((type === "netbox" || type === "netsot") ? { autoCreateEndpoints: form.autoCreateEndpoints } : {}),
     };
     // Always send (empty clears on update; backend treats "" as unset).
     fields.vaultRef = form.vaultRef.trim();
@@ -653,6 +654,7 @@ export function AdaptersPage() {
                 <option value="direct">direct (engine → netsot API, lab)</option>
                 <option value="relay">relay (typed sot.fetch, fail-closed)</option>
               </Select>) : null}
+            {(type === "netbox" || type === "netsot") ? check("autoCreateEndpoints", "Auto-create CI + Relay endpoints on sync (bulk, dedupe by management IP)") : null}
             {check("enabled", "Enabled")}
             {canWrite ? (
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>

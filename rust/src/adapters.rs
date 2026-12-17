@@ -321,7 +321,7 @@ fn validate_health_path(path: &str) -> Result<String, ApiError> {
 // ---------------------------------------------------------------- rows
 fn adapter_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
     e.conn.query_row(
-        "SELECT id,slug,name,type,capability,base_url,vault_ref,auth_scheme,health_path,allow_private,allow_insecure,enabled,transport,instance_id,health_status,health_checked_at,health_message,last_sync_at,last_sync_status,version,created_at,created_by,updated_at,updated_by FROM adapters WHERE id=?1 OR slug=?1",
+        "SELECT id,slug,name,type,capability,base_url,vault_ref,auth_scheme,health_path,allow_private,allow_insecure,enabled,transport,instance_id,auto_create_endpoints,health_status,health_checked_at,health_message,last_sync_at,last_sync_status,version,created_at,created_by,updated_at,updated_by FROM adapters WHERE id=?1 OR slug=?1",
         params![id], |r| Ok(json!({
             "id":r.get::<_,String>(0)?,"slug":r.get::<_,String>(1)?,"name":r.get::<_,String>(2)?,
             "type":r.get::<_,String>(3)?,"capability":r.get::<_,String>(4)?,
@@ -332,21 +332,22 @@ fn adapter_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
             "enabled":r.get::<_,i64>(11)? != 0,
             "transport":r.get::<_,String>(12)?,
             "instanceId":r.get::<_,Option<String>>(13)?,
-            "healthStatus":r.get::<_,String>(14)?,
-            "healthCheckedAt":r.get::<_,Option<String>>(15)?,
-            "healthMessage":r.get::<_,Option<String>>(16)?,
-            "lastSyncAt":r.get::<_,Option<String>>(17)?,
-            "lastSyncStatus":r.get::<_,Option<String>>(18)?,
-            "version":r.get::<_,i64>(19)?,"createdAt":r.get::<_,String>(20)?,
-            "createdBy":r.get::<_,String>(21)?,"updatedAt":r.get::<_,String>(22)?,
-            "updatedBy":r.get::<_,String>(23)?})))
+            "autoCreateEndpoints":r.get::<_,i64>(14)? != 0,
+            "healthStatus":r.get::<_,String>(15)?,
+            "healthCheckedAt":r.get::<_,Option<String>>(16)?,
+            "healthMessage":r.get::<_,Option<String>>(17)?,
+            "lastSyncAt":r.get::<_,Option<String>>(18)?,
+            "lastSyncStatus":r.get::<_,Option<String>>(19)?,
+            "version":r.get::<_,i64>(20)?,"createdAt":r.get::<_,String>(21)?,
+            "createdBy":r.get::<_,String>(22)?,"updatedAt":r.get::<_,String>(23)?,
+            "updatedBy":r.get::<_,String>(24)?})))
         .map_err(|_| ApiError::validation(format!("adapter not found: {id}")))
 }
 struct AdapterCfg {
     id: String, slug: String, ty: String, base: ParsedUrl,
     vault_ref: Option<String>, auth_scheme: String, health_path: Option<String>,
     allow_private: bool, allow_insecure: bool, enabled: bool, transport: String,
-    instance_id: Option<String>,
+    instance_id: Option<String>, auto_create_endpoints: bool,
 }
 fn adapter_cfg(e: &Engine, id: &str) -> Result<AdapterCfg, ApiError> {
     let row = adapter_row(e, id)?;
@@ -363,6 +364,7 @@ fn adapter_cfg(e: &Engine, id: &str) -> Result<AdapterCfg, ApiError> {
         enabled: row["enabled"].as_bool().unwrap_or(false),
         transport: row["transport"].as_str().unwrap_or("direct").into(),
         instance_id: row["instanceId"].as_str().map(|x| x.to_string()),
+        auto_create_endpoints: row["autoCreateEndpoints"].as_bool().unwrap_or(false),
     })
 }
 
@@ -565,13 +567,13 @@ pub fn awx_launch_poll(e: &Engine, adapter_id: &str, job_template_id: i64,
 
 // ---------------------------------------------------------------- CRUD
 const FIELDS: &[&str] = &["slug", "name", "type", "baseUrl", "vaultRef", "authScheme",
-    "healthPath", "allowPrivateNetwork", "allowInsecureHttp", "enabled", "transport", "instanceId", "proxyUrl", "method"];
+    "healthPath", "allowPrivateNetwork", "allowInsecureHttp", "enabled", "transport", "instanceId", "autoCreateEndpoints", "proxyUrl", "method"];
 
 struct Validated {
     slug: String, name: String, ty: &'static TypeInfo, base: ParsedUrl,
     vault_ref: Option<String>, auth_scheme: String, health_path: Option<String>,
     allow_private: bool, allow_insecure: bool, enabled: bool, transport: String,
-    instance_id: Option<String>,
+    instance_id: Option<String>, auto_create_endpoints: bool,
 }
 fn validate_input(e: &Engine, ctx: &SessionCtx, p: &Value,
                   existing: Option<&Value>) -> Result<Validated, ApiError> {
@@ -675,8 +677,12 @@ fn validate_input(e: &Engine, ctx: &SessionCtx, p: &Value,
     } else if instance_id.is_some() {
         return Err(ApiError::validation("instanceId is itsm only (#100)"));
     }
+    let auto_create_endpoints = pick("autoCreateEndpoints").and_then(|v| v.as_bool()).unwrap_or(false);
+    if auto_create_endpoints && !matches!(ty.ty, "netbox" | "netsot") {
+        return Err(ApiError::validation("autoCreateEndpoints is netbox/netsot sync only (#105)"));
+    }
     Ok(Validated { slug, name, ty, base, vault_ref, auth_scheme, health_path,
-                   allow_private, allow_insecure, enabled, transport, instance_id })
+                   allow_private, allow_insecure, enabled, transport, instance_id, auto_create_endpoints })
 }
 fn bind_vault(e: &Engine, ctx: &SessionCtx, adapter_id: &str,
               new_ref: Option<&str>, old_ref: Option<&str>) -> Result<(), ApiError> {
@@ -706,10 +712,10 @@ fn create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     bind_vault(e, &ctx, &id, v.vault_ref.as_deref(), None)?;
     let inserted = crate::itsm::in_tx(e, |e| {
         e.conn.execute(
-            "INSERT INTO adapters(id,slug,name,type,capability,base_url,vault_ref,auth_scheme,health_path,allow_private,allow_insecure,enabled,transport,instance_id,health_status,version,created_at,created_by,updated_at,updated_by) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'unknown',1,?15,?16,?15,?16)",
+            "INSERT INTO adapters(id,slug,name,type,capability,base_url,vault_ref,auth_scheme,health_path,allow_private,allow_insecure,enabled,transport,instance_id,auto_create_endpoints,health_status,version,created_at,created_by,updated_at,updated_by) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,'unknown',1,?16,?17,?16,?17)",
             params![id, v.slug, v.name, v.ty.ty, v.ty.capability, v.base.normalized,
                     v.vault_ref, v.auth_scheme, v.health_path,
-                    v.allow_private as i64, v.allow_insecure as i64, v.enabled as i64, v.transport, v.instance_id,
+                    v.allow_private as i64, v.allow_insecure as i64, v.enabled as i64, v.transport, v.instance_id, v.auto_create_endpoints as i64,
                     now_str(), ctx.username])
             .map_err(|err| if err.to_string().contains("UNIQUE") {
                 ApiError::conflict("adapter slug already exists")
@@ -747,10 +753,10 @@ fn update(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     bind_vault(e, &ctx, &real_id, v.vault_ref.as_deref(), None)?;
     let updated = crate::itsm::in_tx(e, |e| {
         let changed = e.conn.execute(
-            "UPDATE adapters SET name=?2,base_url=?3,vault_ref=?4,auth_scheme=?5,health_path=?6,allow_private=?7,allow_insecure=?8,enabled=?9,transport=?10,instance_id=?11,health_status='unknown',health_message=NULL,version=version+1,updated_at=?12,updated_by=?13 WHERE id=?1 AND version=?14",
+            "UPDATE adapters SET name=?2,base_url=?3,vault_ref=?4,auth_scheme=?5,health_path=?6,allow_private=?7,allow_insecure=?8,enabled=?9,transport=?10,instance_id=?11,auto_create_endpoints=?12,health_status='unknown',health_message=NULL,version=version+1,updated_at=?13,updated_by=?14 WHERE id=?1 AND version=?15",
             params![real_id, v.name, v.base.normalized, v.vault_ref, v.auth_scheme,
                     v.health_path, v.allow_private as i64, v.allow_insecure as i64,
-                    v.enabled as i64, v.transport, v.instance_id, now_str(), ctx.username, cur["version"].as_i64()])?;
+                    v.enabled as i64, v.transport, v.instance_id, v.auto_create_endpoints as i64, now_str(), ctx.username, cur["version"].as_i64()])?;
         if changed == 0 {
             return Err(ApiError::conflict("VERSION_CONFLICT: adapter version conflict; re-read"));
         }
@@ -1415,7 +1421,25 @@ fn sync_adapter(e: &Engine, p: &Value) -> Result<Value, ApiError> {
             }
         }
     }
-    finish(e, "completed", &json!({"source": cfg.ty, "vendor": vendor,
+    // #105: optional NetBox/netsot auto-create CI+Relay endpoints
+    // for every SoT device with a management IP (dedupe by IP,
+    // no credential profile; operator applies shared profile in
+    // Discovery bulk import if wanted).
+    let mut auto_endpoints = json!(null);
+    if cfg.auto_create_endpoints {
+        let mut st = e.conn.prepare(
+            "SELECT name,vendor,management_ip FROM sot_devices WHERE management_ip IS NOT NULL AND management_ip != '' ORDER BY name LIMIT 1024")?;
+        let devs: Vec<Value> = st.query_map([], |r| Ok(json!({
+            "hostname": r.get::<_,String>(0)?, "vendor": r.get::<_,Option<String>>(1)?,
+            "ip": r.get::<_,String>(2)?}))).map_err(ApiError::from)?
+            .collect::<Result<Vec<_>,_>>().map_err(ApiError::from)?;
+        drop(st);
+        if !devs.is_empty() {
+            auto_endpoints = crate::discovery::bulk_import_devices(e, &ctx, &devs, &json!({}))
+                .unwrap_or_else(|err| json!({"error": err.message}));
+        } else { auto_endpoints = json!({"devices": 0}); }
+    }
+    finish(e, "completed", &json!({"source": cfg.ty, "vendor": vendor, "autoEndpoints": auto_endpoints,
         "seen": seen, "createdDraft": created,
         "matched": matched, "conflicts": conflicts, "missing": missing,
         "skipped": skipped, "errors": errors}), None)

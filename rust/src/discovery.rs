@@ -956,6 +956,326 @@ fn status(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     }))
 }
 
+
+// ---------------------------------------------------------------- #105 subnet bulk discovery
+pub const SUBNET_PORTS: &[u16] = &[22, 23, 80, 443, 830, 8728, 8729, 5985, 5986];
+pub const SUBNET_MAX_HOSTS: usize = 1024; // one /22, or queued /24s
+
+fn parse_cidr(t: &str) -> Result<Vec<Ipv4Addr>, ApiError> {
+    let t = t.trim();
+    let (addr, len) = match t.split_once('/') {
+        Some((a, l)) => (a, l.parse::<u32>().map_err(|_| ApiError::validation(format!("CIDR {t}: bad prefix")))?),
+        None => (t, 32),
+    };
+    let ip: Ipv4Addr = addr.parse().map_err(|_| ApiError::validation(format!("CIDR {t}: literal IPv4 CIDR only")))?;
+    if len < 22 || len > 32 {
+        return Err(ApiError::validation(format!("CIDR {t}: prefix must be /22../32 (max 1024 hosts); queue multiple /24s for larger ranges")));
+    }
+    let base = u32::from(ip) & if len == 0 { 0 } else { u32::MAX << (32 - len) };
+    let count = 1usize << (32 - len);
+    Ok((0..count).map(|i| Ipv4Addr::from(base + i as u32)).collect())
+}
+fn ip_blocked(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 169 && o[1] == 254 // link-local incl cloud metadata 169.254.169.254
+        || o[0] >= 224 // multicast/reserved
+        || o[0] == 0
+}
+fn ip_is_private(ip: Ipv4Addr) -> bool { is_private(IpAddr::V4(ip)) || ip.is_loopback() }
+fn guess_vendor(ports: &[u16]) -> &'static str {
+    if ports.contains(&8728) || ports.contains(&8729) { "MikroTik (guess: WinBox/API port)" }
+    else if ports.contains(&5985) || ports.contains(&5986) { "Windows/WinRM (guess)" }
+    else if ports.contains(&830) { "NETCONF device (guess)" }
+    else if ports.contains(&22) { "SSH device (guess)" }
+    else if ports.contains(&443) || ports.contains(&80) { "Web device (guess)" }
+    else { "unknown" }
+}
+fn probe_host(ip: Ipv4Addr, ports: &[u16]) -> Vec<u16> {
+    ports.iter().cloned().filter(|port| {
+        TcpStream::connect_timeout(&SocketAddr::new(IpAddr::V4(ip), *port), Duration::from_millis(700)).is_ok()
+    }).collect()
+}
+fn subnet_scan(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "discovery.subnet.scan", PERM_WRITE)?;
+    reject_unknown(p, &["cidrs", "cidr", "ports", "confirm", "confirmPublic"])?;
+    if p.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(ApiError::validation("confirm:true required: operator confirms this subnet scan is authorized"));
+    }
+    let mut cidrs: Vec<String> = p.get("cidrs").and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+    if let Some(c) = s(p, "cidr") { cidrs.push(c); }
+    if cidrs.is_empty() || cidrs.len() > 16 {
+        return Err(ApiError::validation("cidrs: 1..16 CIDRs (queue /24s; total cap 1024 hosts per scan call)"));
+    }
+    let ports: Vec<u16> = match p.get("ports").and_then(|v| v.as_array()) {
+        Some(a) => {
+            let ps: Vec<u16> = a.iter().filter_map(|x| x.as_u64()).filter(|x| (1..=65535).contains(x)).map(|x| x as u16).collect();
+            if ps.is_empty() || ps.len() > 32 { return Err(ApiError::validation("ports: 1..32 TCP ports")); }
+            ps
+        }
+        None => SUBNET_PORTS.to_vec(),
+    };
+    let mut hosts: Vec<Ipv4Addr> = Vec::new();
+    for c in &cidrs { hosts.extend(parse_cidr(c)?); }
+    hosts.sort(); hosts.dedup();
+    if hosts.len() > SUBNET_MAX_HOSTS {
+        return Err(ApiError::validation(format!("scan cap {SUBNET_MAX_HOSTS} hosts per call (got {}); queue multiple /24 scans", hosts.len())));
+    }
+    let confirm_public = p.get("confirmPublic").and_then(|v| v.as_bool()) == Some(true);
+    for ip in &hosts {
+        if ip_blocked(*ip) {
+            return Err(ApiError::validation(format!("{ip}: link-local/metadata/multicast/reserved addresses are never scanned")));
+        }
+        if !ip_is_private(*ip) && !confirm_public {
+            return Err(ApiError::validation(format!("{ip}: public address; set confirmPublic:true only for ranges you own/are authorized to scan")));
+        }
+    }
+    let run_id = uuid::Uuid::new_v4().to_string();
+    e.conn.execute("INSERT INTO discovery_subnet_runs(id,cidrs_json,ports_json,status,total,scanned,found,created_by,created_at) VALUES(?1,?2,?3,'running',?4,0,0,?5,?6)",
+        params![run_id, json!(cidrs).to_string(), json!(ports).to_string(), hosts.len() as i64, ctx.username, now_str()])?;
+    // Bounded concurrency: 64 worker threads over host chunks.
+    let mut results: Vec<Value> = Vec::new();
+    for chunk in hosts.chunks(64) {
+        let handles: Vec<_> = chunk.iter().map(|ip| {
+            let ip = *ip; let ports = ports.clone();
+            std::thread::spawn(move || (ip, probe_host(ip, &ports)))
+        }).collect();
+        for h in handles {
+            if let Ok((ip, open)) = h.join() {
+                if !open.is_empty() {
+                    results.push(json!({"ip": ip.to_string(), "hostname": "", "openPorts": open,
+                        "guess": guess_vendor(&open), "alive": true}));
+                }
+            }
+        }
+        let scanned = (results.len() as i64).min(hosts.len() as i64);
+        let _ = e.conn.execute("UPDATE discovery_subnet_runs SET scanned=scanned+?2,found=?3 WHERE id=?1",
+            params![run_id, chunk.len() as i64, scanned]);
+    }
+    results.sort_by_key(|r| r["ip"].as_str().unwrap_or_default().parse::<Ipv4Addr>().map(u32::from).unwrap_or(0));
+    crate::itsm::in_tx(e, |e| {
+        for r in &results {
+            e.conn.execute("INSERT OR IGNORE INTO discovery_subnet_results(id,run_id,ip,hostname,open_ports_json,guess,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![uuid::Uuid::new_v4().to_string(), run_id, r["ip"].as_str().unwrap_or_default(),
+                    r["hostname"].as_str().unwrap_or_default(), r["openPorts"].to_string(),
+                    r["guess"].as_str().unwrap_or_default(), now_str()])?;
+        }
+        e.conn.execute("UPDATE discovery_subnet_runs SET status='completed',scanned=?2,found=?3,finished_at=?4 WHERE id=?1",
+            params![run_id, hosts.len() as i64, results.len() as i64, now_str()])?;
+        emit(e, &ctx, "discovery.subnet.scanned", &run_id,
+            json!({"state":"completed","total":hosts.len(),"found":results.len()}));
+        Ok(())
+    })?;
+    let _ = e.audit(&ctx.username, "discovery.subnet.scan", &run_id, "success",
+        &format!("cidrs={} hosts={} found={} ports={:?} no credential attempts", cidrs.join(","), hosts.len(), results.len(), ports));
+    Ok(json!({"runId": run_id, "status": "completed", "total": hosts.len(),
+        "scanned": hosts.len(), "found": results.len(), "results": results,
+        "note": "TCP connect only; no login/credential attempts; hostname blank unless imported via CSV"}))
+}
+fn subnet_list(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    require(e, p, "discovery.subnet.list", PERM_READ)?;
+    reject_unknown(p, &["limit"])?;
+    let lim = limit(p)?;
+    let mut stmt = e.conn.prepare("SELECT id,cidrs_json,ports_json,status,total,scanned,found,created_by,created_at,finished_at FROM discovery_subnet_runs ORDER BY created_at DESC LIMIT ?1")?;
+    let runs: Vec<Value> = stmt.query_map(params![lim], |r| Ok(json!({
+        "id": r.get::<_,String>(0)?, "cidrs": serde_json::from_str::<Value>(&r.get::<_,String>(1)?).unwrap_or(json!([])),
+        "ports": serde_json::from_str::<Value>(&r.get::<_,String>(2)?).unwrap_or(json!([])),
+        "status": r.get::<_,String>(3)?, "total": r.get::<_,i64>(4)?, "scanned": r.get::<_,i64>(5)?,
+        "found": r.get::<_,i64>(6)?, "createdBy": r.get::<_,String>(7)?,
+        "createdAt": r.get::<_,String>(8)?, "finishedAt": r.get::<_,Option<String>>(9)?,
+    }))).map_err(ApiError::from)?.collect::<Result<_,_>>().map_err(ApiError::from)?;
+    Ok(json!({"items": runs}))
+}
+
+/// Bulk import devices (scan results and/or CSV rows) as CI +
+/// Relay endpoint (+ shared credential profile by vault ref, +
+/// SoT draft device when siteId given). Dedupe by management IP:
+/// existing endpoint address / CI attribute / SoT management_ip
+/// are reused, never duplicated. Per-device errors collected.
+pub fn bulk_import_devices(e: &Engine, ctx: &SessionCtx, devices: &[Value], opts: &Value) -> Result<Value, ApiError> {
+    if devices.is_empty() || devices.len() > 1024 {
+        return Err(ApiError::validation("devices: 1..1024 per bulk import"));
+    }
+    let site_id = opts.get("siteId").and_then(|v| v.as_str()).map(|x| x.to_string());
+    let secret_ref = opts.get("credentialSecretRef").and_then(|v| v.as_str()).map(|x| x.to_string());
+    let cred_user = opts.get("credentialUsername").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let cred_kind = opts.get("credentialKind").and_then(|v| v.as_str()).unwrap_or("password").to_string();
+    let transport = opts.get("transport").and_then(|v| v.as_str()).unwrap_or("ssh").to_string();
+    if !["ssh", "tcp-cli", "eapi"].contains(&transport.as_str()) {
+        return Err(ApiError::validation("transport must be ssh|tcp-cli|eapi"));
+    }
+    if let Some(sr) = &secret_ref {
+        let n: i64 = e.conn.query_row("SELECT COUNT(*) FROM secrets WHERE id=?1", params![sr], |r| r.get(0))?;
+        if n == 0 { return Err(ApiError::validation("credentialSecretRef: secret not found (vault ref only, never a value)")); }
+    }
+    if let Some(sid) = &site_id {
+        let n: i64 = e.conn.query_row("SELECT COUNT(*) FROM sot_sites WHERE id=?1", params![sid], |r| r.get(0))?;
+        if n == 0 { return Err(ApiError::validation("siteId: SoT site not found")); }
+    }
+    let (mut ci_created, mut ci_reused, mut ep_created, mut ep_reused, mut cred_created, mut sot_created, mut sot_reused) = (0,0,0,0,0,0,0);
+    let mut errors: Vec<Value> = Vec::new();
+    let mut imported: Vec<Value> = Vec::new();
+    for d in devices {
+        let ip_s = d.get("ip").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
+        let ip: Ipv4Addr = match ip_s.parse() {
+            Ok(v) => v,
+            Err(_) => { errors.push(json!({"ip": ip_s, "error": "invalid IPv4"})); continue; }
+        };
+        if ip_blocked(ip) { errors.push(json!({"ip": ip_s, "error": "blocked address class"})); continue; }
+        let hostname = d.get("hostname").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
+        let vendor = d.get("vendor").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
+        let name = if hostname.is_empty() { format!("device-{ip_s}") } else { hostname.clone() };
+        let open: Vec<i64> = d.get("openPorts").and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
+        let port: i64 = d.get("port").and_then(|v| v.as_i64())
+            .unwrap_or_else(|| if open.contains(&22) { 22 } else if open.contains(&443) { 443 } else { 22 });
+        let one = (|| -> Result<Value, ApiError> {
+            // CI dedupe: existing endpoint address, else CI attribute.
+            let existing_ci: Option<String> = e.conn.query_row(
+                "SELECT ci_id FROM device_endpoints WHERE address=?1 LIMIT 1", params![ip_s],
+                |r| r.get(0)).optional().map_err(ApiError::from)?;
+            let existing_ci = match existing_ci {
+                Some(c) => Some(c),
+                None => e.conn.query_row(
+                    "SELECT id FROM itsm_cmdb_cis WHERE deleted_at IS NULL AND json_extract(attributes_json,'$.managementIp')=?1 LIMIT 1",
+                    params![ip_s], |r| r.get(0)).optional().map_err(ApiError::from)?,
+            };
+            let (ci_id, ci_new) = match existing_ci {
+                Some(c) => (c, false),
+                None => {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let number = format!("CI-{}", &id[..8]);
+                    e.conn.execute("INSERT INTO itsm_cmdb_cis(id,number,ci_class,name,display_name,description,attributes_json,status,discovery_source,confidence,lifecycle_state,source,created_by,created_at,updated_by,updated_at) VALUES(?1,?2,'network_device',?3,?3,?4,?5,'unknown','subnet-discovery','unverified','proposed','discovery',?6,?7,?6,?7)",
+                        params![id, number, name,
+                            format!("Bulk discovery import {ip_s} vendor={vendor} ports={open:?}"),
+                            json!({"managementIp": ip_s, "vendor": vendor, "openPorts": open}).to_string(),
+                            ctx.username, now_str()])?;
+                    (id, true)
+                }
+            };
+            // Endpoint dedupe ci+address+port.
+            let ep_existing: Option<String> = e.conn.query_row(
+                "SELECT id FROM device_endpoints WHERE ci_id=?1 AND address=?2 AND port=?3 LIMIT 1",
+                params![ci_id, ip_s, port], |r| r.get(0)).optional().map_err(ApiError::from)?;
+            let (ep_id, ep_new) = match ep_existing {
+                Some(x) => (x, false),
+                None => {
+                    let id = format!("ep_{}", uuid::Uuid::new_v4());
+                    e.conn.execute("INSERT INTO device_endpoints(id,ci_id,kind,address,port,transport,tls_verify,is_primary,state,created_by,created_at,updated_by,updated_at) VALUES(?1,?2,'management',?3,?4,?5,1,1,'active',?6,?7,?6,?7)",
+                        params![id, ci_id, ip_s, port, transport, ctx.username, now_str()])?;
+                    (id, true)
+                }
+            };
+            // Shared credential profile (vault ref) dedupe ci+ref.
+            let mut cred_new = false;
+            if let Some(sr) = &secret_ref {
+                let n: i64 = e.conn.query_row(
+                    "SELECT COUNT(*) FROM device_credentials WHERE ci_id=?1 AND secret_ref=?2 AND state='active'",
+                    params![ci_id, sr], |r| r.get(0))?;
+                if n == 0 {
+                    let cid = format!("cred_{}", uuid::Uuid::new_v4());
+                    e.conn.execute("INSERT INTO device_credentials(id,ci_id,endpoint_id,secret_ref,kind,privilege,username,state,created_by,created_at,updated_by,updated_at) VALUES(?1,?2,?3,?4,?5,'read-only',?6,'active',?7,?8,?7,?8)",
+                        params![cid, ci_id, ep_id, sr, cred_kind, cred_user, ctx.username, now_str()])?;
+                    let _ = crate::vault::bind(e, &ctx.username, sr, "relay", &cid);
+                    cred_new = true;
+                }
+            }
+            // SoT draft device dedupe management_ip.
+            let (mut sot_id, mut sot_new) = (None::<String>, false);
+            if let Some(sid) = &site_id {
+                let ex: Option<String> = e.conn.query_row(
+                    "SELECT id FROM sot_devices WHERE management_ip=?1 LIMIT 1", params![ip_s],
+                    |r| r.get(0)).optional().map_err(ApiError::from)?;
+                match ex {
+                    Some(x) => sot_id = Some(x),
+                    None => {
+                        let id = uuid::Uuid::new_v4().to_string();
+                        // Unique (site,name): suffix IP if name taken.
+                        let taken: i64 = e.conn.query_row(
+                            "SELECT COUNT(*) FROM sot_devices WHERE site_id=?1 AND name=?2",
+                            params![sid, name], |r| r.get(0))?;
+                        let dname = if taken > 0 { format!("{name}-{ip_s}") } else { name.clone() };
+                        e.conn.execute("INSERT INTO sot_devices(id,site_id,name,vendor,management_ip,status,description,created_at,created_by,updated_at,updated_by) VALUES(?1,?2,?3,?4,?5,'draft',?6,?7,?8,?7,?8)",
+                            params![id, sid, dname, if vendor.is_empty() { None } else { Some(vendor.clone()) },
+                                ip_s, "Bulk subnet discovery import; review before activating.", now_str(), ctx.username])?;
+                        sot_id = Some(id); sot_new = true;
+                    }
+                }
+            }
+            Ok(json!({"ip": ip_s, "ciId": ci_id, "ciCreated": ci_new, "endpointId": ep_id,
+                "endpointCreated": ep_new, "credentialCreated": cred_new,
+                "sotDeviceId": sot_id, "sotCreated": sot_new}))
+        })();
+        match one {
+            Ok(v) => {
+                if v["ciCreated"].as_bool() == Some(true) { ci_created += 1; } else { ci_reused += 1; }
+                if v["endpointCreated"].as_bool() == Some(true) { ep_created += 1; } else { ep_reused += 1; }
+                if v["credentialCreated"].as_bool() == Some(true) { cred_created += 1; }
+                if v["sotCreated"].as_bool() == Some(true) { sot_created += 1; }
+                else if site_id.is_some() { sot_reused += 1; }
+                imported.push(v);
+            }
+            Err(err) => errors.push(json!({"ip": ip_s, "error": err.message})),
+        }
+    }
+    emit(e, ctx, "discovery.subnet.imported", "bulk",
+        json!({"state":"completed","devices":devices.len(),"ciCreated":ci_created,"endpointCreated":ep_created,"errors":errors.len()}));
+    let _ = e.audit(&ctx.username, "discovery.subnet.import", "bulk", "success",
+        &format!("devices={} ciCreated={ci_created} ciReused={ci_reused} endpointCreated={ep_created} endpointReused={ep_reused} credentialCreated={cred_created} sotCreated={sot_created} errors={}",
+            devices.len(), errors.len()));
+    Ok(json!({"devices": devices.len(), "ciCreated": ci_created, "ciReused": ci_reused,
+        "endpointCreated": ep_created, "endpointReused": ep_reused,
+        "credentialCreated": cred_created, "sotCreated": sot_created, "sotReused": sot_reused,
+        "errors": errors, "imported": imported}))
+}
+fn subnet_import(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "discovery.subnet.import", PERM_WRITE)?;
+    reject_unknown(p, &["devices", "siteId", "credentialSecretRef", "credentialUsername", "credentialKind", "transport", "confirm"])?;
+    if p.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(ApiError::validation("confirm:true required for bulk import"));
+    }
+    let devices = p.get("devices").and_then(|v| v.as_array()).cloned()
+        .ok_or_else(|| ApiError::validation("devices[] required"))?;
+    bulk_import_devices(e, &ctx, &devices, p)
+}
+fn parse_csv_devices(csv: &str) -> Result<Vec<Value>, ApiError> {
+    let mut lines = csv.lines().filter(|l| !l.trim().is_empty());
+    let header = lines.next().ok_or_else(|| ApiError::validation("CSV empty"))?;
+    let cols: Vec<String> = header.split(',').map(|c| c.trim().to_lowercase()).collect();
+    let idx = |names: &[&str]| cols.iter().position(|c| names.contains(&c.as_str()));
+    let ip_i = idx(&["ip", "management_ip", "managementip", "address"])
+        .ok_or_else(|| ApiError::validation("CSV header needs ip column (ip,hostname,vendor)"))?;
+    let host_i = idx(&["hostname", "name", "host"]);
+    let vendor_i = idx(&["vendor", "make", "platform"]);
+    let port_i = idx(&["port"]);
+    let mut out = Vec::new();
+    for (n, line) in lines.enumerate() {
+        if out.len() >= 1024 { return Err(ApiError::validation("CSV cap 1024 rows per import")); }
+        let f: Vec<&str> = line.split(',').map(|x| x.trim()).collect();
+        let get = |i: Option<usize>| i.and_then(|i| f.get(i)).map(|x| x.to_string()).unwrap_or_default();
+        let ip = f.get(ip_i).map(|x| x.trim().to_string()).unwrap_or_default();
+        if ip.parse::<Ipv4Addr>().is_err() {
+            return Err(ApiError::validation(format!("CSV row {}: invalid ip '{ip}'", n + 2)));
+        }
+        let mut d = json!({"ip": ip, "hostname": get(host_i), "vendor": get(vendor_i)});
+        if let Ok(port) = get(port_i).parse::<i64>() { d["port"] = json!(port); }
+        out.push(d);
+    }
+    if out.is_empty() { return Err(ApiError::validation("CSV has no device rows")); }
+    Ok(out)
+}
+fn csv_import(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "discovery.csv.import", PERM_WRITE)?;
+    reject_unknown(p, &["csv", "siteId", "credentialSecretRef", "credentialUsername", "credentialKind", "transport", "confirm"])?;
+    if p.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(ApiError::validation("confirm:true required for CSV bulk import"));
+    }
+    let csv = req(p, "csv")?;
+    if csv.len() > 1_048_576 { return Err(ApiError::validation("CSV cap 1 MiB")); }
+    let devices = parse_csv_devices(&csv)?;
+    bulk_import_devices(e, &ctx, &devices, p)
+}
+
 pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> {
     match method {
         "discovery.status" => status(e, p),
@@ -971,6 +1291,40 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
         "discovery.draft.get" => draft_get(e, p),
         "discovery.draft.promote" => draft_promote(e, p),
         "discovery.draft.reject" => draft_reject(e, p),
+        "discovery.subnet.scan" => subnet_scan(e, p),
+        "discovery.subnet.list" => subnet_list(e, p),
+        "discovery.subnet.import" => subnet_import(e, p),
+        "discovery.csv.import" => csv_import(e, p),
         _ => Err(ApiError::validation(format!("unknown discovery method {method}"))),
+    }
+}
+
+#[cfg(test)]
+mod subnet_tests {
+    use super::*;
+    #[test]
+    fn cidr_parse_and_cap() {
+        assert_eq!(parse_cidr("10.20.4.0/24").unwrap().len(), 256);
+        assert_eq!(parse_cidr("10.20.4.0/22").unwrap().len(), 1024);
+        assert_eq!(parse_cidr("10.20.4.7").unwrap().len(), 1);
+        assert!(parse_cidr("10.20.0.0/21").is_err());
+        assert!(parse_cidr("example.com/24").is_err());
+        assert!(ip_blocked("169.254.169.254".parse().unwrap()));
+        assert!(!ip_blocked("10.20.4.1".parse().unwrap()));
+    }
+    #[test]
+    fn csv_parse() {
+        let d = parse_csv_devices("ip,hostname,vendor\n10.0.0.1,sw1,Cisco\n10.0.0.2,sw2,Arista\n").unwrap();
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0]["hostname"], "sw1");
+        assert!(parse_csv_devices("hostname\nsw1\n").is_err());
+        assert!(parse_csv_devices("ip\n999.0.0.1\n").is_err());
+    }
+    #[test]
+    fn scan_localhost_fixture() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let open = probe_host("127.0.0.1".parse().unwrap(), &[port]);
+        assert_eq!(open, vec![port]);
     }
 }

@@ -195,3 +195,53 @@ fn discovery_t8_e2e() {
     e.err("api.token.create", json!({"sessionId":admin,"name":"disc-write","scopes":["discovery:write"]}));
     e.err("api.token.create", json!({"sessionId":admin,"name":"disc-admin","scopes":["discovery:admin"]}));
 }
+
+#[test]
+fn subnet_bulk_discovery_e2e() {
+    let mut e = E::new();
+    e.ok("auth.setupFirstAdmin", json!({"username":"admin","password":"correct-horse-battery","enableMfa":false}));
+    let admin = e.ok("auth.login", json!({"username":"admin","password":"correct-horse-battery"}))
+        ["sessionId"].as_str().unwrap().to_string();
+    let viewer = e.user(&admin, "viewer1", "Approver");
+    // Auth: viewer cannot scan/import; confirm required; public refused.
+    e.err("discovery.subnet.scan", json!({"sessionId":viewer,"cidrs":["10.20.4.0/24"],"confirm":true}));
+    e.err("discovery.subnet.scan", json!({"sessionId":admin,"cidrs":["10.20.4.0/24"]}));
+    e.err("discovery.subnet.scan", json!({"sessionId":admin,"cidrs":["8.8.8.0/24"],"confirm":true}));
+    e.err("discovery.subnet.scan", json!({"sessionId":admin,"cidrs":["169.254.169.0/24"],"confirm":true,"confirmPublic":true}));
+    e.err("discovery.subnet.scan", json!({"sessionId":admin,"cidrs":["10.20.0.0/21"],"confirm":true}));
+    // Scan localhost fixture port.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let scan = e.ok("discovery.subnet.scan", json!({"sessionId":admin,
+        "cidrs":["127.0.0.1/32"],"ports":[port],"confirm":true}));
+    assert_eq!(scan["found"], 1, "{scan}");
+    assert_eq!(scan["results"][0]["openPorts"][0], port);
+    // Bulk import 100 devices + shared credential profile, dedupe on re-import.
+    let secret = e.ok("aaa.secrets.create", json!({"sessionId":admin,"name":"shared-device-cred",
+        "kind":"device-credential","value":"fixture-only-value"}));
+    let secret_id = secret["id"].as_str().unwrap().to_string();
+    let site = e.ok("sot.site.create", json!({"sessionId":admin,"name":"HQ","slug":"hq"}));
+    let site_id = site["id"].as_str().unwrap().to_string();
+    let devices: Vec<Value> = (1..=100).map(|i| json!({"ip":format!("10.20.4.{i}"),
+        "hostname":format!("sw{i}"),"vendor":"Cisco","openPorts":[22,443]})).collect();
+    let imp = e.ok("discovery.subnet.import", json!({"sessionId":admin,"devices":devices,
+        "siteId":site_id,"credentialSecretRef":secret_id,"credentialUsername":"netops","confirm":true}));
+    assert_eq!(imp["ciCreated"], 100, "{imp}");
+    assert_eq!(imp["endpointCreated"], 100);
+    assert_eq!(imp["credentialCreated"], 100);
+    assert_eq!(imp["sotCreated"], 100);
+    let devices2: Vec<Value> = (1..=100).map(|i| json!({"ip":format!("10.20.4.{i}"),
+        "hostname":format!("sw{i}"),"vendor":"Cisco","openPorts":[22]})).collect();
+    let imp2 = e.ok("discovery.subnet.import", json!({"sessionId":admin,"devices":devices2,
+        "siteId":site_id,"credentialSecretRef":secret_id,"credentialUsername":"netops","confirm":true}));
+    assert_eq!(imp2["ciCreated"], 0, "{imp2}");
+    assert_eq!(imp2["ciReused"], 100);
+    assert_eq!(imp2["endpointCreated"], 0);
+    assert_eq!(imp2["credentialCreated"], 0);
+    assert_eq!(imp2["sotCreated"], 0);
+    // CSV import.
+    let csv = e.ok("discovery.csv.import", json!({"sessionId":admin,"confirm":true,
+        "csv":"ip,hostname,vendor\n10.20.5.1,rtr1,Arista\n10.20.5.2,rtr2,Juniper\n"}));
+    assert_eq!(csv["ciCreated"], 2, "{csv}");
+    e.err("discovery.csv.import", json!({"sessionId":viewer,"confirm":true,"csv":"ip\n10.20.5.3\n"}));
+}

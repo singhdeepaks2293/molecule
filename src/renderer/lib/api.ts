@@ -879,6 +879,11 @@ export interface RendererApi {
   adapterWebhookCreateOrRotate(req?: any): Promise<ApiResult<any>>;
   adapterWebhookDisable(req?: any): Promise<ApiResult<any>>;
   adapterWebhookTest(req?: any): Promise<ApiResult<any>>;
+  discoverySubnetScan(req?: any): Promise<ApiResult<any>>;
+  discoverySubnetList(req?: any): Promise<ApiResult<any>>;
+  discoverySubnetImport(req?: any): Promise<ApiResult<any>>;
+  discoveryCsvImport(req?: any): Promise<ApiResult<any>>;
+  vaultSecretsList(req?: any): Promise<ApiResult<any>>;
   configVarSetList(req?: any): Promise<ApiResult<any>>;
   configVarSetCreate(req?: any): Promise<ApiResult<any>>;
   configVarSetUpdate(req?: any): Promise<ApiResult<any>>;
@@ -3457,6 +3462,11 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     adapterWebhookCreateOrRotate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterWebhookCreateOrRotate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterWebhookDisable: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterWebhookDisable({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterWebhookTest: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterWebhookTest({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoverySubnetScan: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoverySubnetScan({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoverySubnetList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoverySubnetList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoverySubnetImport: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoverySubnetImport({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    discoveryCsvImport: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).discoveryCsvImport({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    vaultSecretsList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).vaultSecretsList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

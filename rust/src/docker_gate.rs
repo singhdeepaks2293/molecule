@@ -481,6 +481,12 @@ pub struct DbEvidence {
     pub schema_version: Option<i64>,
     pub latest_operation_id: Option<String>,
     pub latest_operation_state: Option<String>,
+    /// #104: user rows in DB (None = table absent/unreadable).
+    /// Zero users + zero update operations + zero control evidence
+    /// proves a fresh unadopted install that restarted before the
+    /// first admin was created — still fresh, not gated.
+    pub user_count: Option<i64>,
+    pub update_operation_count: Option<i64>,
     pub error: Option<String>,
 }
 
@@ -1107,6 +1113,26 @@ pub fn db_evidence_from_conn(conn: &rusqlite::Connection) -> DbEvidence {
         Ok(false) => {}
         Err(e) => ev.error = Some(format!("database inspection failed: {e}")),
     }
+    match table_exists("users") {
+        Ok(true) => {
+            ev.user_count = conn
+                .query_row("SELECT COUNT(*) FROM users", [], |r| r.get::<_, i64>(0))
+                .ok();
+        }
+        Ok(false) => ev.user_count = Some(0),
+        Err(e) => ev.error = Some(format!("database inspection failed: {e}")),
+    }
+    match table_exists("update_operations") {
+        Ok(true) => {
+            ev.update_operation_count = conn
+                .query_row("SELECT COUNT(*) FROM update_operations", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .ok();
+        }
+        Ok(false) => ev.update_operation_count = Some(0),
+        Err(e) => ev.error = Some(format!("database inspection failed: {e}")),
+    }
     ev
 }
 
@@ -1170,6 +1196,22 @@ fn evaluate(
         } else if allow_fresh && !data_is_present {
             state.decision = GateDecision::Fresh;
             reasons.push("fresh deployment (unadopted)".to_string());
+        } else if allow_fresh
+            && db.error.is_none()
+            && db.user_count == Some(0)
+            && db.update_operation_count == Some(0)
+            && db.latest_operation_id.is_none()
+        {
+            // #104: restarted before first admin (e.g. port change).
+            // Data volume exists but DB proves nothing was ever set
+            // up and no update ever ran: still fresh unadopted.
+            // Adopted deployments have users and/or update
+            // operations, so losing control evidence stays gated.
+            state.decision = GateDecision::Fresh;
+            reasons.push(
+                "fresh deployment (unadopted): no adoption evidence, no users, no update operations; restart before first admin"
+                    .to_string(),
+            );
         } else {
             reasons.push(
                 "adoption evidence missing on a deployment with existing data (adopted-or-unknown, never fresh)"
@@ -1494,7 +1536,7 @@ pub const READ_METHODS: &[&str] = &[
     "adapter.type.list","adapter.list","adapter.get",
     "adapter.binding.list","adapter.conflict.list","adapter.customFieldRegistry.list","adapter.syncRun.list",
     "adapter.itsm.ticket.list","adapter.itsm.ticket.get","adapter.itsm.approval.list","adapter.itsm.activity.list",
-    "adapter.itsm.wiring.list","adapter.itsm.trigger.list","adapter.cron.list","adapter.webhook.get",
+    "adapter.itsm.wiring.list","adapter.itsm.trigger.list","adapter.cron.list","adapter.webhook.get","discovery.subnet.list",
     // Config #83 T4 reads.
     "config.varSet.list","config.render.list","config.render.get",
     "config.drift.list","config.drift.get",
@@ -1711,7 +1753,7 @@ pub const WRITE_METHODS: &[&str] = &[
     "adapter.itsm.stage.request","adapter.itsm.stage.decide","adapter.itsm.comment","adapter.itsm.approval.decide",
     "adapter.itsm.wiring.create","adapter.itsm.wiring.delete","adapter.itsm.trigger.decide","adapter.itsm.trigger.tick",
     "adapter.cron.create","adapter.cron.update","adapter.cron.delete","adapter.cron.runNow",
-    "adapter.webhook.createOrRotate","adapter.webhook.disable","adapter.webhook.test","adapter.webhook.receive",
+    "adapter.webhook.createOrRotate","adapter.webhook.disable","adapter.webhook.test","adapter.webhook.receive","discovery.subnet.scan","discovery.subnet.import","discovery.csv.import",
     // Config #83 T4 writes (render reads git; propose writes spine).
     "config.varSet.create","config.varSet.update","config.varSet.delete",
     "config.render.create","config.drift.create","config.propose",
@@ -2173,6 +2215,46 @@ mod tests {
         assert!(parse_attestation(raw.as_bytes(), None).is_err());
     }
     #[test]
+    fn fresh_restart_before_first_admin_stays_fresh() {
+        // #104 regression: fresh Docker install restarted (port
+        // change) before first admin: data present, zero control
+        // evidence, DB has no users / no update operations.
+        let control = |any: bool| ControlEvidence {
+            dir: None,
+            dir_error: None,
+            gate_present: Some(false),
+            gate_operation_id: None,
+            marker: None,
+            attestation: None,
+            public_key: None,
+            fingerprint: None,
+            any_evidence: any,
+            errors: Vec::new(),
+        };
+        let db = |users: Option<i64>, ops: Option<i64>| DbEvidence {
+            present: true,
+            instance_id: Some("instance-uuid".into()),
+            schema_version: Some(62),
+            latest_operation_id: None,
+            latest_operation_state: None,
+            user_count: users,
+            update_operation_count: ops,
+            error: None,
+        };
+        let state = evaluate(control(false), true, db(Some(0), Some(0)), true);
+        assert_eq!(state.decision, GateDecision::Fresh, "{:?}", state.reasons);
+        // Existing users (adopted-or-unknown losing evidence): gated.
+        let state = evaluate(control(false), true, db(Some(1), Some(0)), true);
+        assert_eq!(state.decision, GateDecision::GatedInconsistent);
+        // Update history: gated.
+        let state = evaluate(control(false), true, db(Some(0), Some(2)), true);
+        assert_eq!(state.decision, GateDecision::GatedInconsistent);
+        // Unknown counts: gated, never guessed fresh.
+        let state = evaluate(control(false), true, db(None, None), true);
+        assert_eq!(state.decision, GateDecision::GatedInconsistent);
+    }
+
+    #[test]
     fn evaluate_normal_when_deployment_and_instance_ids_differ() {
         // Adopted pre-existing deployment: deploymentId (adoption)
         // != instance_id (database). Conflating them gated the engine
@@ -2226,6 +2308,8 @@ mod tests {
             schema_version: Some(30),
             latest_operation_id: Some("op-1".into()),
             latest_operation_state: Some("promoted".into()),
+            user_count: Some(1),
+            update_operation_count: Some(1),
             error: None,
         };
         let state = evaluate(control, true, db, true);

@@ -1226,7 +1226,7 @@ export type MoleculeMethod =
   | "discovery.draft.list"
   | "discovery.draft.get"
   | "discovery.draft.promote"
-  | "discovery.draft.reject"
+  | "discovery.draft.reject" | "discovery.subnet.scan" | "discovery.subnet.list" | "discovery.subnet.import" | "discovery.csv.import"
   | "queen.status"
   | "queen.killSwitch.set"
   | "queen.subscription.create"
@@ -1991,6 +1991,11 @@ export interface MoleculeApi {
   adapterWebhookCreateOrRotate(req: any): Promise<ApiResult<any>>;
   adapterWebhookDisable(req: any): Promise<ApiResult<any>>;
   adapterWebhookTest(req: any): Promise<ApiResult<any>>;
+  discoverySubnetScan(req: any): Promise<ApiResult<any>>;
+  discoverySubnetList(req: any): Promise<ApiResult<any>>;
+  discoverySubnetImport(req: any): Promise<ApiResult<any>>;
+  discoveryCsvImport(req: any): Promise<ApiResult<any>>;
+  vaultSecretsList(req: any): Promise<ApiResult<any>>;
   configVarSetList(req: any): Promise<ApiResult<any>>;
   configVarSetCreate(req: any): Promise<ApiResult<any>>;
   configVarSetUpdate(req: any): Promise<ApiResult<any>>;

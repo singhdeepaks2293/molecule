@@ -752,6 +752,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "discovery.run.create","discovery.run.list","discovery.run.get",
     "discovery.draft.list","discovery.draft.get","discovery.draft.promote",
     "discovery.draft.reject",
+    "discovery.subnet.scan","discovery.subnet.list","discovery.subnet.import","discovery.csv.import",
     // Queen #83 T9 (15 methods; docs/schema/19-queen.md)
     "queen.status","queen.killSwitch.set","queen.subscription.create",
     "queen.subscription.list","queen.subscription.setEnabled",

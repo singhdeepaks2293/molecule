@@ -368,3 +368,4 @@ Items no per-area file could document from the code (see the per-area
 > `rollback_executed` were registered in v19 and now have
 > emitters, except `rollback_executed`, which fires only when a
 > restore capability exists).
+| 28 | [28-subnet-discovery.md](28-subnet-discovery.md) | #105 subnet bulk discovery + CSV + auto-endpoints (v63) |
