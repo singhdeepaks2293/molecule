@@ -611,6 +611,74 @@ fn adapters_t3_e2e() {
         json!({"sessionId":ro,"adapterId":itsm_id}));
     assert_eq!(wirings["items"].as_array().unwrap().len(), 1, "{wirings}");
 
+    // #102 cron tasks: admin-only CRUD, loud cron validation,
+    // Run now = same sync path, scheduler due run once + next
+    // advances (no double run), disable clears next.
+    e.err("adapter.cron.create", json!({"sessionId":op,"adapterId":itsm_id,
+        "name":"tickets","cronExpr":"*/15 * * * *"})); // adapter:admin only
+    e.err("adapter.cron.create", json!({"sessionId":ro,"adapterId":itsm_id,
+        "name":"tickets","cronExpr":"*/15 * * * *"}));
+    e.err("adapter.cron.create", json!({"sessionId":admin,"adapterId":itsm_id,
+        "name":"bad","cronExpr":"every 15 minutes"}));
+    e.err("adapter.cron.create", json!({"sessionId":admin,"adapterId":itsm_id,
+        "name":"bad","cronExpr":"0 0 30 2 *"})); // Feb 30 never runs
+    e.err("adapter.cron.create", json!({"sessionId":admin,"adapterId":custom["id"],
+        "name":"bad","cronExpr":"*/15 * * * *"})); // custom: no sync
+    let cron = e.ok("adapter.cron.create", json!({"sessionId":admin,
+        "adapterId":itsm_id,"name":"Sync tickets","cronExpr":"*/15 * * * *"}));
+    assert_eq!(cron["enabled"], true);
+    assert_eq!(cron["lastStatus"], "never");
+    assert!(cron["nextRunAt"].as_str().is_some(), "{cron}");
+    assert_eq!(cron["adapterSlug"], "itsm1");
+    let cron_id = cron["id"].as_str().unwrap().to_string();
+    let cron_list = e.ok("adapter.cron.list",
+        json!({"sessionId":ro,"adapterId":itsm_id}));
+    assert_eq!(cron_list["items"].as_array().unwrap().len(), 1);
+    e.err("adapter.cron.runNow", json!({"sessionId":op,"id":cron_id}));
+    let ran = e.ok("adapter.cron.runNow", json!({"sessionId":admin,"id":cron_id}));
+    assert_eq!(ran["lastStatus"], "completed", "{ran}");
+    assert_eq!(ran["syncCounts"]["seen"], 207, "same sync path: {ran}");
+    assert!(ran["lastRunAt"].as_str().is_some());
+    // Rename must not push next run out.
+    let renamed = e.ok("adapter.cron.update", json!({"sessionId":admin,
+        "id":cron_id,"name":"Sync tickets renamed"}));
+    assert_eq!(renamed["nextRunAt"], cron["nextRunAt"], "{renamed}");
+    // Disable clears next; re-enable on a due-soon schedule and
+    // let the engine scheduler tick run it exactly once.
+    let off = e.ok("adapter.cron.update", json!({"sessionId":admin,
+        "id":cron_id,"enabled":false}));
+    assert_eq!(off["nextRunAt"], Value::Null, "{off}");
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let target = ((now_secs + 75) / 60) * 60; // minute-aligned, ~75s out
+    let due_expr = format!("{} {} * * *", (target / 60) % 60, (target / 3600) % 24);
+    let on = e.ok("adapter.cron.update", json!({"sessionId":admin,
+        "id":cron_id,"enabled":true,"cronExpr":due_expr}));
+    assert!(on["nextRunAt"].as_str().is_some(), "{on}");
+    let mut due_row = Value::Null;
+    for _ in 0..75 {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let l = e.ok("adapter.cron.list", json!({"sessionId":ro,"adapterId":itsm_id}));
+        let row = l["items"][0].clone();
+        if row["lastStatus"] == "completed"
+            && row["lastRunAt"].as_str() > ran["lastRunAt"].as_str() {
+            due_row = row; break;
+        }
+    }
+    assert_eq!(due_row["lastStatus"], "completed",
+               "scheduler due run: {due_row}");
+    assert!(due_row["nextRunAt"].as_str() > due_row["lastRunAt"].as_str(),
+            "next advanced past run: {due_row}");
+    // No double run: lastRunAt stable across later scheduler ticks.
+    std::thread::sleep(std::time::Duration::from_secs(18));
+    let l2 = e.ok("adapter.cron.list", json!({"sessionId":ro,"adapterId":itsm_id}));
+    assert_eq!(l2["items"][0]["lastRunAt"], due_row["lastRunAt"],
+               "exactly one due run: {}", l2["items"][0]);
+    e.err("adapter.cron.delete", json!({"sessionId":op,"id":cron_id}));
+    e.ok("adapter.cron.delete", json!({"sessionId":admin,"id":cron_id}));
+    let empty = e.ok("adapter.cron.list", json!({"sessionId":ro}));
+    assert_eq!(empty["items"].as_array().unwrap().len(), 0);
+
     // REST read-only scope
     e.ok("api.posture.set", json!({"sessionId":admin,"surface":"api","enabled":true}));
     e.err("api.token.create", json!({"sessionId":admin,"name":"bad","scopes":["adapter:write"]}));

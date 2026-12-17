@@ -782,6 +782,7 @@ fn delete(e: &Engine, p: &Value) -> Result<Value, ApiError> {
     let id = cur["id"].as_str().unwrap_or_default().to_string();
     let old_ref = cur["vaultRef"].as_str().map(|x| x.to_string());
     crate::itsm::in_tx(e, |e| {
+        e.conn.execute("DELETE FROM adapter_sync_crons WHERE adapter_id=?1", params![id])?;
         e.conn.execute("DELETE FROM adapter_itsm_triggers WHERE adapter_id=?1", params![id])?;
         e.conn.execute("DELETE FROM adapter_itsm_wirings WHERE adapter_id=?1", params![id])?;
         e.conn.execute("DELETE FROM adapter_itsm_activities WHERE adapter_id=?1", params![id])?;
@@ -2409,6 +2410,405 @@ fn conflict_resolve(e: &Engine, p: &Value) -> Result<Value, ApiError> {
               "entityType": kind, "entityId": entity_id, "field": field}))
 }
 
+
+// ---------------------------------------------------------------- #102 sync cron
+/// Adapter sync cron tasks: a user schedules adapter.sync with a
+/// standard 5-field cron expression (minute hour day-of-month
+/// month day-of-week), evaluated in UTC. "Sync now" on the
+/// Adapters page stays manual; these tasks live in their own
+/// Cron Tasks tab. The engine scheduler tick (main loop, every
+/// 15 s) claims due tasks idempotently: one conditional UPDATE
+/// stamps running + claim lease + the NEXT run before sync
+/// starts, so a task can never overlap itself and a missed
+/// window coalesces into one run (no catch-up burst). A claim
+/// lease (30 min) lets a later tick reclaim a task whose engine
+/// died mid-sync instead of leaving it "running" forever.
+/// Scheduled runs execute as the least-privilege `system:cron`
+/// identity (adapter:write + sot:write only — exactly what
+/// adapter.sync checks); creating/editing/deleting/running a
+/// task by hand requires adapter:admin, listing adapter:read.
+pub struct CronExpr {
+    minute: Vec<bool>, hour: Vec<bool>, dom: Vec<bool>,
+    month: Vec<bool>, dow: Vec<bool>, // dow 0=Sunday..6
+    dom_restricted: bool, dow_restricted: bool,
+    pub normalized: String,
+}
+fn cron_field(raw: &str, lo: u32, hi: u32, name: &str)
+    -> Result<Vec<bool>, ApiError> {
+    let mut set = vec![false; (hi + 1) as usize];
+    if raw.is_empty() {
+        return Err(ApiError::validation(format!("cron {name} field is empty")));
+    }
+    for part in raw.split(',') {
+        if part.is_empty() {
+            return Err(ApiError::validation(format!(
+                "cron {name} field '{raw}': empty list item")));
+        }
+        let (range, step) = match part.split_once('/') {
+            Some((r, s)) => {
+                let step: u32 = s.parse().map_err(|_| ApiError::validation(
+                    format!("cron {name} field '{part}': step must be a number")))?;
+                if step == 0 {
+                    return Err(ApiError::validation(format!(
+                        "cron {name} field '{part}': step must be at least 1")));
+                }
+                (r, step)
+            }
+            None => (part, 1),
+        };
+        let (a, b) = if range == "*" {
+            (lo, hi)
+        } else if let Some((x, y)) = range.split_once('-') {
+            let a: u32 = x.parse().map_err(|_| ApiError::validation(
+                format!("cron {name} field '{part}': '{x}' is not a number")))?;
+            let b: u32 = y.parse().map_err(|_| ApiError::validation(
+                format!("cron {name} field '{part}': '{y}' is not a number")))?;
+            (a, b)
+        } else {
+            let a: u32 = range.parse().map_err(|_| ApiError::validation(
+                format!("cron {name} field '{part}': use numbers, *, ranges (1-5), \
+                         steps (*/15) and lists (1,15) — names are not supported")))?;
+            // "a/n" means a..max step n (standard cron).
+            if part.contains('/') { (a, hi) } else { (a, a) }
+        };
+        if a < lo || b > hi || a > b {
+            return Err(ApiError::validation(format!(
+                "cron {name} field '{part}': values must be {lo}-{hi} and start <= end")));
+        }
+        let mut v = a;
+        while v <= b {
+            set[v as usize] = true;
+            v += step;
+        }
+    }
+    Ok(set)
+}
+pub fn parse_cron(expr: &str) -> Result<CronExpr, ApiError> {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 {
+        return Err(ApiError::validation(format!(
+            "cron expression must have 5 fields \
+             (minute hour day-of-month month day-of-week), got {}: '{expr}'",
+            fields.len())));
+    }
+    let minute = cron_field(fields[0], 0, 59, "minute")?;
+    let hour = cron_field(fields[1], 0, 23, "hour")?;
+    let dom = cron_field(fields[2], 1, 31, "day-of-month")?;
+    let month = cron_field(fields[3], 1, 12, "month")?;
+    // Day-of-week accepts 0-7; both 0 and 7 are Sunday.
+    let dow_raw = cron_field(fields[4], 0, 7, "day-of-week")?;
+    let mut dow = vec![false; 7];
+    for (i, on) in dow_raw.iter().enumerate() {
+        if *on { dow[i % 7] = true; }
+    }
+    Ok(CronExpr {
+        dom_restricted: fields[2] != "*",
+        dow_restricted: fields[4] != "*",
+        minute, hour, dom, month, dow,
+        normalized: fields.join(" "),
+    })
+}
+impl CronExpr {
+    fn matches(&self, t: chrono::DateTime<chrono::Utc>) -> bool {
+        use chrono::{Datelike, Timelike};
+        if !self.minute[t.minute() as usize]
+            || !self.hour[t.hour() as usize]
+            || !self.month[t.month() as usize] {
+            return false;
+        }
+        let dom_ok = self.dom[t.day() as usize];
+        let dow_ok = self.dow[t.weekday().num_days_from_sunday() as usize];
+        // Standard cron: when BOTH day fields are restricted a
+        // day matches if EITHER matches; otherwise the restricted
+        // one (if any) governs.
+        match (self.dom_restricted, self.dow_restricted) {
+            (true, true) => dom_ok || dow_ok,
+            (true, false) => dom_ok,
+            (false, true) => dow_ok,
+            (false, false) => true,
+        }
+    }
+    /// First run strictly after `from`, minute-aligned (UTC).
+    /// None when nothing matches within 5 years (e.g. Feb 30) —
+    /// callers refuse such expressions loudly at save time.
+    pub fn next_after(&self, from: chrono::DateTime<chrono::Utc>)
+        -> Option<chrono::DateTime<chrono::Utc>> {
+        use chrono::Timelike;
+        let mut t = from
+            .with_second(0).and_then(|x| x.with_nanosecond(0))
+            .unwrap_or(from)
+            + chrono::Duration::minutes(1);
+        let limit = from + chrono::Duration::days(5 * 366);
+        while t <= limit {
+            if self.matches(t) { return Some(t); }
+            t += chrono::Duration::minutes(1);
+        }
+        None
+    }
+}
+fn cron_fmt(t: chrono::DateTime<chrono::Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+fn cron_next_str(expr: &CronExpr, from: chrono::DateTime<chrono::Utc>)
+    -> Result<String, ApiError> {
+    expr.next_after(from).map(cron_fmt).ok_or_else(|| ApiError::validation(
+        format!("cron expression '{}' never runs in the next 5 years \
+                 (check day/month, e.g. February 30 does not exist)",
+                expr.normalized)))
+}
+fn cron_row(e: &Engine, id: &str) -> Result<Value, ApiError> {
+    e.conn.query_row(
+        "SELECT c.id,c.adapter_id,a.slug,a.name,a.type,c.name,c.cron_expr,c.enabled,c.last_run_at,c.last_status,c.last_error,c.next_run_at,c.created_by,c.created_at,c.updated_by,c.updated_at FROM adapter_sync_crons c JOIN adapters a ON a.id=c.adapter_id WHERE c.id=?1",
+        params![id], |r| Ok(json!({
+            "id":r.get::<_,String>(0)?,"adapterId":r.get::<_,String>(1)?,
+            "adapterSlug":r.get::<_,String>(2)?,"adapterName":r.get::<_,String>(3)?,
+            "adapterType":r.get::<_,String>(4)?,"name":r.get::<_,String>(5)?,
+            "cronExpr":r.get::<_,String>(6)?,"enabled":r.get::<_,i64>(7)? != 0,
+            "lastRunAt":r.get::<_,Option<String>>(8)?,
+            "lastStatus":r.get::<_,String>(9)?,
+            "lastError":r.get::<_,Option<String>>(10)?,
+            "nextRunAt":r.get::<_,Option<String>>(11)?,
+            "createdBy":r.get::<_,String>(12)?,"createdAt":r.get::<_,String>(13)?,
+            "updatedBy":r.get::<_,String>(14)?,"updatedAt":r.get::<_,String>(15)?,
+            "timezone":"UTC"})))
+        .map_err(|_| ApiError::validation(format!("cron task not found: {id}")))
+}
+fn cron_validate_adapter(e: &Engine, adapter_id: &str) -> Result<Value, ApiError> {
+    let adapter = adapter_row(e, adapter_id)?;
+    let ty = adapter["type"].as_str().unwrap_or_default();
+    let info = type_info(ty).ok_or_else(|| ApiError::validation(
+        format!("unknown adapter type: {ty}")))?;
+    if !info.sync_supported {
+        return Err(ApiError::validation(format!(
+            "adapter '{}' ({ty}) does not support sync, so a cron sync task \
+             cannot run it (sync types: netbox, netsot, itsm)",
+            adapter["slug"].as_str().unwrap_or_default())));
+    }
+    Ok(adapter)
+}
+fn cron_name(p: &Value, fallback: Option<&str>) -> Result<String, ApiError> {
+    match s(p, "name") {
+        Some(n) => {
+            let n = n.trim().to_string();
+            if n.is_empty() || n.len() > 120 {
+                return Err(ApiError::validation("name must be 1-120 chars"));
+            }
+            Ok(n)
+        }
+        None => fallback.map(|x| x.to_string())
+            .ok_or_else(|| ApiError::validation("name required")),
+    }
+}
+fn cron_create(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.cron.create", PERM_ADMIN)?;
+    reject_unknown(p, &["adapterId", "name", "cronExpr", "enabled"])?;
+    let adapter = cron_validate_adapter(e, &req(p, "adapterId")?)?;
+    let adapter_id = adapter["id"].as_str().unwrap_or_default().to_string();
+    let name = cron_name(p, None)?;
+    let expr = parse_cron(&req(p, "cronExpr")?)?;
+    let enabled = p.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let next = if enabled {
+        Some(cron_next_str(&expr, chrono::Utc::now())?)
+    } else {
+        // Still validate it can ever run, even while disabled.
+        cron_next_str(&expr, chrono::Utc::now())?;
+        None
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "INSERT INTO adapter_sync_crons(id,adapter_id,name,cron_expr,enabled,last_status,next_run_at,created_by,created_at,updated_by,updated_at) VALUES(?1,?2,?3,?4,?5,'never',?6,?7,?8,?7,?8)",
+            params![id, adapter_id, name, expr.normalized, enabled as i64,
+                    next, ctx.username, now_str()])?;
+        emit(e, &ctx, "adapter.cron.created", &adapter_id,
+             json!({"state":"created","cronId":id,"cronExpr":expr.normalized,
+                    "enabled":enabled,"nextRunAt":next}));
+        Ok(())
+    })?;
+    audit(e, &ctx, "adapter.cron.create", &adapter_id);
+    cron_row(e, &id)
+}
+fn cron_update(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.cron.update", PERM_ADMIN)?;
+    reject_unknown(p, &["id", "adapterId", "name", "cronExpr", "enabled"])?;
+    let cur = cron_row(e, &req(p, "id")?)?;
+    let id = cur["id"].as_str().unwrap_or_default().to_string();
+    if cur["lastStatus"].as_str() == Some("running") {
+        return Err(ApiError::validation(
+            "cron task is running now; wait for it to finish before editing"));
+    }
+    let adapter = match s(p, "adapterId") {
+        Some(a) => cron_validate_adapter(e, &a)?,
+        None => adapter_row(e, cur["adapterId"].as_str().unwrap_or_default())?,
+    };
+    let adapter_id = adapter["id"].as_str().unwrap_or_default().to_string();
+    let name = cron_name(p, cur["name"].as_str())?;
+    let expr_raw = s(p, "cronExpr")
+        .unwrap_or_else(|| cur["cronExpr"].as_str().unwrap_or_default().to_string());
+    let expr = parse_cron(&expr_raw)?;
+    let enabled = p.get("enabled").and_then(|v| v.as_bool())
+        .unwrap_or_else(|| cur["enabled"].as_bool().unwrap_or(true));
+    let was_enabled = cur["enabled"].as_bool().unwrap_or(false);
+    // Recompute next only when the schedule actually changes or
+    // the task is (re-)enabled; a rename must not push the run out.
+    let next = if !enabled {
+        cron_next_str(&expr, chrono::Utc::now())?; // validate only
+        None
+    } else if !was_enabled || expr.normalized != cur["cronExpr"].as_str().unwrap_or_default() {
+        Some(cron_next_str(&expr, chrono::Utc::now())?)
+    } else {
+        cur["nextRunAt"].as_str().map(|x| x.to_string())
+    };
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "UPDATE adapter_sync_crons SET adapter_id=?2,name=?3,cron_expr=?4,enabled=?5,next_run_at=?6,updated_by=?7,updated_at=?8 WHERE id=?1",
+            params![id, adapter_id, name, expr.normalized, enabled as i64,
+                    next, ctx.username, now_str()])?;
+        emit(e, &ctx, "adapter.cron.updated", &adapter_id,
+             json!({"state":"updated","cronId":id,"cronExpr":expr.normalized,
+                    "enabled":enabled,"nextRunAt":next}));
+        Ok(())
+    })?;
+    audit(e, &ctx, "adapter.cron.update", &adapter_id);
+    cron_row(e, &id)
+}
+fn cron_delete(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.cron.delete", PERM_ADMIN)?;
+    reject_unknown(p, &["id"])?;
+    let cur = cron_row(e, &req(p, "id")?)?;
+    let id = cur["id"].as_str().unwrap_or_default().to_string();
+    let adapter_id = cur["adapterId"].as_str().unwrap_or_default().to_string();
+    if cur["lastStatus"].as_str() == Some("running") {
+        return Err(ApiError::validation(
+            "cron task is running now; wait for it to finish before deleting"));
+    }
+    crate::itsm::in_tx(e, |e| {
+        e.conn.execute("DELETE FROM adapter_sync_crons WHERE id=?1", params![id])?;
+        emit(e, &ctx, "adapter.cron.deleted", &adapter_id,
+             json!({"state":"deleted","cronId":id}));
+        Ok(())
+    })?;
+    audit(e, &ctx, "adapter.cron.delete", &adapter_id);
+    Ok(json!({"deleted": true, "id": id}))
+}
+fn cron_system_ctx() -> SessionCtx {
+    SessionCtx {
+        id: "system:cron".into(), username: "system:cron".into(),
+        roles: vec!["cron".into()],
+        permissions: vec![PERM_WRITE.into(), "sot:write".into()],
+        mfa_verified: true,
+    }
+}
+/// Claim + run one cron task. `due_next` is the next_run_at the
+/// scheduler saw (None for a manual Run now): the claim UPDATE
+/// only succeeds if the row still matches, so two ticks (or a
+/// tick racing Run now) can never both run it. Returns None
+/// when the claim was lost / task already running.
+fn cron_run_claimed(e: &Engine, ctx: &SessionCtx, id: &str,
+                    due_next: Option<&str>, manual: bool)
+    -> Result<Option<Value>, ApiError> {
+    let cur = cron_row(e, id)?;
+    let adapter_id = cur["adapterId"].as_str().unwrap_or_default().to_string();
+    let expr = parse_cron(cur["cronExpr"].as_str().unwrap_or_default())?;
+    let now = chrono::Utc::now();
+    let enabled = cur["enabled"].as_bool().unwrap_or(false);
+    // Next run is computed from NOW (missed windows coalesce).
+    let next = if enabled {
+        Some(cron_next_str(&expr, now)?)
+    } else { None };
+    let lease = cron_fmt(now + chrono::Duration::minutes(30));
+    let claimed = if manual {
+        e.conn.execute(
+            "UPDATE adapter_sync_crons SET last_status='running',last_run_at=?2,last_error=NULL,next_run_at=?3,claim_expires_at=?4,updated_at=?2 WHERE id=?1 AND (last_status!='running' OR claim_expires_at IS NULL OR claim_expires_at<?2)",
+            params![id, cron_fmt(now), next, lease])?
+    } else {
+        e.conn.execute(
+            "UPDATE adapter_sync_crons SET last_status='running',last_run_at=?2,last_error=NULL,next_run_at=?3,claim_expires_at=?4,updated_at=?2 WHERE id=?1 AND enabled=1 AND next_run_at=?5 AND (last_status!='running' OR claim_expires_at IS NULL OR claim_expires_at<?2)",
+            params![id, cron_fmt(now), next, lease, due_next])?
+    };
+    if claimed == 0 { return Ok(None); }
+    // Same sync path as the manual Sync now button.
+    // Always the least-privilege system identity, manual or
+    // scheduled: the admin who pressed Run now is in audit/event.
+    let sync_ctx = cron_system_ctx();
+    let result = dispatch_as(e, "adapter.sync",
+                             &json!({"id": adapter_id}), sync_ctx);
+    let (status, error, counts) = match &result {
+        Ok(v) if v["status"].as_str() == Some("completed") =>
+            ("completed", None, v["counts"].clone()),
+        Ok(v) => ("failed",
+                  v["error"].as_str().map(|x| x.to_string())
+                      .or_else(|| Some(format!("sync {}", v["status"]))),
+                  v["counts"].clone()),
+        Err(err) => ("failed", Some(err.message.clone()), json!({})),
+    };
+    let _ = crate::itsm::in_tx(e, |e| {
+        e.conn.execute(
+            "UPDATE adapter_sync_crons SET last_status=?2,last_error=?3,claim_expires_at=NULL,updated_at=?4 WHERE id=?1",
+            params![id, status, error, now_str()])?;
+        emit(e, ctx, "adapter.cron.run", &adapter_id,
+             json!({"state":status,"cronId":id,"manual":manual,
+                    "nextRunAt":next,"error":error}));
+        Ok(())
+    });
+    let _ = e.audit(&ctx.username,
+                    if manual { "adapter.cron.runNow" } else { "adapter.cron.run" },
+                    &adapter_id, status,
+                    &format!("cron {id} ({})", cur["name"].as_str().unwrap_or_default()));
+    let mut row = cron_row(e, id)?;
+    row["syncCounts"] = counts;
+    Ok(Some(row))
+}
+fn cron_run_now(e: &Engine, p: &Value) -> Result<Value, ApiError> {
+    let ctx = require(e, p, "adapter.cron.runNow", PERM_ADMIN)?;
+    reject_unknown(p, &["id"])?;
+    let cur = cron_row(e, &req(p, "id")?)?;
+    let id = cur["id"].as_str().unwrap_or_default().to_string();
+    match cron_run_claimed(e, &ctx, &id, None, true)? {
+        Some(row) => Ok(row),
+        None => Err(ApiError::validation(
+            "cron task is already running; wait for it to finish")),
+    }
+}
+/// Scheduler tick, called from the engine main loop. Runs every
+/// due enabled task once (claim-guarded). Skips while the
+/// self-update gate is set, like every other write path.
+pub fn cron_scheduler_tick(e: &Engine) -> Value {
+    if e.is_gated() {
+        return json!({"due": 0, "ran": 0, "skipped": "gated"});
+    }
+    let now = cron_fmt(chrono::Utc::now());
+    let due: Vec<(String, String)> = {
+        let Ok(mut st) = e.conn.prepare(
+            "SELECT id,next_run_at FROM adapter_sync_crons \
+             WHERE enabled=1 AND next_run_at IS NOT NULL AND next_run_at<=?1 \
+             ORDER BY next_run_at,id LIMIT 50") else {
+            return json!({"due": 0, "ran": 0, "skipped": "query-failed"});
+        };
+        let rows = st.query_map(params![now], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        });
+        match rows {
+            Ok(it) => it.collect::<Result<Vec<_>, _>>().unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    };
+    let ctx = cron_system_ctx();
+    let mut ran = 0;
+    let mut failed = 0;
+    for (id, due_next) in &due {
+        match cron_run_claimed(e, &ctx, id, Some(due_next), false) {
+            Ok(Some(row)) => {
+                ran += 1;
+                if row["lastStatus"].as_str() == Some("failed") { failed += 1; }
+            }
+            Ok(None) => {} // claim lost / already running: no double run
+            Err(_) => { failed += 1; }
+        }
+    }
+    json!({"due": due.len(), "ran": ran, "failed": failed})
+}
+
 pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> {
     match method {
         "adapter.type.list" => {
@@ -2661,6 +3061,30 @@ pub fn dispatch(e: &Engine, method: &str, p: &Value) -> Result<Value, ApiError> 
         "adapter.itsm.stage.decide" => itsm_stage_decide(e, p),
         "adapter.itsm.comment" => itsm_comment(e, p),
         "adapter.itsm.approval.decide" => itsm_approval_decide(e, p),
+        "adapter.cron.list" => {
+            require(e, p, method, PERM_READ)?;
+            reject_unknown(p, &["adapterId", "limit"])?;
+            let mut sql = "SELECT c.id FROM adapter_sync_crons c WHERE 1=1".to_string();
+            let mut args: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(a) = s(p, "adapterId") {
+                let row = adapter_row(e, &a)?;
+                args.push(row["id"].as_str().unwrap_or_default().to_string().into());
+                sql += &format!(" AND c.adapter_id=?{}", args.len());
+            }
+            sql += &format!(" ORDER BY c.created_at,c.id LIMIT {}", limit(p)?);
+            let mut st = e.conn.prepare(&sql)?;
+            let ids: Vec<String> = st.query_map(
+                rusqlite::params_from_iter(args.iter()), |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(st);
+            let items = ids.iter().map(|id| cron_row(e, id))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(json!({"items": items}))
+        }
+        "adapter.cron.create" => cron_create(e, p),
+        "adapter.cron.update" => cron_update(e, p),
+        "adapter.cron.delete" => cron_delete(e, p),
+        "adapter.cron.runNow" => cron_run_now(e, p),
         "adapter.syncRun.list" => {
             require(e, p, method, PERM_READ)?;
             reject_unknown(p, &["adapterId", "limit"])?;
@@ -2726,6 +3150,51 @@ mod tests {
         assert_eq!(itsm_stage_target("incident", "resolve"), Some("resolved"));
         assert!(itsm_stage_target("incident", "assess").is_none());
         assert!(itsm_stage_target("approval", "approved").is_none());
+    }
+    #[test]
+    fn cron_parser_and_next() {
+        let at = |s: &str| parse_planned(s).unwrap();
+        let next = |expr: &str, from: &str| {
+            parse_cron(expr).unwrap().next_after(at(from))
+                .map(cron_fmt)
+        };
+        // presets + strictly-after, minute aligned
+        assert_eq!(next("*/5 * * * *", "2026-12-17T12:02:30Z").as_deref(),
+                   Some("2026-12-17T12:05:00Z"));
+        assert_eq!(next("*/15 * * * *", "2026-12-17T12:15:00Z").as_deref(),
+                   Some("2026-12-17T12:30:00Z"));
+        assert_eq!(next("0 * * * *", "2026-12-17T12:00:00Z").as_deref(),
+                   Some("2026-12-17T13:00:00Z"));
+        assert_eq!(next("30 2 * * *", "2026-12-17T12:00:00Z").as_deref(),
+                   Some("2026-12-18T02:30:00Z"));
+        // lists, ranges, range-step, a/n
+        assert_eq!(next("0,30 9-17 * * 1-5", "2026-12-19T12:00:00Z").as_deref(),
+                   Some("2026-12-21T09:00:00Z")); // Sat -> Mon
+        assert_eq!(next("0 9-17/2 * * *", "2026-12-17T10:00:00Z").as_deref(),
+                   Some("2026-12-17T11:00:00Z"));
+        assert_eq!(next("5/20 * * * *", "2026-12-17T12:06:00Z").as_deref(),
+                   Some("2026-12-17T12:25:00Z"));
+        // Sunday as 0 and 7; month/day, leap day
+        assert_eq!(next("0 0 * * 0", "2026-12-17T12:00:00Z").as_deref(),
+                   Some("2026-12-20T00:00:00Z"));
+        assert_eq!(next("0 0 * * 7", "2026-12-17T12:00:00Z").as_deref(),
+                   Some("2026-12-20T00:00:00Z"));
+        assert_eq!(next("0 0 29 2 *", "2027-03-01T00:00:00Z").as_deref(),
+                   Some("2028-02-29T00:00:00Z"));
+        // dom+dow both restricted = OR (1st of month OR Monday)
+        assert_eq!(next("0 0 1 * 1", "2026-12-17T12:00:00Z").as_deref(),
+                   Some("2026-12-21T00:00:00Z"));
+        // impossible date parses but never runs
+        assert_eq!(next("0 0 30 2 *", "2026-12-17T12:00:00Z"), None);
+        // loud validation
+        for bad in ["* * * *", "* * * * * *", "60 * * * *", "* 24 * * *",
+                    "* * 0 * *", "* * * 13 *", "* * * * 8", "*/0 * * * *",
+                    "5-1 * * * *", "a * * * *", "1,,2 * * * *",
+                    "*/x * * * *", "1- * * * *", ""] {
+            assert!(parse_cron(bad).is_err(), "should reject: {bad}");
+        }
+        assert_eq!(parse_cron("  */5   * * * * ").unwrap().normalized,
+                   "*/5 * * * *");
     }
     #[test]
     fn itsm_implement_window() {

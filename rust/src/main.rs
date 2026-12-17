@@ -624,6 +624,12 @@ fn main() {
     let mut pending: Vec<u8> = Vec::new();
     let mut clients: Vec<SocketClient> = Vec::new();
     let mut chunk = [0u8; 16384];
+    // #102 adapter sync cron: scheduler tick in the single-
+    // threaded loop (no second thread; a due sync blocks exactly
+    // like a manual adapter.sync). Checked every 15 s; tasks are
+    // minute-aligned UTC and claim-guarded against double runs.
+    let mut last_cron_tick = std::time::Instant::now()
+        - std::time::Duration::from_secs(15);
     // Poll loop: stdin + listener fds + client fds. SIGTERM/SIGINT
     // set SHUTDOWN. Stdin EOF shuts down only when no sockets are
     // configured (Electron stdio); with sockets the engine serves
@@ -669,6 +675,13 @@ fn main() {
             }
             warn!("poll failed: {err}");
             break;
+        }
+        if last_cron_tick.elapsed() >= std::time::Duration::from_secs(15) {
+            last_cron_tick = std::time::Instant::now();
+            let out = adapters::cron_scheduler_tick(&engine);
+            if out["ran"].as_i64().unwrap_or(0) > 0 {
+                info!(cron = %out, "adapter sync cron tick");
+            }
         }
         if ready == 0 {
             continue;

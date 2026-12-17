@@ -870,6 +870,11 @@ export interface RendererApi {
   adapterItsmTriggerList(req?: any): Promise<ApiResult<any>>;
   adapterItsmTriggerDecide(req?: any): Promise<ApiResult<any>>;
   adapterItsmTriggerTick(req?: any): Promise<ApiResult<any>>;
+  adapterCronList(req?: any): Promise<ApiResult<any>>;
+  adapterCronCreate(req?: any): Promise<ApiResult<any>>;
+  adapterCronUpdate(req?: any): Promise<ApiResult<any>>;
+  adapterCronDelete(req?: any): Promise<ApiResult<any>>;
+  adapterCronRunNow(req?: any): Promise<ApiResult<any>>;
   configVarSetList(req?: any): Promise<ApiResult<any>>;
   configVarSetCreate(req?: any): Promise<ApiResult<any>>;
   configVarSetUpdate(req?: any): Promise<ApiResult<any>>;
@@ -3439,6 +3444,11 @@ function buildApi(bridge: MoleculeApi | null, isWebBridge = false): RendererApi 
     adapterItsmTriggerList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmTriggerList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterItsmTriggerDecide: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmTriggerDecide({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     adapterItsmTriggerTick: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterItsmTriggerTick({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterCronList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterCronList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterCronCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterCronCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterCronUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterCronUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterCronDelete: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterCronDelete({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
+    adapterCronRunNow: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).adapterCronRunNow({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetList: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetList({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetCreate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetCreate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),
     configVarSetUpdate: (req?: any) => authed<any>(null, async (s) => { const res = await (bridge as any).configVarSetUpdate({ sessionId: s, ...(req ?? {}) }); if (!res.ok) return fail(res.error.code, res.error.message); return ok(res.data); }),

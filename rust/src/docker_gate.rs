@@ -1494,7 +1494,7 @@ pub const READ_METHODS: &[&str] = &[
     "adapter.type.list","adapter.list","adapter.get",
     "adapter.binding.list","adapter.conflict.list","adapter.customFieldRegistry.list","adapter.syncRun.list",
     "adapter.itsm.ticket.list","adapter.itsm.ticket.get","adapter.itsm.approval.list","adapter.itsm.activity.list",
-    "adapter.itsm.wiring.list","adapter.itsm.trigger.list",
+    "adapter.itsm.wiring.list","adapter.itsm.trigger.list","adapter.cron.list",
     // Config #83 T4 reads.
     "config.varSet.list","config.render.list","config.render.get",
     "config.drift.list","config.drift.get",
@@ -1710,6 +1710,7 @@ pub const WRITE_METHODS: &[&str] = &[
     "adapter.health.check","adapter.sync","adapter.conflict.resolve",
     "adapter.itsm.stage.request","adapter.itsm.stage.decide","adapter.itsm.comment","adapter.itsm.approval.decide",
     "adapter.itsm.wiring.create","adapter.itsm.wiring.delete","adapter.itsm.trigger.decide","adapter.itsm.trigger.tick",
+    "adapter.cron.create","adapter.cron.update","adapter.cron.delete","adapter.cron.runNow",
     // Config #83 T4 writes (render reads git; propose writes spine).
     "config.varSet.create","config.varSet.update","config.varSet.delete",
     "config.render.create","config.drift.create","config.propose",

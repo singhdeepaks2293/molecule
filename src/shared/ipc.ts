@@ -1170,6 +1170,11 @@ export type MoleculeMethod =
   | "adapter.itsm.trigger.list"
   | "adapter.itsm.trigger.decide"
   | "adapter.itsm.trigger.tick"
+  | "adapter.cron.list"
+  | "adapter.cron.create"
+  | "adapter.cron.update"
+  | "adapter.cron.delete"
+  | "adapter.cron.runNow"
   | "config.varSet.list"
   | "config.varSet.create"
   | "config.varSet.update"
@@ -1973,6 +1978,11 @@ export interface MoleculeApi {
   adapterItsmTriggerList(req: any): Promise<ApiResult<any>>;
   adapterItsmTriggerDecide(req: any): Promise<ApiResult<any>>;
   adapterItsmTriggerTick(req: any): Promise<ApiResult<any>>;
+  adapterCronList(req: any): Promise<ApiResult<any>>;
+  adapterCronCreate(req: any): Promise<ApiResult<any>>;
+  adapterCronUpdate(req: any): Promise<ApiResult<any>>;
+  adapterCronDelete(req: any): Promise<ApiResult<any>>;
+  adapterCronRunNow(req: any): Promise<ApiResult<any>>;
   configVarSetList(req: any): Promise<ApiResult<any>>;
   configVarSetCreate(req: any): Promise<ApiResult<any>>;
   configVarSetUpdate(req: any): Promise<ApiResult<any>>;
