@@ -263,6 +263,50 @@ services:
       # clone+build provenance requires reaching github.com.
       - molecule-updater-egress
 
+
+  # #106 integrated netsot + itsm-bridge sidecars (opt-in profile
+  # "integrations"): internal network only, NO published ports.
+  # Molecule reaches them as http://netsot:8080 / http://itsm-bridge:8080.
+  # Vendor instances are operator-provisioned via env (netsot/
+  # itsm-bridge have no create-instance API): set in .env, e.g.
+  #   NETSOT_ADAPTER=netbox NETSOT_BASE_URL=https://netbox.example NETSOT_TOKEN=...
+  #   ITSM_BRIDGE_API_KEY=... and mount instances config for itsm-bridge.
+  # Secrets in .env on the server only (0600), never committed.
+  netsot:
+    profiles: ["integrations"]
+    build:
+      context: https://github.com/singhdeepaks2293/netsot.git
+    image: molecule-netsot:current
+    restart: unless-stopped
+    environment:
+      NETSOT_ADAPTER: "${NETSOT_ADAPTER:-netbox}"
+      NETSOT_BASE_URL: "${NETSOT_BASE_URL:-}"
+      NETSOT_TOKEN: "${NETSOT_TOKEN:-}"
+      NETSOT_USERNAME: "${NETSOT_USERNAME:-}"
+      NETSOT_PASSWORD: "${NETSOT_PASSWORD:-}"
+    networks: [molecule-internal]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
+    mem_limit: 512m
+    cpus: 0.5
+  itsm-bridge:
+    profiles: ["integrations"]
+    build:
+      context: https://github.com/singhdeepaks2293/itsm-bridge.git
+    image: molecule-itsm-bridge:current
+    restart: unless-stopped
+    environment:
+      ITSM_BRIDGE_API_KEY: "${ITSM_BRIDGE_API_KEY:-}"
+    networks: [molecule-internal, molecule-updater-egress]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/tmp]
+    mem_limit: 512m
+    cpus: 0.5
+
 networks:
   molecule-updater-egress:
   # App <-> sidecar only. Internal: no egress, no published ports;

@@ -56,6 +56,8 @@ import { SotPage } from "./pages/Sot";
 import { SpinePage } from "./pages/Spine";
 import { AdaptersPage } from "./pages/Adapters";
 import { CronTasksPage } from "./pages/CronTasks";
+import { DiscoveryPage } from "./pages/Discovery";
+import { VendorIntegrationsPage } from "./pages/VendorIntegrations";
 import { ConfigPage } from "./pages/Config";
 import { QappsPage } from "./pages/Qapps";
 import { IntentChecksPage } from "./pages/IntentChecks";
@@ -153,6 +155,8 @@ const SHELL_ROUTES: Record<string, (session: Session) => JSX.Element> = {
   "/app/spine": () => <SpinePage />,
   "/app/adapters": () => <AdaptersPage />,
   "/app/cron-tasks": () => <CronTasksPage />,
+  "/app/discovery": () => <DiscoveryPage />,
+  "/app/vendor-integrations": () => <VendorIntegrationsPage />,
   "/app/config": () => <ConfigPage />,
   "/app/scripts": () => <QappsPage />,
   "/app/git": () => <GitPage />,

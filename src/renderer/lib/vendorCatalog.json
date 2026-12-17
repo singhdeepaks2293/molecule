@@ -1,0 +1,743 @@
+{
+ "sot": [
+  {
+   "id": "netbox",
+   "product": "NetBox",
+   "transport": "rest",
+   "state": "implemented",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "nautobot",
+   "product": "Nautobot",
+   "transport": "rest",
+   "state": "implemented",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "infrahub",
+   "product": "Infrahub",
+   "transport": "graphql",
+   "state": "experimental",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "phpipam",
+   "product": "phpIPAM",
+   "transport": "rest",
+   "state": "implemented",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "nipap",
+   "product": "NIPAP",
+   "transport": "xml-rpc",
+   "state": "implemented",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "infoblox.nios",
+   "product": "Infoblox NIOS (WAPI)",
+   "transport": "rest",
+   "state": "implemented",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "infoblox.bloxone",
+   "product": "Infoblox BloxOne DDI",
+   "transport": "rest",
+   "state": "implemented",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "bluecat.address_manager",
+   "product": "BlueCat Address Manager",
+   "transport": "rest",
+   "state": "implemented",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "efficientip.solidserver",
+   "product": "EfficientIP SOLIDserver",
+   "transport": "rest",
+   "state": "registry-only",
+   "tier": "registry-only",
+   "auth": "token"
+  },
+  {
+   "id": "micetro",
+   "product": "Men&Mice Micetro",
+   "transport": "json-rpc",
+   "state": "implemented",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "servicenow.cmdb_ire",
+   "product": "ServiceNow CMDB (IRE)",
+   "transport": "rest",
+   "state": "implemented",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "device42",
+   "product": "Device42",
+   "transport": "rest",
+   "state": "implemented",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "bmc.helix_cmdb",
+   "product": "BMC Helix CMDB",
+   "transport": "rest",
+   "state": "experimental",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "solarwinds.swis",
+   "product": "SolarWinds (SWIS/SWQL)",
+   "transport": "swis",
+   "state": "experimental",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "manageengine.oputils",
+   "product": "ManageEngine OpUtils",
+   "transport": "rest",
+   "state": "experimental",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "lansweeper",
+   "product": "Lansweeper",
+   "transport": "graphql",
+   "state": "experimental",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "ralph",
+   "product": "Ralph",
+   "transport": "rest",
+   "state": "implemented",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "opendcim",
+   "product": "openDCIM",
+   "transport": "rest",
+   "state": "registry-only",
+   "tier": "registry-only",
+   "auth": "token"
+  },
+  {
+   "id": "teemip",
+   "product": "TeemIP",
+   "transport": "rest",
+   "state": "experimental",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "gestioip",
+   "product": "Gesti\u00f3IP",
+   "transport": "rest",
+   "state": "experimental",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "opentext.ucmdb",
+   "product": "OpenText UCMDB",
+   "transport": "rest",
+   "state": "experimental",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "jira.assets",
+   "product": "Jira Assets",
+   "transport": "rest",
+   "state": "implemented",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "netterrain",
+   "product": "netTerrain",
+   "transport": "rest",
+   "state": "experimental",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "suzieq",
+   "product": "SuzieQ",
+   "transport": "rest",
+   "state": "read-only",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "netdisco",
+   "product": "Netdisco",
+   "transport": "rest",
+   "state": "read-only",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "peeringdb",
+   "product": "PeeringDB",
+   "transport": "rest",
+   "state": "read-only",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "generic.rest",
+   "product": "Generic REST (YAML mapping)",
+   "transport": "rest",
+   "state": "experimental",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  },
+  {
+   "id": "file.csv_yaml",
+   "product": "CSV/YAML file",
+   "transport": "file",
+   "state": "implemented",
+   "tier": "docs-synthetic",
+   "auth": "token"
+  }
+ ],
+ "itsm": [
+  {
+   "id": "servicenow",
+   "vendor": "ServiceNow",
+   "product": "ITSM",
+   "category": "enterprise",
+   "auth": "basic|oauth2_client_credentials",
+   "state": "deep",
+   "tier": "live-verified"
+  },
+  {
+   "id": "bmc_helix",
+   "vendor": "BMC",
+   "product": "Helix ITSM",
+   "category": "enterprise",
+   "auth": "bearer_ar_jwt",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "bmc_ar_onprem",
+   "vendor": "BMC",
+   "product": "AR System on-prem (Remedy)",
+   "category": "enterprise",
+   "auth": "bearer_ar_jwt",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "bmc_remedyforce",
+   "vendor": "BMC",
+   "product": "Remedyforce",
+   "category": "enterprise",
+   "auth": "oauth2_client_credentials",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "bmc_footprints",
+   "vendor": "BMC",
+   "product": "FootPrints",
+   "category": "enterprise",
+   "auth": "api_key",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "bmc_trackit",
+   "vendor": "BMC",
+   "product": "Track-It!",
+   "category": "enterprise",
+   "auth": "api_key",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "ivanti_neurons",
+   "vendor": "Ivanti",
+   "product": "Neurons for ITSM",
+   "category": "enterprise",
+   "auth": "api_key|session",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "ivanti_heat",
+   "vendor": "Ivanti",
+   "product": "Service Manager / HEAT on-prem",
+   "category": "enterprise",
+   "auth": "api_key|session",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "cherwell",
+   "vendor": "Ivanti",
+   "product": "Cherwell Service Management",
+   "category": "enterprise",
+   "auth": "oauth2_client_credentials",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "opentext_smax",
+   "vendor": "OpenText",
+   "product": "SMAX",
+   "category": "enterprise",
+   "auth": "session_lwsso",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "opentext_sm",
+   "vendor": "OpenText",
+   "product": "Service Manager",
+   "category": "enterprise",
+   "auth": "basic",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "broadcom_ca_sdm",
+   "vendor": "Broadcom",
+   "product": "CA Service Desk Manager",
+   "category": "enterprise",
+   "auth": "basic|api_key",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "ifs_assyst",
+   "vendor": "IFS",
+   "product": "assyst",
+   "category": "enterprise",
+   "auth": "basic|oauth2_client_credentials",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "easyvista",
+   "vendor": "EasyVista",
+   "product": "Service Manager",
+   "category": "enterprise",
+   "auth": "api_key",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "alemba",
+   "vendor": "Alemba",
+   "product": "vFire / Service Manager",
+   "category": "enterprise",
+   "auth": "api_key",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "hornbill",
+   "vendor": "Hornbill",
+   "product": "Service Manager",
+   "category": "enterprise",
+   "auth": "api_key",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "agiloft",
+   "vendor": "Agiloft",
+   "product": "Service Management",
+   "category": "enterprise",
+   "auth": "oauth2_client_credentials",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "efecte",
+   "vendor": "Efecte",
+   "product": "Service Management",
+   "category": "enterprise",
+   "auth": "api_key",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "marval_msm",
+   "vendor": "Marval",
+   "product": "MSM",
+   "category": "enterprise",
+   "auth": "api_key",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "microsoft_scsm",
+   "vendor": "Microsoft",
+   "product": "System Center Service Manager",
+   "category": "enterprise",
+   "auth": "windows|sdk",
+   "state": "registry_only",
+   "tier": "none"
+  },
+  {
+   "id": "ibm_control_desk",
+   "vendor": "IBM",
+   "product": "Control Desk (Maximo)",
+   "category": "enterprise",
+   "auth": "api_key|basic",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "sap_cloud_alm",
+   "vendor": "SAP",
+   "product": "Cloud ALM / Solution Manager ChaRM",
+   "category": "enterprise",
+   "auth": "oauth2_client_credentials",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "jsm_cloud",
+   "vendor": "Atlassian",
+   "product": "Jira Service Management Cloud",
+   "category": "saas",
+   "auth": "basic_api_token|oauth2",
+   "state": "deep",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "jsm_dc",
+   "vendor": "Atlassian",
+   "product": "Jira Service Management Data Center",
+   "category": "saas",
+   "auth": "bearer_pat|basic",
+   "state": "deep",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "freshservice",
+   "vendor": "Freshworks",
+   "product": "Freshservice",
+   "category": "saas",
+   "auth": "basic_api_key",
+   "state": "deep",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "manageengine_sdp_cloud",
+   "vendor": "ManageEngine",
+   "product": "ServiceDesk Plus Cloud",
+   "category": "saas",
+   "auth": "api_key",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "manageengine_sdp_onprem",
+   "vendor": "ManageEngine",
+   "product": "ServiceDesk Plus On-prem",
+   "category": "saas",
+   "auth": "api_key",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "manageengine_sdp_msp",
+   "vendor": "ManageEngine",
+   "product": "ServiceDesk Plus MSP",
+   "category": "saas",
+   "auth": "api_key",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "zendesk_employee",
+   "vendor": "Zendesk",
+   "product": "Employee Service",
+   "category": "saas",
+   "auth": "basic_api_token|oauth2",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "zendesk_support",
+   "vendor": "Zendesk",
+   "product": "Support",
+   "category": "adjacent",
+   "auth": "basic_api_token|oauth2",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "solarwinds_service_desk",
+   "vendor": "SolarWinds",
+   "product": "Service Desk",
+   "category": "saas",
+   "auth": "bearer",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "solarwinds_whd",
+   "vendor": "SolarWinds",
+   "product": "Web Help Desk",
+   "category": "saas",
+   "auth": "api_key",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "sysaid",
+   "vendor": "SysAid",
+   "product": "ITSM",
+   "category": "saas",
+   "auth": "basic|api_key",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "halo_itsm",
+   "vendor": "Halo",
+   "product": "HaloITSM",
+   "category": "saas",
+   "auth": "oauth2_client_credentials",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "topdesk",
+   "vendor": "TOPdesk",
+   "product": "ITSM",
+   "category": "saas",
+   "auth": "basic_app_password",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "invgate",
+   "vendor": "InvGate",
+   "product": "Service Management",
+   "category": "saas",
+   "auth": "api_key",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "teamdynamix",
+   "vendor": "TeamDynamix",
+   "product": "ITSM",
+   "category": "saas",
+   "auth": "bearer",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "xurrent",
+   "vendor": "Xurrent",
+   "product": "ITSM (4me)",
+   "category": "saas",
+   "auth": "oauth2_client_credentials|bearer",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "glpi",
+   "vendor": "GLPI Project",
+   "product": "GLPI REST v2",
+   "category": "open_source",
+   "auth": "session_token|oauth2",
+   "state": "deep",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "glpi_legacy",
+   "vendor": "GLPI Project",
+   "product": "GLPI legacy REST",
+   "category": "open_source",
+   "auth": "session_token",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "itop",
+   "vendor": "Combodo",
+   "product": "iTop",
+   "category": "open_source",
+   "auth": "basic|token",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "zammad",
+   "vendor": "Zammad Foundation",
+   "product": "Zammad",
+   "category": "open_source",
+   "auth": "bearer|basic",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "znuny",
+   "vendor": "Znuny",
+   "product": "Znuny",
+   "category": "open_source",
+   "auth": "basic|session",
+   "state": "deep",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "otobo",
+   "vendor": "OTOBO",
+   "product": "OTOBO",
+   "category": "open_source",
+   "auth": "basic|session",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "otrs",
+   "vendor": "OTRS AG",
+   "product": "OTRS",
+   "category": "open_source",
+   "auth": "basic|session",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "osticket",
+   "vendor": "osTicket",
+   "product": "osTicket",
+   "category": "open_source",
+   "auth": "api_key",
+   "state": "partial",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "request_tracker",
+   "vendor": "Best Practical",
+   "product": "Request Tracker",
+   "category": "open_source",
+   "auth": "bearer|basic",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "frappe_helpdesk",
+   "vendor": "Frappe",
+   "product": "Helpdesk",
+   "category": "open_source",
+   "auth": "api_key_secret",
+   "state": "profile",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "generic_rest",
+   "vendor": "itsm-bridge",
+   "product": "Generic REST (YAML mapping)",
+   "category": "generic",
+   "auth": "configurable",
+   "state": "experimental",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "file",
+   "vendor": "itsm-bridge",
+   "product": "File JSON/CSV",
+   "category": "generic",
+   "auth": "none",
+   "state": "deep",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "mock",
+   "vendor": "itsm-bridge",
+   "product": "Mock in-memory",
+   "category": "generic",
+   "auth": "none",
+   "state": "deep",
+   "tier": "docs-synthetic"
+  },
+  {
+   "id": "connectwise_manage",
+   "vendor": "ConnectWise",
+   "product": "Manage (MSP PSA)",
+   "category": "adjacent",
+   "auth": "api_key",
+   "state": "registry_only",
+   "tier": "none"
+  },
+  {
+   "id": "datto_autotask",
+   "vendor": "Datto",
+   "product": "Autotask (MSP PSA)",
+   "category": "adjacent",
+   "auth": "api_key",
+   "state": "registry_only",
+   "tier": "none"
+  },
+  {
+   "id": "halo_psa",
+   "vendor": "Halo",
+   "product": "HaloPSA",
+   "category": "adjacent",
+   "auth": "api_key",
+   "state": "registry_only",
+   "tier": "none"
+  },
+  {
+   "id": "freshdesk",
+   "vendor": "Freshworks",
+   "product": "Freshdesk",
+   "category": "adjacent",
+   "auth": "api_key",
+   "state": "registry_only",
+   "tier": "none"
+  },
+  {
+   "id": "zoho_desk",
+   "vendor": "Zoho",
+   "product": "Zoho Desk",
+   "category": "adjacent",
+   "auth": "api_key",
+   "state": "registry_only",
+   "tier": "none"
+  },
+  {
+   "id": "salesforce_service_cloud",
+   "vendor": "Salesforce",
+   "product": "Service Cloud",
+   "category": "adjacent",
+   "auth": "api_key",
+   "state": "registry_only",
+   "tier": "none"
+  }
+ ]
+}

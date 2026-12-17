@@ -113,6 +113,8 @@ const NAV_SECTIONS: NavSection[] = [
       { path: "/app/spine", label: "Changesets", icon: "swap", permission: "spine:read" },
       { path: "/app/adapters", label: "Adapters", icon: "link", permission: "adapter:read" },
       { path: "/app/cron-tasks", label: "Cron Tasks", icon: "clock", permission: "adapter:read" },
+      { path: "/app/discovery", label: "Discovery", icon: "search", permission: "discovery:read" },
+      { path: "/app/vendor-integrations", label: "Vendor Integrations", icon: "link", permission: "adapter:read" },
       { path: "/app/config", label: "Config", icon: "edit", permission: "config:read" },
     ],
   },
