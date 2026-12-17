@@ -284,7 +284,7 @@ services:
       NETSOT_TOKEN: "${NETSOT_TOKEN:-}"
       NETSOT_USERNAME: "${NETSOT_USERNAME:-}"
       NETSOT_PASSWORD: "${NETSOT_PASSWORD:-}"
-    networks: [molecule-internal]
+    networks: [molecule-internal, molecule-updater-egress]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     read_only: true
