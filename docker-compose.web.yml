@@ -58,7 +58,7 @@ services:
     image: "${MOLECULE_IMAGE:-molecule-web:current}"
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8080:8080"
+      - "0.0.0.0:8080:8080"
     environment:
       MOLECULE_DATA_DIR: "/app/data"
       # #78: engine broker only; dir created 0700 by engine UID
