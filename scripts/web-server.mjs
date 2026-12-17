@@ -126,6 +126,9 @@ const LONG_RPC_TIMEOUTS_MS = {
   "adapter.sync": 600_000,
   // #102: Run now on a cron task runs the same sync inline.
   "adapter.cron.runNow": 600_000,
+  "discovery.subnet.scan": 600_000,
+  "discovery.subnet.import": 600_000,
+  "discovery.csv.import": 600_000,
   "gitops.execute": 1_800_000,
   "gitops.reconcile": 300_000,
   "gitops.finalize": 300_000,
